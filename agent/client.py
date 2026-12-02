@@ -8,11 +8,14 @@ import hashlib
 import os
 import sys
 import re
+import queue
+import threading
 import time
+from contextlib import closing
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import quote, urlparse
 
 import requests
@@ -137,6 +140,7 @@ class ControllerRequestError(requests.RequestException):
 class RigPilotClient:
     def __init__(self, config: AgentConfig, session: requests.Session | None = None):
         self.config = config
+        self._update_transport = threading.Lock()
         self.session = session or requests.Session()
         self.workload_counter_acks: list[dict[str, Any]] | None = None
         self.workload_ack_supported: bool | None = None
@@ -583,6 +587,97 @@ class RigPilotClient:
             self.workload_ack_supported = False
         return commands
 
+    def _update_chunks(
+        self, path: str, headers: dict[str, str], expected_size: int, deadline: float,
+    ) -> Iterator[bytes]:
+        # DNS, headers and a complete HTTP chunk can all block independently
+        # of the inter-byte read timeout. Only the calling thread owns the
+        # destination. A cancelled transport can never write to a later retry.
+        if not self._update_transport.acquire(blocking=False):
+            raise ProtocolError("a previous agent update download is still closing")
+        messages: queue.Queue[bytes | Exception | None] = queue.Queue(maxsize=1)
+        cancelled = threading.Event()
+        response_lock = threading.Lock()
+        response: requests.Response | None = None
+
+        def publish(message: bytes | Exception | None) -> bool:
+            while not cancelled.is_set():
+                try:
+                    messages.put(message, timeout=0.1)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        def receive() -> None:
+            nonlocal response
+            failure: Exception | None = None
+            try:
+                with self.session.request(
+                    "GET", self._url(path), headers=headers, stream=True,
+                    timeout=min(self.config.request_timeout, self.config.agent_update_total_timeout),
+                    verify=self._tls_verify, allow_redirects=False,
+                ) as received:
+                    with response_lock:
+                        if cancelled.is_set():
+                            return
+                        response = received
+                    if received.status_code != 200:
+                        raise self._http_error("GET", path, received)
+                    content_length = received.headers.get("Content-Length")
+                    if content_length is not None:
+                        try:
+                            advertised = int(content_length)
+                        except ValueError as exc:
+                            raise ProtocolError("agent update Content-Length is invalid") from exc
+                        if advertised != expected_size:
+                            raise ProtocolError("agent update Content-Length does not match")
+                    for chunk in received.iter_content(chunk_size=1024 * 1024):
+                        if chunk and not publish(chunk):
+                            return
+            except Exception as exc:
+                failure = exc
+            finally:
+                with response_lock:
+                    response = None
+                self._update_transport.release()
+            publish(failure)
+
+        worker = threading.Thread(target=receive, name="agent-update-download", daemon=True)
+        try:
+            worker.start()
+        except BaseException:
+            self._update_transport.release()
+            raise
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ProtocolError("agent update download exceeded its total timeout")
+                try:
+                    item = messages.get(timeout=remaining)
+                except queue.Empty:
+                    raise ProtocolError("agent update download exceeded its total timeout") from None
+                if time.monotonic() >= deadline:
+                    raise ProtocolError("agent update download exceeded its total timeout")
+                if item is None:
+                    return
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            cancelled.set()
+            with response_lock:
+                if response is not None:
+                    # urllib3's shutdown interrupts a blocking body read
+                    # without taking the stream lock held by the reader.
+                    shutdown = getattr(response.raw, "shutdown", None)
+                    if shutdown is not None:
+                        try:
+                            shutdown()
+                        except (OSError, ValueError, RuntimeError):
+                            pass
+
     def download_agent_update(
         self,
         state: AgentState,
@@ -627,40 +722,16 @@ class RigPilotClient:
             "Authorization": f"Bearer {state.agent_secret}",
             "Accept": "application/zip",
         }
-        response: requests.Response | None = None
         written = 0
         digest = hashlib.sha256()
         destination_created = False
         deadline = time.monotonic() + self.config.agent_update_total_timeout
         try:
-            response = self.session.request(
-                "GET",
-                self._url(path),
-                headers=headers,
-                timeout=self.config.request_timeout,
-                verify=self._tls_verify,
-                stream=True,
-                allow_redirects=False,
-            )
-            if response.status_code != 200:
-                raise self._http_error("GET", path, response)
-            content_length = response.headers.get("Content-Length")
-            if content_length is not None:
-                try:
-                    advertised = int(content_length)
-                except ValueError as exc:
-                    raise ProtocolError(
-                        "agent update Content-Length is invalid"
-                    ) from exc
-                if advertised != expected_size:
-                    raise ProtocolError("agent update Content-Length does not match")
-
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with destination.open("xb") as handle:
+            chunks = self._update_chunks(path, headers, expected_size, deadline)
+            with destination.open("xb") as handle, closing(chunks):
                 destination_created = True
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                    if time.monotonic() > deadline:
-                        raise ProtocolError("agent update download exceeded its total timeout")
+                for chunk in chunks:
                     if not chunk:
                         continue
                     written += len(chunk)
@@ -692,9 +763,6 @@ class RigPilotClient:
                 except FileNotFoundError:
                     pass
             raise
-        finally:
-            if response is not None:
-                response.close()
 
     def post_result(
         self, state: AgentState, command_id: str, result: dict[str, Any]

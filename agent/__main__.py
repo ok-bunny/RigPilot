@@ -40,6 +40,7 @@ class AgentArgumentParser(argparse.ArgumentParser):
             parsed.stop_managed_mining_once,
             parsed.resume_managed_mining_once,
             parsed.repair_supervision_policy,
+            parsed.recover_state_history,
         )
         if sum(bool(value) for value in private_actions) > 1:
             self.error(
@@ -88,6 +89,10 @@ def build_parser() -> argparse.ArgumentParser:
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
+        "--recover-state-history", action="store_true",
+        help="offline: write a verified .recovered sibling for an oversized legacy state file",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="acknowledge authorized mutating commands without running them",
@@ -109,6 +114,11 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(
             args.config, packaged_defaults=bool(getattr(sys, "frozen", False))
         )
+        if args.recover_state_history:
+            from .state_history_recovery import recover_state_history
+            kept = recover_state_history(config.state_file, config.command_history_limit)
+            print(f"Verified state written to {config.state_file}.recovered ({kept} history entries).")
+            return 0
         if args.dry_run:
             config = config.with_dry_run(True)
         configure_logging(config.log_level, config.log_file)

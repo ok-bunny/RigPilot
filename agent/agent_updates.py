@@ -39,6 +39,7 @@ from .release_contract import (
     WindowsArchivePathError,
     canonical_windows_archive_parts,
 )
+from .miner_update_intent import update_mining_intent
 from .state import AgentState, _fsync_directory
 from .version import __version__
 
@@ -1253,11 +1254,30 @@ def _load_miner_resume_marker(
 
 def _remove_miner_resume_marker(path: Path) -> None:
     try:
-        path.unlink()
-    except FileNotFoundError:
-        return
+        path.unlink(missing_ok=True)
+        path.with_suffix(".flight").unlink(missing_ok=True)
     except OSError as exc:
         raise AgentUpdateError("managed miner resume marker cannot be removed") from exc
+
+
+def _load_resume_document_digest(path: Path, activation_id: str) -> str | None:
+    companion = path.with_suffix(".flight")
+    try:
+        info = companion.lstat()
+    except FileNotFoundError:
+        return None
+    if (_is_link_or_reparse(companion) or not stat.S_ISREG(info.st_mode) or info.st_size > 1024):
+        raise AgentUpdateError("managed miner update document binding is unsafe")
+    try:
+        document = json.loads(companion.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise AgentUpdateError("managed miner update document binding is invalid") from exc
+    if (not isinstance(document, dict) or set(document) != {"activation_id", "document_sha256"}
+            or document["activation_id"] != activation_id
+            or not isinstance(document["document_sha256"], str)
+            or not _DIGEST.fullmatch(document["document_sha256"])):
+        raise AgentUpdateError("managed miner update document binding is invalid")
+    return document["document_sha256"]
 
 
 def _managed_miner_update_residue_plan(
@@ -1449,6 +1469,44 @@ def _cleanup_managed_miner_residue_for_update(
     return identity, live_process_seen
 
 
+def _write_bound_miner_resume_marker(
+    path: Path, state: AgentState, command_id: str, activation_id: str,
+    manager: Any, miner_type: str, flight_sheet_id: str, *, durable_directory: bool,
+) -> None:
+    try:
+        identity = manager.update_resume_identity(include_document_digest=True)
+    except (AttributeError, ManagedMinerError) as exc:
+        raise AgentUpdateError("managed miner update identity cannot be verified before stop") from exc
+    fingerprint = identity.get("runtime_fingerprint") if isinstance(identity, Mapping) else None
+    document_digest = identity.get("document_sha256") if isinstance(identity, Mapping) else None
+    if (
+        not isinstance(document_digest, str) or not _DIGEST.fullmatch(document_digest)
+        or (fingerprint is not None and (not isinstance(fingerprint, str) or not _DIGEST.fullmatch(fingerprint)))
+        or miner_type == "declarative" or flight_sheet_id != flight_sheet_id.strip()
+        or any(ord(char) < 32 or ord(char) == 127 for char in flight_sheet_id)
+        or identity.get("miner_type") != miner_type
+        or identity.get("flight_sheet_id") != flight_sheet_id
+    ):
+        raise AgentUpdateError("managed miner configuration does not match the running miner before stop")
+    # Older v1 Agents understand precisely the schema-2 fields below. Keep
+    # the full local document binding beside it and publish that binding first.
+    _atomic_json(path.with_suffix(".flight"), {
+        "activation_id": activation_id, "document_sha256": document_digest,
+    }, durable_directory=durable_directory)
+    _atomic_json(path, {
+        "schema_version": 2,
+        "protocol": "v1",
+        "activation_id": activation_id,
+        "command_id": command_id,
+        "agent_id": state.agent_id,
+        "miner_type": miner_type,
+        "flight_sheet_id": flight_sheet_id,
+        "runtime_fingerprint": fingerprint,
+        "resume_required": True,
+    }, durable_directory=durable_directory)
+
+
+@update_mining_intent
 def _stop_managed_miner_for_update(
     config: AgentConfig,
     root: Path,
@@ -1485,18 +1543,9 @@ def _stop_managed_miner_for_update(
         miner_type = identity["miner_type"]
         flight_sheet_id = identity["flight_sheet_id"]
         if live_process_seen:
-            _atomic_json(
-                marker_path,
-                {
-                    "schema_version": 1,
-                    "activation_id": activation_id,
-                    "command_id": command_id,
-                    "agent_id": state.agent_id,
-                    "miner_type": miner_type,
-                    "flight_sheet_id": flight_sheet_id,
-                    "resume_required": True,
-                },
-                durable_directory=data_root is not None,
+            _write_bound_miner_resume_marker(
+                marker_path, state, command_id, activation_id, manager,
+                miner_type, flight_sheet_id, durable_directory=data_root is not None,
             )
         _identity, cleaned_live_process = _cleanup_managed_miner_residue_for_update(
             manager,
@@ -1521,18 +1570,9 @@ def _stop_managed_miner_for_update(
         or len(flight_sheet_id) > 64
     ):
         raise AgentUpdateError("managed miner identity is invalid before update")
-    _atomic_json(
-        marker_path,
-        {
-            "schema_version": 1,
-            "activation_id": activation_id,
-            "command_id": command_id,
-            "agent_id": state.agent_id,
-            "miner_type": miner_type,
-            "flight_sheet_id": flight_sheet_id,
-            "resume_required": True,
-        },
-        durable_directory=data_root is not None,
+    _write_bound_miner_resume_marker(
+        marker_path, state, command_id, activation_id, manager,
+        miner_type, flight_sheet_id, durable_directory=data_root is not None,
     )
     try:
         stopped = manager.stop()
@@ -1564,6 +1604,7 @@ def _stop_managed_miner_for_update(
     return True
 
 
+@update_mining_intent
 def _resume_managed_miner_marker(
     config: AgentConfig,
     root: Path,
@@ -1586,22 +1627,26 @@ def _resume_managed_miner_marker(
     )
     if marker is None:
         return False
-    if marker.get("schema_version") == 2:
+    document_digest = _load_resume_document_digest(marker_path, activation_id)
+    if document_digest is not None and marker["schema_version"] != 2:
+        raise AgentUpdateError("managed miner update document binding is invalid for this marker")
+    bound = document_digest is not None or marker.get("runtime_fingerprint") is not None
+    if bound:
         try:
-            configured_identity = manager.update_resume_identity()
+            if document_digest is None:
+                configured_identity = manager.update_resume_identity()
+            else:
+                configured_identity = manager.update_resume_identity(include_document_digest=True)
         except (AttributeError, ManagedMinerError) as exc:
             raise AgentUpdateError(
                 "managed miner update identity cannot be verified before resume"
             ) from exc
         if (
             not isinstance(configured_identity, Mapping)
-            or set(configured_identity)
-            != {"miner_type", "flight_sheet_id", "runtime_fingerprint"}
             or configured_identity.get("miner_type") != marker["miner_type"]
-            or configured_identity.get("flight_sheet_id")
-            != marker["flight_sheet_id"]
-            or configured_identity.get("runtime_fingerprint")
-            != marker["runtime_fingerprint"]
+            or configured_identity.get("flight_sheet_id") != marker["flight_sheet_id"]
+            or configured_identity.get("runtime_fingerprint") != marker["runtime_fingerprint"]
+            or configured_identity.get("document_sha256") != document_digest
         ):
             raise AgentUpdateError(
                 "managed miner update identity does not match the resume marker"
@@ -1625,6 +1670,11 @@ def _resume_managed_miner_marker(
         if consume_marker:
             _remove_miner_resume_marker(marker_path)
         return True
+    if not bound:
+        # Older staging recorded only a sheet ID. A stopped sheet may have
+        # been edited or explicitly stopped before upgrading to this Agent.
+        _remove_miner_resume_marker(marker_path)
+        return False
     try:
         restarted = manager.restart()
     except ManagedMinerError as exc:

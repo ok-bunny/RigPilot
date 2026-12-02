@@ -63,6 +63,43 @@ Production URLs must use HTTPS. Certificate verification cannot be disabled;
 loopback server, unless `allow_insecure_http` is explicitly enabled for a
 development environment.
 
+## Recovering an oversized legacy state file
+
+Older Agents could save more than 64 MiB of command history with a high
+`command_history_limit`. If an existing installation fails to read such a file,
+stop its Agent and keep it offline throughout recovery. Use a build containing
+`--recover-state-history`, the existing configuration and the account that owns
+the state file. On Linux the source must be a regular private file (mode 0600).
+
+From the source root on Linux, run
+
+```sh
+python3 -m agent --config /etc/rigpilot-agent/config.json --recover-state-history
+```
+
+From the extracted full package on Windows, run the following in PowerShell,
+substituting the existing installation's config path when it differs
+
+```powershell
+.\RigPilotAgent.exe --config "$env:ProgramData\RigPilotAgentPortable\data\config.json" --recover-state-history
+```
+
+This offline command reads the older Agent's compact JSON format, keeps the
+enrollment identity, heartbeat interval and workload counters, and retains the
+newest command results that fit both limits. It validates the result with the
+normal state reader and creates a private sibling named `<state_file>.recovered`.
+The original remains in place. An existing recovered file, malformed state,
+changed source, or unsupported input produces an error. The legacy scan is
+bounded to 2 GiB, 10,000 entries and 256 KiB per entry.
+
+After a successful exit, verify the printed path and retained count. Keep both
+files inside the protected installation directory. With the Agent still stopped,
+replace the configured state file atomically with its verified sibling using a
+same-directory rename/replace operation. Preserve the Agent account's access.
+Start the Agent normally and confirm its existing device receives an authenticated
+heartbeat under the same ID. If recovery fails, retain the original for local
+review. Both files contain the device secret.
+
 ## Server protocol
 
 - `POST /api/agent/enroll` with the one-time token and host identity, only after
