@@ -1909,8 +1909,10 @@ def test_startup_readiness_timeout_stops_new_exact_process(
     ).exists()
 
 
+@pytest.mark.parametrize("reuse_id", [False, True])
+@pytest.mark.parametrize("phase", ["mutating", "target_ready"])
 def test_interrupted_transition_restarts_previous_flight(
-    tmp_path: Path,
+    tmp_path: Path, reuse_id: bool, phase: str,
     monkeypatch: pytest.MonkeyPatch,
 ):
     cfg = managed_config(tmp_path)
@@ -1922,14 +1924,15 @@ def test_interrupted_transition_restarts_previous_flight(
     assert cfg.flight_sheet_file is not None
     cfg.flight_sheet_file.parent.mkdir(parents=True, exist_ok=True)
     cfg.flight_sheet_file.write_text(json.dumps(previous), encoding="utf-8")
-    target = document(package)
-    target["flight_sheet_id"] = "flight-target"
+    target = document(package, extra_config={"cpu_threads": 8})
+    if not reuse_id:
+        target["flight_sheet_id"] = "flight-target"
     manager = ManagedMinerManager(cfg, system_name="Windows")
     manager.begin_flight_transition(
         target,
         previous_was_running=True,
     )
-    manager.mark_flight_transition_phase("flight-target", "mutating")
+    manager.mark_flight_transition_phase(target["flight_sheet_id"], phase)
     events: list[str] = []
     monkeypatch.setattr(
         manager,

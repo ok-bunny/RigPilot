@@ -1340,7 +1340,7 @@ def _managed_process_truth(
         or re.fullmatch(r"[0-9a-f]{64}", record["wsl_cache_key"]) is None
         or not isinstance(record.get("wsl_guest_executable"), str)
         or not wsl_cached_executable_matches(
-            record["wsl_guest_executable"], record["wsl_cache_key"]
+            record["wsl_guest_executable"], record["wsl_cache_key"], record.get("wsl_token")
         )
     ):
         return "error", False, "managed WSL cache identity is invalid", record

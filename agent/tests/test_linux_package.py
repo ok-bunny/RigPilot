@@ -261,9 +261,8 @@ def test_ubuntu_uninstaller_removes_only_its_validated_ssh_dropin():
     assert "systemctl reload-or-restart ssh.service" in remover
     assert 'mv -fT -- "${backup}" "${LAN_SSH_DROPIN}"' in remover
     assert "systemctl disable --now ssh.service" not in remover
-    assert remover.index("remove_managed_lan_ssh_dropin") < remover.index(
-        "systemctl disable --now rigpilot-agent.service"
-    )
+    stop_units = "for unit in rigpilot-agent-update-recovery.timer rigpilot-agent-update-recovery.service rigpilot-agent.service; do"
+    assert remover.index(stop_units) < remover.index('\nremove_managed_lan_ssh_dropin\n')
 
 
 def test_ubuntu_installer_creates_version_slot_and_rolls_back_activation():

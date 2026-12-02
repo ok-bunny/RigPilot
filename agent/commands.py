@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .config import AgentConfig
 from .fsutil import is_link_or_reparse as _is_link_or_reparse
+from .miner_update_intent import mining_intent
 from .agent_updates import (
     AGENT_UPDATE_ACTION,
     AgentUpdateError,
@@ -1574,31 +1575,6 @@ class CommandExecutor:
         *,
         agent_state: AgentState | None = None,
     ) -> CommandOutcome:
-        if command.action == "apply_flight_sheet" and self.config.miner_packages_dir is not None:
-            from .miner_cache_cleanup import cache_operation_lock, MinerCacheCleanupError
-            try:
-                # Hold one boundary from package download through the pending
-                # and active flight switch and owned process launch. A cleanup
-                # in another Agent process cannot delete the new target in the
-                # interval between install and committing its reference.
-                with cache_operation_lock(self.config.miner_packages_dir, wait_seconds=30.0):
-                    return self._execute_authorized(
-                        command,
-                        agent_state=agent_state,
-                    )
-            except MinerCacheCleanupError as exc:
-                return CommandOutcome(status="failed", result={}, error=exc.reason)
-        return self._execute_authorized(
-            command,
-            agent_state=agent_state,
-        )
-
-    def _execute_authorized(
-        self,
-        command: Command,
-        *,
-        agent_state: AgentState | None = None,
-    ) -> CommandOutcome:
         try:
             self.authorize(command)
         except CommandRejected as exc:
@@ -1626,6 +1602,23 @@ class CommandExecutor:
                 result={"dry_run": True, "action": command.action},
             )
 
+        if command.action in {"apply_flight_sheet", "stop_mining", "restart_mining", "remove_flight_sheet"}:
+            try:
+                with mining_intent(self.config, explicit=True):
+                    if command.action == "apply_flight_sheet" and self.config.miner_packages_dir is not None:
+                        # Lock ordering is intent before cache, including the
+                        # download through publication of the new flight.
+                        from .miner_cache_cleanup import cache_operation_lock
+                        with cache_operation_lock(self.config.miner_packages_dir, wait_seconds=30.0):
+                            return self._perform_command(command, agent_state)
+                    return self._perform_command(command, agent_state)
+            except (OSError, RuntimeError) as exc:
+                return CommandOutcome(status="failed", result={}, error=str(exc))
+        return self._perform_command(command, agent_state)
+
+    def _perform_command(
+        self, command: Command, agent_state: AgentState | None,
+    ) -> CommandOutcome:
         try:
             if command.action == UPDATE_FORENSICS_ACTION:
                 return CommandOutcome(

@@ -35,6 +35,18 @@ def atomic(path,data,mode):
         os.chown(temp,0,0);os.chmod(temp,mode);os.replace(temp,path)
     finally:
         if temp.exists():temp.unlink()
+
+
+def prepare_factory_machine_id(root):
+    path = safe(root, 'etc/machine-id')
+    if path.exists():
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size or info.st_nlink != 1:
+            raise RuntimeError('Factory machine-id must be an empty regular file with one link')
+    # The first boot populates this file. networkd needs it after a cold reboot.
+    atomic(path, b'', 0o444)
+
+
 def installed_dkms_executables(root,data):
     # The caller pins the archive SHA; verify every executable it contains.
     executables=[]
@@ -119,6 +131,7 @@ def main():
     for name in ['etc/systemd/system/rigpilotos-wifi-bootstrap.service','etc/systemd/system/rigpilotos-wifi-bootstrap.path','etc/systemd/system/rigpilotos-wifi-bootstrap.timer','usr/libexec/rigpilotos-wifi-bootstrap','etc/systemd/system/multi-user.target.wants/wpa_supplicant.service','etc/systemd/system/dbus-fi.w1.wpa_supplicant1.service','usr/share/dbus-1/system-services/fi.w1.wpa_supplicant1.service','usr/lib/systemd/system/wpa_supplicant.service','usr/lib/systemd/system/wpa_supplicant@.service','usr/lib/systemd/system/wpa_supplicant-nl80211@.service','usr/lib/systemd/system/wpa_supplicant-wired@.service']:
         path=safe(root,name)
         if path.exists() or path.is_symlink():raise RuntimeError('Wi-Fi runtime remains in factory image: '+name)
+    prepare_factory_machine_id(root)
     values.update(BUILD_REVISION=args.build_revision,HUGETLB_DEFAULT_RESERVATION='none',DKMS_RETAINED_VERSION=VERSION,DKMS_RETAINED_SHA256=DEB_SHA)
     atomic(release,(''.join(k+'='+v+'\n' for k,v in values.items())).encode(),0o644)
     directory=safe(root,'usr/share/rigpilotos');directory.mkdir(exist_ok=True)

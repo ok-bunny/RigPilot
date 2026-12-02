@@ -747,3 +747,23 @@ test('disabling the second leg preserves its unsaved current-miner values', asyn
   assert.equal(h.calls.length, 1, h.node('flightError').textContent);
   assert.equal(h.calls[0].options.body.secondary, null);
 });
+
+test('official platform packages are selectable in native and WSL compatibility cards', () => {
+  const h = fixture();
+  const version = h.state.managedMiners.find(miner => miner.id === 'xmrig').versions[0];
+  version.assets = {
+    windows: {filename: 'windows.zip', package_id: 'builtin-xmrig-windows', available: true},
+    linux: {filename: 'linux.tar.gz', package_id: 'builtin-xmrig-linux', available: true},
+  };
+  h.select('flight', 'xmrig', 'randomx');
+  const output = h.node('flightMinerVersionCompatibility');
+  assert.match(output.innerHTML, /platform-asset available"><strong>Windows<\/strong><code>windows\.zip/);
+  assert.match(output.innerHTML, /platform-asset available"><strong>Linux<\/strong><code>linux\.tar\.gz/);
+  h.node('flightExecutionMode').value = 'wsl';
+  h.context.renderManagedVersionCompatibility('flight');
+  assert.match(output.innerHTML, /platform-asset available"><strong>WSL · Linux NVIDIA<\/strong><code>linux\.tar\.gz/);
+  assert.doesNotMatch(output.innerHTML, /windows\.zip/);
+  version.assets.linux.available = false;
+  h.context.renderManagedVersionCompatibility('flight');
+  assert.match(output.innerHTML, /platform-asset unavailable/);
+});

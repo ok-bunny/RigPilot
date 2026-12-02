@@ -1118,3 +1118,28 @@ def test_generic_same_name_flight_does_not_block_log_semantics(tmp_path, monkeyp
 @pytest.mark.parametrize("adapter_id", ["org.lolliedieb.lolminer", "org.hashraptor.forgeminer"])
 def test_structured_retired_adapter_id_remains_a_retired_log_identity(adapter_id):
     assert miner_logs_module._retired_log_identity({"adapter_id": adapter_id}) in {"lolminer", "forgeminer"}
+
+@pytest.mark.parametrize("valid_dir", [True, False])
+def test_seine_current_private_api_record_in_log_snapshot(tmp_path, valid_dir):
+    from agent.tests.test_managed_miners import FakeProcess
+
+    cfg = config(tmp_path)
+    write_status(cfg, "seine")
+    runtime = cfg.managed_miner_runtime_dir
+    executable = cfg.miner_packages_dir / "builtin-seine-test" / "seine"
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    argv = [str(executable), "--mode", "pool"]
+    process = FakeProcess(7654, executable, 123456.0, argv)
+    write_process_record(cfg, executable, miner_type="seine")
+    path = runtime / "managed-miner-process.json"
+    record = json.loads(path.read_text())
+    record.update(version=7, pid=process.pid, create_time=process.created,
+                  argv_sha256=managed_argv_fingerprint(argv, executable=executable),
+                  api_port=25555, survives_agent_restart=True,
+                  seine_data_dir=str((runtime if valid_dir else tmp_path) / "seine-data" / ("a" * 64)))
+    path.write_text(json.dumps(record))
+    logs = collect_managed_miner_logs(cfg, process_factory=lambda _: process,
+                                      process_iter_factory=lambda: [process])
+    assert logs["miner_type"] == "seine"
+    assert logs["running"] is valid_dir

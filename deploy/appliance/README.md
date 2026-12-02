@@ -13,7 +13,7 @@ From the repository root, run `sh scripts/prepare-unix-modes.sh` before building
    - `linux-image-generic_6.8.0-142.142_amd64.deb`
    - `linux-headers-generic_6.8.0-142.142_amd64.deb`
 
-3. Use a Linux build machine with a dedicated blank target disk, at least 6,000,000,000 bytes. The builder needs root privileges, debootstrap, the GPT/filesystem tools listed in the script, mount and chroot support, the specified Ubuntu packages, and a compatible static `/bin/qemu-x86_64` emulator. Run `bash deploy/appliance/build-rigpilotos-target.sh --help` for the argument list. Supply the full Agent archive, its version, the NVIDIA installer, the `rootfs-overlay` directory and your build revision. **The target device passed to both `--target-device` and `--erase-confirm` will be erased.**
+3. Use a Linux build machine with a dedicated blank target disk, at least 6,000,000,000 bytes. The builder needs root privileges, debootstrap, the GPT/filesystem tools listed in the script, mount and chroot support, the specified Ubuntu packages, and binutils and a static `qemu-x86_64-static` or `qemu-x86_64` user emulator. Run `bash deploy/appliance/build-rigpilotos-target.sh --help` for the argument list. Supply the full Agent archive, its version, the NVIDIA installer, the `rootfs-overlay` directory and your build revision. **The target device passed to both `--target-device` and `--erase-confirm` will be erased.**
 
 ## Configure one device
 

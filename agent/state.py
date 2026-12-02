@@ -524,33 +524,56 @@ def save_state(path: Path, state: AgentState, history_limit: int = 200) -> None:
         state.command_history.items(),
         key=lambda item: str(item[1].get("completed_at", "")),
     )[-history_limit:]
-    state.command_history = dict(history_items)
     payload = {
         "agent_id": state.agent_id,
         "agent_secret": state.agent_secret,
         "enrolled_at": state.enrolled_at,
         "heartbeat_interval": state.heartbeat_interval,
-        "command_history": state.command_history,
         "workload_counter_state": state.workload_counter_state,
     }
+    # The compact encoder escapes non-ASCII characters so these lengths are
+    # exact UTF-8 byte counts. Keep a contiguous suffix of the newest results.
+    def encode(value: Any) -> bytes:
+        return json.dumps(value, separators=(",", ":"), sort_keys=True).encode("ascii")
+
+    prefix = encode(payload)[:-1] + b',"command_history":{'
+    remaining = _MAX_STATE_FILE_BYTES - len(prefix) - len(b"}}")
+    if remaining < 0:
+        raise StateError("state identity and counters exceed the state file byte limit")
+    entries: list[bytes] = []
+    for key, value in reversed(history_items):
+        entry = encode(key) + b":" + encode(value)
+        required = len(entry) + bool(entries)
+        if required > remaining:
+            if not entries:
+                raise StateError("latest command result exceeds the state file byte limit")
+            break
+        remaining -= required
+        entries.append(entry)
+    kept_history = dict(history_items[len(history_items) - len(entries):])
     temp_name: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
+            mode="wb",
             dir=path.parent,
             prefix=f".{path.name}.",
             suffix=".tmp",
             delete=False,
         ) as handle:
             temp_name = handle.name
-            json.dump(payload, handle, separators=(",", ":"), sort_keys=True)
+            handle.write(prefix)
+            for index, entry in enumerate(reversed(entries)):
+                if index:
+                    handle.write(b",")
+                handle.write(entry)
+            handle.write(b"}}")
             handle.flush()
             os.fsync(handle.fileno())
         if os.name != "nt":
             os.chmod(temp_name, 0o600)
         os.replace(temp_name, path)
         temp_name = None
+        state.command_history = kept_history
         if os.name != "nt":
             os.chmod(path, 0o600)
             _fsync_directory(path.parent)

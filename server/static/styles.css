@@ -1499,8 +1499,10 @@ input::placeholder, textarea::placeholder { color: var(--muted-2); opacity: 1; }
   }
   .agent-release-platform-filter select { width: 148px; }
   #agentReleasesPage .agent-update-history-panel > .panel-head { min-height: 0; padding: 14px; }
-}/* Credential inputs intentionally keep native password-manager typography.
-   Chromium/Edge paints saved-password previews in a closed UA shadow tree{ width: min(1120px, calc(100vw - 28px)); }
+}
+
+/* Credential inputs use native password-manager typography because Chromium
+   paints saved-password previews in a closed UA shadow tree. */
 .flight-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; justify-content: space-between; margin: 8px 0 14px; }
 
 .hiveos-badge { display: inline-flex; align-items: center; flex: 0 0 auto; width: fit-content; padding: 4px 9px; border: 1px solid var(--accent-border); border-radius: 999px; background: var(--accent-surface); color: var(--lime); font-size: 11px; font-weight: 800; line-height: 1.2; letter-spacing: .04em; }

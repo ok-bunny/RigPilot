@@ -9,7 +9,6 @@ directory.
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import stat
@@ -29,6 +28,7 @@ from .managed_miners import (
     MANAGED_MINER_TYPES,
     MINER_ADAPTERS,
     ManagedMinerError,
+    ManagedMinerManager,
     _managed_role_runtime,
     _wsl_identity_from_record,
 )
@@ -39,7 +39,6 @@ from .process_identity import (
 from .wsl_mining import (
     WslMiningError,
     query_wsl_guest,
-    wsl_cached_executable_matches,
     wsl_executable_path,
 )
 
@@ -140,92 +139,16 @@ def _read_small_json(path: Path) -> dict[str, Any] | None:
 
 
 def _valid_process_record(runtime: Path) -> dict[str, Any] | None:
-    value = _read_small_json(runtime / "managed-miner-process.json")
-    if value is None:
-        return None
-    if value.get("miner_type") == "hiveos" or value.get("version") == 6:
-        # HiveOS sessions were removed; their records carry no native identity.
-        return None
-    legacy = {
-        "version",
-        "pid",
-        "executable",
-        "create_time",
-        "miner_type",
-        "flight_sheet_id",
-        "started_at",
-    }
-    version_one = legacy | {"survives_agent_restart"}
-    version_two = version_one | {"argv_sha256", "api_port"}
-    version_three = version_two | {"execution_mode", "target_executable"}
-    version_four = version_three | {
-        "wsl_token",
-        "wsl_guest_executable",
-        "wsl_identity",
-    }
-    version_five = version_four | {"wsl_cache_key"}
-    fields = frozenset(value)
-    version = value.get("version")
-    if not (
-        (version == 1 and fields in {frozenset(legacy), frozenset(version_one)})
-        or (version == 2 and fields == frozenset(version_two))
-        or (version == 3 and fields == frozenset(version_three))
-        or (version == 4 and fields == frozenset(version_four))
-        or (version == 5 and fields == frozenset(version_five))
-    ):
-        return None
-    created = value.get("create_time")
     try:
-        finite_created = (
-            not isinstance(created, bool) and isinstance(created, (int, float))
-            and math.isfinite(float(created))
-        )
-    except OverflowError:
-        finite_created = False
-    if (
-        isinstance(value.get("pid"), bool)
-        or not isinstance(value.get("pid"), int)
-        or value["pid"] <= 0
-        or not isinstance(value.get("miner_type"), str)
-        or value["miner_type"] not in _MINER_TYPES
-        or not isinstance(value.get("executable"), str)
-        or not value["executable"]
-        or not finite_created
-        or not isinstance(value.get("flight_sheet_id"), str)
-        or not isinstance(value.get("started_at"), str)
-        or (
-            version in {3, 4, 5}
-            and (
-                value.get("execution_mode") != "wsl"
-                or not isinstance(value.get("target_executable"), str)
-                or not value["target_executable"]
-                or len(value["target_executable"]) > 4096
-                or not Path(value["target_executable"]).is_absolute()
-            )
-        )
-    ):
+        value = ManagedMinerManager._read_process_state(runtime / "managed-miner-process.json")
+    except ManagedMinerError:
         return None
-    restart_safe = value.get("survives_agent_restart", False)
-    if not isinstance(restart_safe, bool):
+    if value is None or value["miner_type"] not in _MINER_TYPES or not value["executable"]:
         return None
-    if version in {2, 3, 4, 5} and (
-        not isinstance(value.get("argv_sha256"), str)
-        or len(value["argv_sha256"]) != 64
-        or any(character not in "0123456789abcdef" for character in value["argv_sha256"])
-        or isinstance(value.get("api_port"), bool)
-        or not isinstance(value.get("api_port"), int)
-        or not 1024 <= value["api_port"] <= 65535
-    ):
-        return None
-    if version == 5 and (
-        not isinstance(value.get("wsl_cache_key"), str)
-        or re.fullmatch(r"[0-9a-f]{64}", value["wsl_cache_key"]) is None
-        or not isinstance(value.get("wsl_guest_executable"), str)
-        or not wsl_cached_executable_matches(
-            value["wsl_guest_executable"], value["wsl_cache_key"]
-        )
-    ):
-        return None
+    if value["version"] == 7:
+        data_dir = Path(value["seine_data_dir"])
+        if data_dir.parent != runtime / "seine-data" or not re.fullmatch("[0-9a-f]{64}", data_dir.name):
+            return None
     return value
 
 

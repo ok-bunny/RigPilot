@@ -683,3 +683,94 @@ def test_nonfinite_controller_heartbeat_interval_is_rejected(monkeypatch, value,
             )
         else:
             client.enroll("enrollment-token", _host())
+
+
+@pytest.mark.parametrize("blocked_at", ["headers", "body"])
+def test_update_total_deadline_cleans_destination_with_transport_still_reading(tmp_path, monkeypatch, blocked_at):
+    import dataclasses
+    import threading
+    import time
+
+    client = _client()
+    client.config = dataclasses.replace(client.config, agent_update_total_timeout=0.2)
+    release = threading.Event()
+    started = threading.Event()
+    closed = threading.Event()
+    response = _response(200, b"data")
+    response._content_consumed = True
+
+    def request(*args, **kwargs):
+        if blocked_at == "headers":
+            started.set()
+            release.wait(5)
+        return response
+
+    def chunks(*args, **kwargs):
+        if blocked_at == "body":
+            started.set()
+            release.wait(5)
+        yield b"data"
+
+    monkeypatch.setattr(client.session, "request", request)
+    monkeypatch.setattr(response, "iter_content", chunks)
+    monkeypatch.setattr(response, "close", closed.set)
+    target = tmp_path / "release.zip"
+    try:
+        before = time.monotonic()
+        with pytest.raises(ProtocolError, match="total timeout"):
+            client.download_agent_update(
+                AgentState.new("agent-id", "secret"), "/api/agent/updates/id/download", target,
+                expected_size=4, expected_sha256="a" * 64, max_bytes=4,
+            )
+        assert started.is_set() and time.monotonic() - before < 2
+        assert not target.exists()
+        target.write_bytes(b"retry owns this path")
+    finally:
+        release.set()
+    assert closed.wait(2)
+    assert target.read_bytes() == b"retry owns this path"
+
+
+def test_update_body_timeout_releases_real_loopback_transport(tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    sent = threading.Event()
+    finish = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "16")
+            self.end_headers()
+            self.wfile.write(b"1")
+            self.wfile.flush()
+            sent.set()
+            finish.wait(5)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        peer = threading.Thread(target=server.handle_request, daemon=True)
+        peer.start()
+        session = requests.Session()
+        session.trust_env = False
+        client = RigPilotClient(AgentConfig(
+            server_url=f"http://127.0.0.1:{server.server_port}", state_file=tmp_path / "state.json",
+            request_timeout=5, agent_update_total_timeout=0.5,
+        ), session=session)
+        target = tmp_path / "release.zip"
+        try:
+            with pytest.raises(ProtocolError, match="total timeout"):
+                client.download_agent_update(
+                    AgentState.new("agent-id", "secret"), "/api/agent/updates/id/download", target,
+                    expected_size=16, expected_sha256="a" * 64, max_bytes=16,
+                )
+            assert sent.is_set() and not target.exists()
+            assert client._update_transport.acquire(timeout=1)
+            client._update_transport.release()
+        finally:
+            finish.set()
+            peer.join(5)
+            session.close()

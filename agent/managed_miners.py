@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from ctypes import wintypes
 import errno
 import hashlib
+import secrets
 import json
 import logging
 import math
@@ -72,6 +73,7 @@ from .process_identity import (
     remove_managed_process_record_if_unchanged,
     scan_managed_process_replacement,
 )
+from .miner_update_intent import explicit_mining_intent, mining_file_lock, recovered_mining_intent
 from .windows_active_user import WindowsActiveUserError
 from .windows_active_user import popen as active_user_popen
 from .wsl_mining import (
@@ -85,6 +87,7 @@ from .wsl_mining import (
     wait_wsl_guest_ready,
     wsl_cached_executable_matches,
     wsl_executable_path,
+    wsl_launch_executable,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -2293,13 +2296,14 @@ def _pending_secondary_marker_path(runtime: Path) -> Path:
 
 
 def _write_pending_secondary_marker(
-    runtime: Path, *, flight_sheet_id: str, delay_seconds: float
+    runtime: Path, *, flight_sheet_id: str, delay_seconds: float, token: str
 ) -> None:
     now = time.time()
     _write_private_json(
         _pending_secondary_marker_path(runtime),
         {
             "version": 1,
+            "token": token,
             "flight_sheet_id": flight_sheet_id,
             "delay_seconds": float(delay_seconds),
             "scheduled_at": datetime.now(timezone.utc).isoformat(
@@ -2342,7 +2346,7 @@ def load_pending_secondary_marker(runtime: Path) -> dict[str, Any] | None:
         or isinstance(delay, bool)
         or not isinstance(delay, (int, float))
         or not math.isfinite(float(delay))
-        or float(delay) <= 0.0
+        or float(delay) < 0.0
         or isinstance(deadline, bool)
         or not isinstance(deadline, (int, float))
         or not math.isfinite(float(deadline))
@@ -2351,6 +2355,7 @@ def load_pending_secondary_marker(runtime: Path) -> dict[str, Any] | None:
     if time.time() > float(deadline) + _SECONDARY_START_MARKER_GRACE_SECONDS:
         return None
     return {
+        "token": value.get("token"),
         "flight_sheet_id": flight_sheet_id,
         "delay_seconds": float(delay),
         "deadline_epoch": float(deadline),
@@ -2362,11 +2367,8 @@ def _remove_pending_secondary_marker(
 ) -> None:
     """Unlink the durable pending-start marker, optionally identity-checked.
 
-    Today every writer and remover runs on the main thread, so the check is
-    defense in depth; if a future change ever moves a cancel or recovery
-    path off the main thread, re-reading the marker's ``flight_sheet_id``
-    keeps a stale unlink from destroying a newer handle's restart recovery.
-    An unreadable or old-format marker is removed as before.
+    Shared launch and recovery paths verify the token under the file lock.
+    Older callers can additionally constrain removal to a specific flight.
     """
 
     path = _pending_secondary_marker_path(runtime)
@@ -2403,17 +2405,28 @@ def _remove_pending_secondary_marker(
         )
 
 
-class _DeferredSecondaryStartHandle:
-    __slots__ = ("runtime", "flight_sheet_id", "delay_seconds", "cancel_event", "thread")
+def _secondary_launch_lock(runtime: Path):
+    return mining_file_lock(runtime, name=".secondary-start.lock")
 
-    def __init__(
-        self, runtime: Path, flight_sheet_id: str, delay_seconds: float
-    ) -> None:
+
+class _DeferredSecondaryStartHandle:
+    def __init__(self, runtime: Path, flight_sheet_id: str, delay_seconds: float) -> None:
         self.runtime = runtime
         self.flight_sheet_id = flight_sheet_id
         self.delay_seconds = delay_seconds
+        self.token = secrets.token_hex(16)
         self.cancel_event = threading.Event()
         self.thread: threading.Thread | None = None
+
+    def owns_marker(self) -> bool:
+        record = _snapshot_private_json(
+            _pending_secondary_marker_path(self.runtime), "pending secondary start marker"
+        )
+        return record is not None and record.get("token") == self.token
+
+    def join_cancelled(self) -> None:
+        if self.thread is not None:
+            self.thread.join(timeout=_SECONDARY_START_CANCEL_JOIN_SECONDS)
 
 
 _secondary_start_state_lock = threading.Lock()
@@ -2425,7 +2438,8 @@ def _schedule_deferred_secondary_start(
     starter: Callable[[_DeferredSecondaryStartHandle], None],
     *,
     packages_dir: Path | None,
-) -> None:
+    recovered_marker: Mapping[str, Any] | None = None,
+) -> bool:
     """Arm one deferred secondary start, replacing any previous pending one.
 
     The durable marker is committed before the waiter thread starts so a
@@ -2434,11 +2448,6 @@ def _schedule_deferred_secondary_start(
     """
 
     global _deferred_secondary_start_handle
-    _write_pending_secondary_marker(
-        handle.runtime,
-        flight_sheet_id=handle.flight_sheet_id,
-        delay_seconds=handle.delay_seconds,
-    )
     previous: _DeferredSecondaryStartHandle | None = None
 
     def runner() -> None:
@@ -2486,62 +2495,68 @@ def _schedule_deferred_secondary_start(
             daemon=True,
         )
     except RuntimeError as exc:
-        _remove_pending_secondary_marker(
-            handle.runtime, expected_flight_sheet_id=handle.flight_sheet_id
-        )
         raise ManagedMinerError(
             "deferred secondary start thread cannot be created"
         ) from exc
-    with _secondary_start_state_lock:
-        previous = _deferred_secondary_start_handle
-        _deferred_secondary_start_handle = handle
-    if previous is not None and previous is not handle:
-        previous.cancel_event.set()
-        if previous.thread is not None:
-            previous.thread.join(timeout=_SECONDARY_START_CANCEL_JOIN_SECONDS)
-    try:
-        handle.thread.start()
-    except RuntimeError as exc:
-        with _secondary_start_state_lock:
-            if _deferred_secondary_start_handle is handle:
-                _deferred_secondary_start_handle = None
-        _remove_pending_secondary_marker(
-            handle.runtime, expected_flight_sheet_id=handle.flight_sheet_id
+    start_error = None
+    with _secondary_start_state_lock, _secondary_launch_lock(handle.runtime):
+        if recovered_marker is not None and load_pending_secondary_marker(handle.runtime) != recovered_marker:
+            return False
+        _write_pending_secondary_marker(
+            handle.runtime, flight_sheet_id=handle.flight_sheet_id,
+            delay_seconds=handle.delay_seconds, token=handle.token,
         )
-        raise ManagedMinerError(
-            "deferred secondary start thread cannot be started"
-        ) from exc
+        previous = _deferred_secondary_start_handle
+        if previous is not None:
+            previous.cancel_event.set()
+        _deferred_secondary_start_handle = handle
+        try:
+            handle.thread.start()
+        except RuntimeError as exc:
+            _deferred_secondary_start_handle = None
+            _remove_pending_secondary_marker(handle.runtime)
+            start_error = exc
+    if previous is not None:
+        previous.join_cancelled()
+    if start_error is not None:
+        raise ManagedMinerError("deferred secondary start thread cannot be started") from start_error
+    return True
 
 
-def cancel_deferred_secondary_start(reason: str) -> bool:
-    """Immediately cancel a pending deferred secondary start.
-
-    Returns True when a pending start existed and was interrupted.  A waiter
-    still inside its launch window is asked to stop and given a short, bounded
-    join so stop/switch/shutdown command chains are never blocked.
-    """
+def cancel_deferred_secondary_start(reason: str, runtime: Path | None = None) -> bool:
+    """Revoke pending work, including a start owned by a different Agent process."""
 
     global _deferred_secondary_start_handle
     with _secondary_start_state_lock:
         handle = _deferred_secondary_start_handle
-        _deferred_secondary_start_handle = None
-    if handle is None:
-        return False
-    handle.cancel_event.set()
-    if handle.thread is not None:
-        handle.thread.join(timeout=_SECONDARY_START_CANCEL_JOIN_SECONDS)
-    _remove_pending_secondary_marker(
-        handle.runtime, expected_flight_sheet_id=handle.flight_sheet_id
-    )
-    LOGGER.info(
-        "deferred secondary start cancelled",
-        extra={
-            "event": "secondary_start_cancelled",
-            "flight_sheet_id": handle.flight_sheet_id,
-            "reason": str(reason)[:128],
-        },
-    )
-    return True
+        if runtime is None:
+            if handle is None:
+                return False
+            runtime = handle.runtime
+        if handle is not None and handle.runtime != runtime:
+            handle = None
+        if handle is None and not os.path.lexists(_pending_secondary_marker_path(runtime)):
+            return False
+        if handle is not None:
+            handle.cancel_event.set()
+        with _secondary_launch_lock(runtime):
+            try:
+                _pending_secondary_marker_path(runtime).unlink()
+            except FileNotFoundError:
+                removed = False
+            except OSError as exc:
+                raise ManagedMinerError("could not revoke pending secondary start") from exc
+            else:
+                removed = True
+        if handle is not None:
+            _deferred_secondary_start_handle = None
+    if handle is not None:
+        handle.join_cancelled()
+    if removed or handle is not None:
+        LOGGER.info("deferred secondary start cancelled",
+                    extra={"event": "secondary_start_cancelled", "reason": str(reason)[:128]})
+        return True
+    return False
 
 
 def wait_for_deferred_secondary_start(timeout: float) -> bool:
@@ -2565,9 +2580,9 @@ def _finish_deferred_secondary_start(
         if _deferred_secondary_start_handle is not handle:
             return
         _deferred_secondary_start_handle = None
-    _remove_pending_secondary_marker(
-        handle.runtime, expected_flight_sheet_id=handle.flight_sheet_id
-    )
+        with _secondary_launch_lock(handle.runtime):
+            if handle.owns_marker():
+                _remove_pending_secondary_marker(handle.runtime)
 
 
 class ManagedMinerManager:
@@ -2907,7 +2922,7 @@ class ManagedMinerManager:
             raise ManagedMinerError("active flight sheet has invalid fields")
         return document
 
-    def update_resume_identity(self) -> dict[str, str | None]:
+    def update_resume_identity(self, *, include_document_digest: bool = False) -> dict[str, str | None]:
         """Return the configured identity an Agent update may resume.
 
         This deliberately comes from the already validated active flight
@@ -2936,11 +2951,12 @@ class ManagedMinerManager:
             raise ManagedMinerError(
                 "active flight sheet has no valid update resume identity"
             )
-        return {
-            "miner_type": str(miner_type),
-            "flight_sheet_id": flight_sheet_id,
-            "runtime_fingerprint": runtime_fingerprint,
-        }
+        identity = {"miner_type": str(miner_type), "flight_sheet_id": flight_sheet_id,
+                    "runtime_fingerprint": runtime_fingerprint}
+        if include_document_digest:
+            serialized = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            identity["document_sha256"] = hashlib.sha256(serialized.encode("ascii")).hexdigest()
+        return identity
 
     def _write_status(
         self,
@@ -3006,7 +3022,8 @@ class ManagedMinerManager:
             raise ManagedMinerError("managed miner package path is outside miner_packages_dir")
         return root
 
-    def _read_process_state(self, path: Path) -> dict[str, Any] | None:
+    @staticmethod
+    def _read_process_state(path: Path) -> dict[str, Any] | None:
         try:
             info = path.lstat()
         except FileNotFoundError:
@@ -3060,7 +3077,8 @@ class ManagedMinerManager:
             isinstance(value.get("pid"), bool)
             or not isinstance(value.get("pid"), int)
             or value["pid"] <= 0
-            or value.get("miner_type") not in _RECORDED_MINER_TYPES
+            or not isinstance(value.get("miner_type"), str)
+            or value["miner_type"] not in _RECORDED_MINER_TYPES
             or not isinstance(value.get("executable"), str)
             or not isinstance(value.get("flight_sheet_id"), str)
             or not isinstance(value.get("started_at"), str)
@@ -3114,6 +3132,7 @@ class ManagedMinerManager:
             or not wsl_cached_executable_matches(
                 str(value["wsl_guest_executable"]),
                 str(value["wsl_cache_key"]),
+                value["wsl_token"],
             )
             or Path(str(value["wsl_guest_executable"])).name
             not in _recorded_executable_names("Linux", str(value["miner_type"]))
@@ -4798,12 +4817,13 @@ class ManagedMinerManager:
             old_stopped=stopped,
         )
 
+    @explicit_mining_intent
     def stop(self) -> dict[str, Any]:
         """Stop only the currently recorded RigPilot-owned miner process."""
 
         # A stop must interrupt a pending delayed secondary start immediately.
-        cancel_deferred_secondary_start("stop")
         runtime = self._runtime()
+        cancel_deferred_secondary_start("stop", runtime)
         try:
             active_document = self._read_active_flight_sheet()
         except ManagedMinerError:
@@ -4951,6 +4971,7 @@ class ManagedMinerManager:
             "status_path": str(self._status_path(runtime)),
         }
 
+    @explicit_mining_intent
     def remove_flight_sheet(self) -> dict[str, Any]:
         """Stop the owned miner and clear only fixed Agent-owned state files.
 
@@ -4959,9 +4980,8 @@ class ManagedMinerManager:
         cannot turn a rejected removal into an unexpected mining interruption.
         """
 
-        cancel_deferred_secondary_start("remove_flight_sheet")
-
         runtime = self._runtime()
+        cancel_deferred_secondary_start("remove_flight_sheet", runtime)
         active_path = self.config.flight_sheet_file
         paths: list[tuple[str, Path]] = []
         role_runtimes: dict[str, Path] = {}
@@ -5147,6 +5167,7 @@ class ManagedMinerManager:
             "configuration_cleared": True,
         }
 
+    @explicit_mining_intent
     def restart(self) -> dict[str, Any]:
         """Restart from the bounded Agent-owned active flight sheet."""
 
@@ -6078,7 +6099,9 @@ class ManagedMinerManager:
             except WslMiningError as exc:
                 raise ManagedMinerError(str(exc)) from exc
             process_executable = wsl_runtime.wsl_executable
-            wsl_guest_executable = wsl_runtime.linux_executable
+            wsl_guest_executable = wsl_launch_executable(
+                wsl_runtime.linux_executable, wsl_runtime.cache_key, wsl_token,
+            )
             wsl_identity = wsl_runtime.identity
             wsl_cache_key = wsl_runtime.cache_key
         return {
@@ -6204,7 +6227,7 @@ class ManagedMinerManager:
                     or not isinstance(wsl_cache_key, str)
                     or re.fullmatch(r"[0-9a-f]{64}", wsl_cache_key) is None
                     or not wsl_cached_executable_matches(
-                        wsl_guest_executable, wsl_cache_key
+                        wsl_guest_executable, wsl_cache_key, wsl_token
                     )
                 )
             )
@@ -6788,6 +6811,7 @@ class ManagedMinerManager:
                 flight_sheet_ids.add(str(record["flight_sheet_id"]))
         return flight_sheet_ids
 
+    @recovered_mining_intent
     def recover_interrupted_flight_transition(self) -> dict[str, Any]:
         """Restore the pre-switch state after a process or host crash."""
 
@@ -6826,7 +6850,13 @@ class ManagedMinerManager:
             and isinstance(active.get("flight_sheet_id"), str)
             else None
         )
-        if active_id == target_id:
+        # Only target_ready can precede the atomic rename. Reapplying an edited
+        # sheet reuses its ID. Compare the full persisted configuration including
+        # any runtime fingerprint, ignoring the writer-generated timestamp.
+        if phase == "target_ready" and active is not None and (
+            {k: v for k, v in active.items() if k != "applied_at"}
+            == {k: v for k, v in target_document.items() if k != "applied_at"}
+        ):
             self.finish_flight_transition(target_id)
             return {"recovered": True, "reason": "target_committed"}
         if active_id != previous_id:
@@ -6940,107 +6970,55 @@ class ManagedMinerManager:
             )
 
         def starter(handle: _DeferredSecondaryStartHandle) -> None:
+            plan = None
             try:
-                if not require_primary_live():
-                    LOGGER.error(
-                        "primary miner is not running; delayed secondary "
-                        "start abandoned",
-                        extra={
-                            "event": "secondary_start_primary_gone",
-                            "flight_sheet_id": flight_sheet_id,
-                        },
-                    )
-                    try:
-                        self._stop_independent_roles(runtime.resolve())
-                    except ManagedMinerError:
-                        LOGGER.error(
-                            "could not stop independent roles after primary loss",
-                            extra={
-                                "event": "secondary_start_cleanup_failed",
-                                "flight_sheet_id": flight_sheet_id,
-                            },
-                            exc_info=True,
-                        )
+                if handle.cancel_event.is_set():
                     return
-                # ``stop_previous=True`` replaces any residue a cancelled
-                # earlier launch may have left in the secondary slot.
+                if not require_primary_live():
+                    raise ManagedMinerError("primary miner exited before delayed preparation")
                 plan = secondary_manager._prepare_single(
                     secondary_document,
                     disallowed_api_ports={primary_api_port},
                 )
-                try:
+                with _secondary_launch_lock(runtime):
+                    if handle.cancel_event.is_set() or not handle.owns_marker():
+                        return
+                    if not require_primary_live():
+                        raise ManagedMinerError("primary miner exited before delayed launch")
                     secondary_manager._apply_single(
-                        secondary_document,
-                        prepared=plan,
-                        stop_previous=True,
+                        secondary_document, prepared=plan, stop_previous=True,
                     )
-                finally:
-                    secondary_manager._release_native_srb_plan(plan)
-                if not require_primary_live():
-                    raise ManagedMinerError(
-                        "primary managed miner exited while the delayed "
-                        "secondary miner was starting"
-                    )
-                LOGGER.info(
-                    "delayed secondary miner started",
-                    extra={
-                        "event": "secondary_start_completed",
-                        "flight_sheet_id": flight_sheet_id,
-                    },
-                )
-            except Exception as exc:
-                # A dual flight is one requested mining session.  When the
-                # delayed second leg fails (miner errors and unexpected
-                # launch failures alike), never leave the first leg running
-                # half of the requested session behind.  The T0 metadata
-                # snapshots are intentionally not restored here: they are
-                # stale by now and the failed role status files already
-                # describe the outcome to the controller.
-                LOGGER.error(
-                    "delayed secondary miner failed to start; stopping the "
-                    "dual session (%s: %s)",
-                    type(exc).__name__,
-                    str(exc)[:256],
-                    extra={
-                        "event": "secondary_start_failed",
-                        "flight_sheet_id": flight_sheet_id,
-                        "error_type": type(exc).__name__,
-                    },
-                )
-                try:
-                    self._stop_independent_roles(runtime.resolve())
-                except ManagedMinerError as cleanup_exc:
-                    LOGGER.error(
-                        "could not stop the dual session after a delayed "
-                        "secondary start failure",
-                        extra={
-                            "event": "secondary_start_failure_cleanup_failed",
-                            "flight_sheet_id": flight_sheet_id,
-                            "cleanup_error": str(cleanup_exc)[:512],
-                        },
-                        exc_info=True,
-                    )
-            finally:
-                if handle.cancel_event.is_set():
-                    # Cancelled while firing (the cancelling stop/switch is
-                    # already removing the session): revert only what this
-                    # thread itself just launched.
-                    try:
-                        role_runtime = secondary_manager._runtime()
+                    if handle.cancel_event.is_set():
                         secondary_manager._stop_previous(
-                            role_runtime, clear_definitely_absent=True
+                            secondary_manager._runtime(), clear_definitely_absent=True
                         )
+                        return
+                    if not require_primary_live():
+                        raise ManagedMinerError("primary miner exited during delayed launch")
+                    LOGGER.info(
+                        "delayed secondary miner started",
+                        extra={"event": "secondary_start_completed", "flight_sheet_id": flight_sheet_id},
+                    )
+            except Exception:
+                # A cancelled preparation no longer owns either role. Cleanup
+                # for an active failed dual flight must also serialize with stop.
+                with _secondary_launch_lock(runtime):
+                    if handle.cancel_event.is_set() or not handle.owns_marker():
+                        return
+                    LOGGER.exception(
+                        "delayed secondary miner failed; stopping dual session",
+                        extra={"event": "secondary_start_failed", "flight_sheet_id": flight_sheet_id},
+                    )
+                    try:
+                        self._stop_independent_roles(runtime.resolve())
                     except ManagedMinerError:
-                        LOGGER.error(
-                            "could not revert a cancelled delayed secondary "
-                            "launch",
-                            extra={
-                                "event": "secondary_start_cancel_cleanup_failed",
-                                "flight_sheet_id": flight_sheet_id,
-                            },
-                            exc_info=True,
+                        LOGGER.exception(
+                            "could not stop dual session after delayed secondary failure",
+                            extra={"event": "secondary_start_failure_cleanup_failed",
+                                   "flight_sheet_id": flight_sheet_id},
                         )
-                    return
+            finally:
+                secondary_manager._release_native_srb_plan(plan)
                 _finish_deferred_secondary_start(handle)
 
         return starter
@@ -7053,6 +7031,12 @@ class ManagedMinerManager:
         if marker is None:
             return {"recovered": False, "reason": "no_pending_start"}
         flight_sheet_id = str(marker["flight_sheet_id"])
+
+        def discard_recovered_marker() -> None:
+            with _secondary_launch_lock(runtime):
+                if load_pending_secondary_marker(runtime) == marker:
+                    _remove_pending_secondary_marker(runtime)
+
         primary_manager = self._role_manager(runtime, "primary")
         secondary_manager = self._role_manager(runtime, "secondary")
         primary = primary_manager.running()
@@ -7060,14 +7044,14 @@ class ManagedMinerManager:
             primary is None
             or primary.get("flight_sheet_id") != flight_sheet_id
         ):
-            _remove_pending_secondary_marker(runtime)
+            discard_recovered_marker()
             return {"recovered": True, "reason": "primary_not_running"}
         secondary = secondary_manager.running()
         if (
             secondary is not None
             and secondary.get("flight_sheet_id") == flight_sheet_id
         ):
-            _remove_pending_secondary_marker(runtime)
+            discard_recovered_marker()
             return {"recovered": True, "reason": "secondary_already_running"}
         try:
             document = self._read_active_flight_sheet()
@@ -7078,14 +7062,14 @@ class ManagedMinerManager:
             or not self._independent(document)
             or str(document.get("flight_sheet_id")) != flight_sheet_id
         ):
-            _remove_pending_secondary_marker(runtime)
+            discard_recovered_marker()
             return {"recovered": True, "reason": "active_sheet_changed"}
         secondary_document = self._role_document(document, "secondary")
         primary_record = primary_manager._read_process_state(
             primary_manager._runtime() / "managed-miner-process.json"
         )
         if primary_record is None:
-            _remove_pending_secondary_marker(runtime)
+            discard_recovered_marker()
             return {"recovered": True, "reason": "primary_record_missing"}
         starter = self._deferred_secondary_starter(
             runtime,
@@ -7095,20 +7079,16 @@ class ManagedMinerManager:
             primary_api_port=int(primary_record["api_port"]),
         )
         remaining = float(marker["deadline_epoch"]) - time.time()
+        handle = _DeferredSecondaryStartHandle(runtime, flight_sheet_id, max(0.0, remaining))
+        if not _schedule_deferred_secondary_start(
+            handle, starter, packages_dir=self.config.miner_packages_dir, recovered_marker=marker,
+        ):
+            return {"recovered": True, "reason": "pending_start_changed"}
         if remaining <= 0.0:
-            starter(_DeferredSecondaryStartHandle(
-                runtime, flight_sheet_id, 0.0,
-            ))
-            _remove_pending_secondary_marker(runtime)
-            return {"recovered": True, "reason": "secondary_started"}
-        handle = _DeferredSecondaryStartHandle(
-            runtime, flight_sheet_id, remaining,
-        )
-        _schedule_deferred_secondary_start(
-            handle,
-            starter,
-            packages_dir=self.config.miner_packages_dir,
-        )
+            assert handle.thread is not None
+            handle.thread.join()
+            reason = "secondary_started" if secondary_manager.running() is not None else "secondary_not_started"
+            return {"recovered": True, "reason": reason}
         return {"recovered": True, "reason": "secondary_rescheduled"}
 
     def _apply_independent(self, document: Mapping[str, Any]) -> dict[str, Any]:
@@ -7331,10 +7311,11 @@ class ManagedMinerManager:
             )
         return result
 
+    @explicit_mining_intent
     def apply(self, document: Mapping[str, Any]) -> dict[str, Any]:
         """Keep package selection and launch atomic against old-cache cleanup."""
         # A new flight switch supersedes any pending delayed secondary start.
-        cancel_deferred_secondary_start("apply")
+        cancel_deferred_secondary_start("apply", self._runtime())
         if self.config.miner_packages_dir is None:
             return self._apply_unlocked(document)
         from .miner_cache_cleanup import cache_operation_lock, MinerCacheCleanupError

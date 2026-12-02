@@ -633,3 +633,55 @@ test('workload device options reuse unchanged lists and keep or clear the select
   assert.equal(writes, 5); assert.equal(select.value, '');
   assert.equal(html, '<option value="">全部设备</option>');
 });
+
+test('repair confirmation preserves chosen and excluded targets until a fresh scan', async () => {
+  const nodes = new Map();
+  function node(selector) {
+    if (!nodes.has(selector)) nodes.set(selector, {value: '', dataset: {}});
+    return nodes.get(selector);
+  }
+  const findings = [
+    {role: 'primary', clearable: true, target_fingerprint: 'b'.repeat(64)},
+    {role: 'secondary', clearable: true, target_fingerprint: 'c'.repeat(64)},
+    {role: 'legacy', status: 'ambiguous', miner_type: 'xmrig', target_fingerprint: 'd'.repeat(64),
+      manual_candidates: [{pid: 123, candidate_fingerprint: 'e'.repeat(64)}]},
+  ];
+  const repair = {agentId: 'fixture', agentName: 'Fixture', phase: 'ready',
+    scan: {scan_fingerprint: 'a'.repeat(64), findings}};
+  const state = {miningResidueRepair: repair, miningResidueRepairToken: 1};
+  let inputs = [];
+  Object.defineProperty(node('#miningResidueFindings'), 'innerHTML', {set(markup) {
+    inputs = Array.from(markup.matchAll(/<input ([^>]+)>/g), ([, attrs]) => ({
+      checked: /\schecked\b/.test(attrs),
+      dataset: {
+        role: attrs.match(/data-role="([^"]+)"/)[1],
+        targetFingerprint: attrs.match(/data-target-fingerprint="([^"]+)"/)[1],
+        candidateFingerprint: attrs.match(/data-candidate-fingerprint="([^"]+)"/)?.[1],
+      },
+    }));
+  }});
+  const sent = [];
+  const context = vm.createContext({state, $: node, $$: () => inputs.filter(input => input.checked),
+    api: async (_path, request) => { sent.push(request.body.payload); throw Error('synthetic retry'); },
+    miningResidueRoleLabel: String, miningResidueReasonMessage: String, miningResidueStatusLabel: String,
+  });
+  vm.runInContext(['escapeHtml', 'miningResidueExplicitCandidateIsSelectable', 'miningResidueFindingMarkup',
+    'renderMiningResidueRepair', 'cleanupMiningResidue'].map(functionSource).join('\n'), context);
+  context.renderMiningResidueRepair();
+  inputs[1].checked = false;
+  inputs[2].checked = true;
+  const submit = () => context.cleanupMiningResidue({preventDefault() {}});
+  await submit();
+  assert.equal(sent.length, 0);
+  assert.match(node('#miningResidueError').textContent, /Fixture/);
+  const selection = () => inputs.filter(input => input.checked).map(input => input.dataset.role);
+  assert.deepEqual(selection(), ['primary', 'legacy']);
+  node('#miningResidueConfirmName').value = 'Fixture';
+  await submit();
+  assert.deepEqual(Array.from(sent[0].targets, target => target.role), ['primary', 'legacy']);
+  assert.equal(sent[0].targets[1].candidate_fingerprint, findings[2].manual_candidates[0].candidate_fingerprint);
+  assert.deepEqual(selection(), ['primary', 'legacy']);
+  state.miningResidueRepair.scan = {...repair.scan, scan_fingerprint: 'f'.repeat(64)};
+  context.renderMiningResidueRepair();
+  assert.deepEqual(selection(), ['primary', 'secondary']);
+});

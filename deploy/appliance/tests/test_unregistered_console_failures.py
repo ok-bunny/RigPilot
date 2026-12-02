@@ -220,3 +220,32 @@ def test_optional_diagnostics_are_bounded_and_preserve_completion(scenario: str)
     else:
         assert module.POST_RESULT_DONE in result
         assert b"DIAGNOSTICS_INCOMPLETE" not in result
+
+@pytest.mark.parametrize("transient", [
+    "/var/lib/rigpilot-agent/firstboot-registration.json",
+    "/run/rigpilot-provision/rigpilot-replace.json",
+    "/var/lib/rigpilot-agent/.state.json.enrollment-pending",
+    "/etc/rigpilot-agent/.config.json.appliance-fixture",
+])
+def test_enrollment_waits_until_transaction_finishes(tmp_path, transient):
+    script = verification_script("verify-enrolled-console.py")
+    start = script.index("ready=0")
+    end = script.index('test "$ready" = 1\n', start) + len('test "$ready" = 1\n')
+    fragment = script[start:end].replace("__AGENT_VERSION__", "1.2.3")
+    for guest in ("/var/lib/rigpilot-agent", "/etc/rigpilot-agent", "/run/rigpilot-provision",
+                  "/opt/rigpilot-agent", "/proc"):
+        fragment = fragment.replace(guest, str(tmp_path) + guest)
+        (tmp_path / guest[1:]).mkdir(parents=True, exist_ok=True)
+    for name, content in (("var/lib/rigpilot-agent/state.json", "{}"),
+                          ("etc/rigpilot-agent/config.json", "{}"),
+                          ("opt/rigpilot-agent/active-version", "1.2.3"),
+                          (transient[1:], "pending")):
+        (tmp_path / name).write_text(content)
+    mock = """systemctl() { if [[ "$1" == show ]]; then echo 42; fi; }
+readlink() { echo '__ROOT__/opt/rigpilot-agent/versions/1.2.3/RigPilotAgent'; }
+sleep() { echo TRANSACTION_PENDING; rm -f '__RESIDUE__'; }
+"""
+    result = run_fragment(fragment, mock.replace("__ROOT__", str(tmp_path)).replace(
+        "__RESIDUE__", str(tmp_path / transient[1:])))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["TRANSACTION_PENDING"]

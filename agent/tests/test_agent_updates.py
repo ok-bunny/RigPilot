@@ -569,6 +569,12 @@ class _RunningUpdateMiner:
         self.stop_calls = 0
         self.restart_calls = 0
 
+    def update_resume_identity(self, *, include_document_digest=False):
+        value = {"miner_type": "xmrig", "flight_sheet_id": "sheet", "runtime_fingerprint": "a" * 64}
+        if include_document_digest:
+            value["document_sha256"] = "d" * 64
+        return value
+
     def running(self):
         return (
             {"miner_type": "xmrig", "flight_sheet_id": "sheet"}
@@ -658,7 +664,9 @@ def test_stage_stops_running_miner_and_persists_bound_resume_marker(
         ).read_text(encoding="utf-8")
     )
     assert marker == {
-        "schema_version": 1,
+        "schema_version": 2,
+        "protocol": "v1",
+        "runtime_fingerprint": "a" * 64,
         "activation_id": result["activation_id"],
         "command_id": COMMAND_ID,
         "agent_id": AGENT_ID,
@@ -723,7 +731,9 @@ def test_resume_failure_keeps_marker_for_retry(tmp_path: Path):
     marker.write_text(
         json.dumps(
             {
-                "schema_version": 1,
+                "schema_version": 2,
+                "protocol": "v1",
+                "runtime_fingerprint": "a" * 64,
                 "activation_id": activation_id,
                 "command_id": COMMAND_ID,
                 "agent_id": AGENT_ID,
@@ -735,7 +745,7 @@ def test_resume_failure_keeps_marker_for_retry(tmp_path: Path):
         encoding="utf-8",
     )
 
-    class Miner:
+    class Miner(_RunningUpdateMiner):
         attempts = 0
         running_now = False
 
@@ -758,6 +768,7 @@ def test_resume_failure_keeps_marker_for_retry(tmp_path: Path):
             }
 
     miner = Miner()
+    miner.running_now = False
     factory = lambda _config: miner
     with pytest.raises(AgentUpdateError, match="could not be resumed"):
         resume_managed_miner_after_update(
@@ -1005,8 +1016,11 @@ class _UpdateResidueMiner:
     def running(self):
         raise ManagedMinerError("stale managed miner PID creation time")
 
-    def update_resume_identity(self):
-        return {"miner_type": "pearlminer", "flight_sheet_id": "sheet"}
+    def update_resume_identity(self, *, include_document_digest=False):
+        value = {"miner_type": "pearlminer", "flight_sheet_id": "sheet", "runtime_fingerprint": "e" * 64}
+        if include_document_digest:
+            value["document_sha256"] = "d" * 64
+        return value
 
     def scan_residue(self):
         findings = (
@@ -1660,3 +1674,87 @@ def test_unparseable_update_integer_keeps_existing_invalid_classification(tmp_pa
             else:
                 module._load_miner_resume_marker(path, state=state, command_id=COMMAND_ID, activation_id=metadata['activation_id'])
     assert path.read_text() == raw
+
+
+@pytest.mark.parametrize("action", ["stop", "remove_flight_sheet", "apply", "restart"])
+def test_explicit_mining_decision_revokes_update_restart(tmp_path, action, monkeypatch):
+    from agent.managed_miners import ManagedMinerManager
+
+    root = tmp_path / "portable"
+    prepare_root(root)
+    config = portable_config(root, managed_mining_enabled=True)
+    state = AgentState.new(AGENT_ID, "secret")
+    activation = "c" * 32
+    miner = _RunningUpdateMiner()
+    assert _stop_managed_miner_for_update(config, root, state, COMMAND_ID, activation, miner)
+    marker = root / "data/agent-updates/miner-resume" / (activation + ".json")
+    assert marker.exists()
+    # Real public operations on an empty runtime require no miner process.
+    manager = ManagedMinerManager(config)
+    if action == "apply":
+        monkeypatch.setattr(manager, "_apply_unlocked", lambda document: {})
+        manager.apply({})
+    elif action == "restart":
+        with pytest.raises(ManagedMinerError, match="not configured"):
+            manager.restart()
+    else:
+        getattr(manager, action)()
+    assert not marker.exists()
+    assert not resume_managed_miner_after_update(
+        config, state, COMMAND_ID, activation, portable_root=root, managed_miner_factory=lambda _: miner,
+    )
+    assert miner.restart_calls == 0
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_old_marker_without_configuration_fingerprint_never_starts_a_process(tmp_path, running):
+    root = tmp_path / "portable"
+    prepare_root(root)
+    state = AgentState.new(AGENT_ID, "secret")
+    activation = "b" * 32
+    marker = root / "data/agent-updates/miner-resume" / (activation + ".json")
+    marker.parent.mkdir(parents=True)
+    marker.write_text(json.dumps({
+        "schema_version": 1, "activation_id": activation, "command_id": COMMAND_ID,
+        "agent_id": AGENT_ID, "miner_type": "xmrig", "flight_sheet_id": "sheet", "resume_required": True,
+    }))
+    miner = _RunningUpdateMiner()
+    miner.running_now = running
+    assert resume_managed_miner_after_update(
+        portable_config(root, managed_mining_enabled=True), state, COMMAND_ID, activation,
+        portable_root=root, managed_miner_factory=lambda _: miner,
+    ) is running
+    assert not marker.exists()
+    assert miner.restart_calls == 0
+
+
+@pytest.mark.parametrize("controller_fingerprint", [None, "c" * 64])
+@pytest.mark.parametrize("edited", [False, True])
+def test_new_marker_binds_the_actual_local_sheet_before_restart(tmp_path, controller_fingerprint, edited):
+    from agent.managed_miners import ManagedMinerManager
+
+    root = tmp_path / "portable"
+    prepare_root(root)
+    config = portable_config(root, managed_mining_enabled=True)
+    actual = ManagedMinerManager(config)
+    doc = {"flight_sheet_id": "sheet", "primary": {"miner_type": "xmrig", "pool_url": "first"}}
+    if controller_fingerprint:
+        doc["runtime_fingerprint"] = controller_fingerprint
+    miner = _RunningUpdateMiner()
+    miner.update_resume_identity = actual.update_resume_identity
+    activation = "9" * 32
+    state = AgentState.new(AGENT_ID, "secret")
+    with mock.patch.object(actual, "_read_active_flight_sheet", return_value=doc):
+        assert _stop_managed_miner_for_update(config, root, state, COMMAND_ID, activation, miner)
+        if edited:
+            doc["primary"]["pool_url"] = "changed"
+            with pytest.raises(AgentUpdateError, match="does not match"):
+                resume_managed_miner_after_update(
+                    config, state, COMMAND_ID, activation, portable_root=root, managed_miner_factory=lambda _: miner,
+                )
+            assert miner.restart_calls == 0
+        else:
+            assert resume_managed_miner_after_update(
+                config, state, COMMAND_ID, activation, portable_root=root, managed_miner_factory=lambda _: miner,
+            )
+            assert miner.restart_calls == 1

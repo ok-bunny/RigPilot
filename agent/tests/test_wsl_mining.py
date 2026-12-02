@@ -69,7 +69,8 @@ def _cache_result(values: list[str]) -> subprocess.CompletedProcess[str] | None:
     position = values.index(wsl_mining._GUEST_CACHE_PACKAGE)
     relative = values[position + 2]
     key = values[position + 3]
-    target = f"/home/user/.rigpilot/miner-cache-v1/{key}/{relative}"
+    cache = "srb-cache-v1" if PurePosixPath(relative).name == "SRBMiner-MULTI" else "miner-cache-v1"
+    target = f"/home/user/.rigpilot/{cache}/{key}/{relative}"
     return subprocess.CompletedProcess(
         values,
         0,
@@ -254,11 +255,22 @@ def test_wsl_supervisor_and_srb_discovery_are_fixed_argv_only(tmp_path, monkeypa
         "--cd",
     ]
     assert "/usr/bin/python3" in command
-    supervisor = command.index(wsl_mining._GUEST_SUPERVISOR)
-    assert command[supervisor + 3 : supervisor + 5] == ["1000", "Ubuntu-22.04"]
+    supervisor = command.index(wsl_mining._GUEST_SRB_SUPERVISOR)
+    target = wsl_mining.wsl_launch_executable(runtime.linux_executable, runtime.cache_key, token)
+    assert command[supervisor + 1:supervisor + 5] == [
+        runtime.linux_executable, runtime.cache_key, "SRBMiner-MULTI", token,
+    ]
+    assert command[supervisor + 5:supervisor + 10] == [
+        token, str(PurePosixPath(target).parent), "1000", "Ubuntu-22.04", target,
+    ]
+    assert wsl_mining.wsl_cached_executable_matches(target, runtime.cache_key, token)
+    assert not wsl_mining.wsl_cached_executable_matches(target, runtime.cache_key, "e" * 64)
     completed = runtime.run_linux([executable, "--list-devices"], timeout=15)
     assert completed.returncode == 0
-    assert calls[-1][calls[-1].index("-c") + 1] == wsl_mining._GUEST_PTY_DISCOVERY
+    probe = calls[-1][calls[-1].index("-c") + 1:]
+    assert probe[0] == wsl_mining._GUEST_SRB_DISCOVERY
+    assert probe[-2] == wsl_mining.wsl_launch_executable(runtime.linux_executable, runtime.cache_key, probe[4])
+    assert probe[-2] != target
     with pytest.raises(WslMiningError, match="discovery command"):
         runtime.run_linux([executable, "--algorithm", "pearlhash"])
 
@@ -619,12 +631,14 @@ def test_guest_cache_copies_complete_bundle_and_reuses_it_across_executable_choi
             exec(wsl_mining._GUEST_CACHE_PACKAGE, {"__builtins__": fixture_builtins})
         return json.loads(output.getvalue())
 
-    for index, name in enumerate(names):
+    for name in names:
+        bundle = home / ".rigpilot" / ("srb-cache-v1" if name == "SRBMiner-MULTI" else "miner-cache-v1") / key
+        warm = bundle.exists()
         opened.clear()
         scans.clear()
         read_bytes.clear()
         returned = run(name)
-        if index:
+        if warm:
             # A warm hit still hashes every payload byte once, without a
             # second cache scan or reading the DrvFS/source package again.
             assert scans.count(str(bundle)) == 1
@@ -638,6 +652,7 @@ def test_guest_cache_copies_complete_bundle_and_reuses_it_across_executable_choi
             assert (source / item).stat().st_ino != (bundle / item).stat().st_ino
             assert bool((bundle / item).stat().st_mode & 0o111) is (item in names)
     assert source_before == {name: (source / name).read_bytes() for name in payloads}
+    bundle = home / ".rigpilot/miner-cache-v1" / key
     external = None
     if tamper == "content":
         changed = bundle / "resources/libexample.so"
@@ -659,7 +674,7 @@ def test_guest_cache_copies_complete_bundle_and_reuses_it_across_executable_choi
     external_before = (external.read_bytes() if external is not None and external.is_file() else
                        {item: (external / item).read_bytes() for item in payloads} if external is not None else None)
     with pytest.raises(SystemExit) as error:
-        run(names[0])
+        run("miner-cuda12")
     assert error.value.code == 65
     assert (source / "resources/libexample.so").read_bytes() == payloads["resources/libexample.so"]
     if external is not None:
@@ -809,3 +824,46 @@ def test_guest_supervisor_publication_failure_reaps_owned_child(failure):
         assert ("killpg", child.pid, 9) in events
         assert ("wait", 10) in events and ("wait", 5) in events
     assert any(event[0] == "wait" for event in events)
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").is_file(), reason="guest supervisor requires Linux procfs")
+def test_srb_probe_and_supervisor_run_private_copies(tmp_path):
+    import sys
+
+    home = tmp_path / "guest-home"
+    home.mkdir(mode=0o700)
+    package = tmp_path / "package"
+    package.mkdir()
+    executable = package / "SRBMiner-MULTI"
+    # A harmless stand-in exercises PTY discovery, publication and normal exit.
+    executable.write_text("#!/bin/sh\nset -eu\ntest -f sibling.bin\n"
+                          "mkdir -p Cache/Kernels\necho fixture > Cache/Kernels/generated.bin\n"
+                          "echo private-copy-ready\nsleep 0.3\n")
+    sibling = package / "sibling.bin"
+    sibling.write_bytes(b"packaged sibling")
+    key = _write_package_marker(package)
+    marker = json.loads((package / ".rigpilot-package.json").read_text())
+    distro, uid = "Synthetic", str(os.getuid())
+    env = dict(os.environ, WSL_DISTRO_NAME=distro)
+    prefix = ("import pwd,types\npwd.getpwuid=lambda uid: types.SimpleNamespace(pw_dir="
+              + repr(str(home)) + ")\n")
+
+    def guest(program, *args):
+        return subprocess.run([sys.executable, "-c", prefix + program, *args], env=env,
+                              capture_output=True, text=True, check=True, timeout=10)
+
+    for program in (wsl_mining._GUEST_SRB_DISCOVERY, wsl_mining._GUEST_SRB_SUPERVISOR):
+        prepared = json.loads(guest(wsl_mining._GUEST_CACHE_PACKAGE, str(package), executable.name,
+                                    key, str(marker["file_count"]), str(marker["extracted_bytes"]),
+                                    uid, distro).stdout)
+        cached = Path(prepared["target"])
+        token = wsl_mining.new_wsl_supervisor_token()
+        target = Path(wsl_mining.wsl_launch_executable(str(cached), key, token))
+        args = ([uid, distro, str(target), "--list-devices"] if program == wsl_mining._GUEST_SRB_DISCOVERY
+                else [token, str(target.parent), uid, distro, str(target)])
+        result = guest(program, str(cached), key, executable.name, token, *args)
+        assert "private-copy-ready" in result.stdout
+        assert not target.parent.exists()
+        assert not (cached.parent / "Cache").exists()
+        assert not (package / "Cache").exists()
+        assert not Path(f"/tmp/rigpilot-miner-{token}.json").exists()

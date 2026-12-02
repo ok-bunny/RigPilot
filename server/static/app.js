@@ -6306,7 +6306,9 @@ function renderMiningResidueRepair() {
     summary.innerHTML = `${busy ? '<span class="spinner-dot"></span>' : ""}<div><strong>${escapeHtml(phaseCopy[0])}</strong><small>${escapeHtml(phaseCopy[1])}</small></div>`;
   }
   const list = $("#miningResidueFindings");
-  if (list) {
+  const scanFingerprint = repair?.scan?.scan_fingerprint || "";
+  if (list && (!scanFingerprint || list.dataset.scanFingerprint !== scanFingerprint)) {
+    list.dataset.scanFingerprint = scanFingerprint;
     list.innerHTML = findings.length
       ? findings.map((finding) => miningResidueFindingMarkup(finding, repair?.explicitCandidate === true)).join("")
       : `<div class="mining-residue-empty">${repair?.phase === "scanning" ? "等待 Agent 返回扫描结果…" : "尚无扫描结果"}</div>`;
@@ -8787,8 +8789,9 @@ function renderManagedVersionCompatibility(prefix) {
     const uploadedPackage = seineUploads[platform] || null;
     const genericUploadedBuild = elements.type.value !== "seine"
       && String(asset?.package_id || "").startsWith("test-");
-    const uploadedBuild = Boolean(uploadedPackage) || genericUploadedBuild;
-    const available = Boolean(uploadedPackage) || genericUploadedBuild;
+    const assetAvailable = Boolean(asset) && asset.available !== false;
+    const uploadedBuild = Boolean(uploadedPackage) || (genericUploadedBuild && assetAvailable);
+    const available = uploadedBuild || (!testGroup && assetAvailable);
     const description = uploadedBuild
       ? uploadedPackage
         ? `${uploadedPackage.name || uploadedPackage.id} · 上传构建（非官方）`

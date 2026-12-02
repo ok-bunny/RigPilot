@@ -331,6 +331,8 @@ sshd -T -C user=user,addr=203.0.113.2,host=rigpilot | grep -x 'passwordauthentic
 sshd -T -C user=root,addr=192.168.1.2,host=rigpilot | grep -x 'permitrootlogin no' >/dev/null
 echo RIGPILOTOS_CHECK_SSH_CONFIG_POLICY_OK
 systemctl is-active --quiet systemd-networkd.service
+test -s /etc/machine-id
+runuser -u systemd-network -- test -r /etc/machine-id
 echo RIGPILOTOS_CHECK_NETWORKD_LOCAL_OK
 test -L /usr/sbin/netplan
 test "$(readlink /usr/sbin/netplan)" = '../share/netplan/netplan.script'

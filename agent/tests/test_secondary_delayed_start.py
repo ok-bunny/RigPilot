@@ -14,6 +14,10 @@ fakes, no miner, socket, GPU or device operation is performed.
 from __future__ import annotations
 
 import json
+import threading
+import subprocess
+import sys
+from dataclasses import replace
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -530,3 +534,47 @@ def test_marker_removal_unconditional_for_unreadable_marker(dual_env):
         runtime, expected_flight_sheet_id="sheet-any"
     )
     assert not _marker_path(runtime).exists()
+
+
+@pytest.mark.parametrize("other_process", [False, True])
+def test_stop_during_secondary_preparation_prevents_launch(dual_env, monkeypatch, other_process):
+    monkeypatch.setattr(managed_miners_module, "SECONDARY_LEG_START_DELAY_SECONDS", .01)
+    monkeypatch.setattr(managed_miners_module, "_SECONDARY_START_CANCEL_JOIN_SECONDS", .01)
+    entered, release = threading.Event(), threading.Event()
+    original = ManagedMinerManager._prepare_single
+
+    def prepare(manager, *args, **kwargs):
+        if threading.current_thread().name == "rigpilot-secondary-start":
+            entered.set()
+            assert release.wait(10)
+        return original(manager, *args, **kwargs)
+
+    monkeypatch.setattr(ManagedMinerManager, "_prepare_single", prepare)
+    launcher = _Launcher()
+    dual_env.cfg = replace(dual_env.cfg, allow_agent_updates=True)
+    manager = launcher.manager(dual_env.cfg)
+    dual = _dual_flight(dual_env.xmrig_root, dual_env.pearl_root)
+    _commit_root_flight_sheet(dual_env, dual)
+    manager.apply(dual)
+    handle = managed_miners_module._deferred_secondary_start_handle
+    try:
+        assert entered.wait(5)
+        if other_process:
+            # The cancellation used by CLI stop, from an independent process.
+            # Leave the fake primary live to prove marker revocation by itself.
+            subprocess.run([sys.executable, "-c",
+                            "import sys; from pathlib import Path; "
+                            "from agent.managed_miners import cancel_deferred_secondary_start; "
+                            "assert cancel_deferred_secondary_start('stop', Path(sys.argv[1]))",
+                            str(dual_env.runtime)], check=True, timeout=8)
+        else:
+            assert manager.stop()["stopped"]
+        assert len(launcher.argv) == 1
+    finally:
+        release.set()
+        handle.thread.join(10)
+    assert not handle.thread.is_alive()
+    assert len(launcher.argv) == 1
+    assert _secondary_record(dual_env) is None
+    if other_process:
+        assert manager.stop()["stopped"]

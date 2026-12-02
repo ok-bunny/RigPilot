@@ -17,6 +17,7 @@ import secrets
 import stat
 import subprocess
 import time
+from textwrap import indent
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Sequence
@@ -36,22 +37,13 @@ _WSL_DISTRIBUTION = re.compile(r"^[A-Za-z0-9._+ -]{1,128}$")
 _PACKAGE_MARKER_NAME = ".rigpilot-package.json"
 _MAX_CACHE_FILES = 20_000
 _MAX_CACHE_BYTES = 64 * 1024 * 1024 * 1024
+_SRB_COPY_TIMEOUT = 180
 
 _GUEST_IDENTITY = r'''import json,os
 print(json.dumps({"distribution":os.environ.get("WSL_DISTRO_NAME",""),"uid":os.getuid()},separators=(",",":")))
 '''
 
-# Copy one already verified managed GPU-miner package into a private ext4
-# cache.  The source root, content digest and executable-relative path are all
-# derived locally by the Agent.  This avoids depending on DrvFS executable-bit
-# emulation while retaining the package's sibling resources and libraries.
-_GUEST_CACHE_PACKAGE = r'''import hashlib,json,os,pwd,re,shutil,stat,sys,tempfile
-src=sys.argv[1]; rel=sys.argv[2]; key=sys.argv[3]; expected_count=int(sys.argv[4]); expected_bytes=int(sys.argv[5]); uid=int(sys.argv[6]); distro=sys.argv[7]
-if os.getuid()!=uid or os.environ.get("WSL_DISTRO_NAME","")!=distro or not os.path.isabs(src) or os.path.isabs(rel) or not rel or not re.fullmatch(r"[0-9a-f]{64}",key) or expected_count<1 or expected_count>20000 or expected_bytes<1 or expected_bytes>68719476736: raise SystemExit(64)
-parts=rel.split("/")
-if any(not p or p in (".","..") or "\x00" in p or "\n" in p or "\r" in p for p in parts): raise SystemExit(64)
-home=os.path.realpath(pwd.getpwuid(uid).pw_dir)
-def secure_dir(path,create=False):
+_GUEST_PRIVATE_DIR = r'''def secure_dir(path,create=False):
  if create:
   try: os.mkdir(path,0o700)
   except FileExistsError: pass
@@ -59,14 +51,10 @@ def secure_dir(path,create=False):
  if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid!=uid: raise SystemExit(65)
  os.chmod(path,0o700)
  return path
-home_stat=os.lstat(home)
-if not stat.S_ISDIR(home_stat.st_mode) or stat.S_ISLNK(home_stat.st_mode) or home_stat.st_uid!=uid: raise SystemExit(65)
-rig=secure_dir(os.path.join(home,".rigpilot"),True)
-base=secure_dir(os.path.join(rig,"miner-cache-v1"),True)
-final=os.path.join(base,key)
-if os.path.commonpath((base,final))!=base or os.path.dirname(final)!=base: raise SystemExit(65)
-marker=".rigpilot-cache.json"; source_marker=".rigpilot-package.json"; executable_names={"miner","miner-cuda12","miner-cuda13","SRBMiner-MULTI"}
-def scan(root,copy_root=None):
+'''
+
+_GUEST_PACKAGE_SCAN = r'''marker=".rigpilot-cache.json"; source_marker=".rigpilot-package.json"; executable_names={"miner","miner-cuda12","miner-cuda13","SRBMiner-MULTI"}
+def scan(root,copy_root=None,writable=False):
  stack=[root]; dirs=[]; files=[]; seen=0
  while stack:
   directory=stack.pop()
@@ -97,6 +85,7 @@ def scan(root,copy_root=None):
    if copy_root is not None:
     destination=os.path.join(copy_root,*relative.split("/"))
     mode=0o500 if os.path.basename(relative) in executable_names else 0o400
+    if writable: mode|=0o200
     outfd=os.open(destination,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0),mode)
    try:
     while True:
@@ -120,7 +109,26 @@ def scan(root,copy_root=None):
   total+=actual
   digest.update(len(encoded).to_bytes(4,"big")); digest.update(encoded); digest.update(actual.to_bytes(8,"big")); digest.update(file_digest.digest())
  return digest.hexdigest(),len(files),total,{item[0] for item in files}
-def validate(path):
+'''
+
+# Copy one already verified managed GPU-miner package into a private ext4
+# cache.  The source root, content digest and executable-relative path are all
+# derived locally by the Agent.  This avoids depending on DrvFS executable-bit
+# emulation while retaining the package's sibling resources and libraries.
+_GUEST_CACHE_PACKAGE = r'''import hashlib,json,os,pwd,re,shutil,stat,sys,tempfile
+src=sys.argv[1]; rel=sys.argv[2]; key=sys.argv[3]; expected_count=int(sys.argv[4]); expected_bytes=int(sys.argv[5]); uid=int(sys.argv[6]); distro=sys.argv[7]
+if os.getuid()!=uid or os.environ.get("WSL_DISTRO_NAME","")!=distro or not os.path.isabs(src) or os.path.isabs(rel) or not rel or not re.fullmatch(r"[0-9a-f]{64}",key) or expected_count<1 or expected_count>20000 or expected_bytes<1 or expected_bytes>68719476736: raise SystemExit(64)
+parts=rel.split("/")
+if any(not p or p in (".","..") or "\x00" in p or "\n" in p or "\r" in p for p in parts): raise SystemExit(64)
+home=os.path.realpath(pwd.getpwuid(uid).pw_dir)
+''' + _GUEST_PRIVATE_DIR + r'''home_stat=os.lstat(home)
+if not stat.S_ISDIR(home_stat.st_mode) or stat.S_ISLNK(home_stat.st_mode) or home_stat.st_uid!=uid: raise SystemExit(65)
+rig=secure_dir(os.path.join(home,".rigpilot"),True)
+cache_name="srb-cache-v1" if parts[-1]=="SRBMiner-MULTI" else "miner-cache-v1"
+base=secure_dir(os.path.join(rig,cache_name),True)
+final=os.path.join(base,key)
+if os.path.commonpath((base,final))!=base or os.path.dirname(final)!=base: raise SystemExit(65)
+''' + _GUEST_PACKAGE_SCAN + r'''def validate(path):
  st=os.lstat(path)
  if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid!=uid or (st.st_mode&0o077)!=0: return False
  try:
@@ -288,6 +296,7 @@ except (TimeoutError,subprocess.TimeoutExpired,ValueError):
   except subprocess.TimeoutExpired:
    try: os.killpg(child.pid,signal.SIGKILL)
    except ProcessLookupError: pass
+   child.wait(timeout=2)
  raise SystemExit(124)
 finally:
  for fd in (master,slave):
@@ -295,6 +304,50 @@ finally:
    try: os.close(fd)
    except OSError: pass
 '''
+
+
+# Run a verified full copy for each SRB probe and launch. The token selects a
+# fresh directory and the record names the executable actually passed to Popen.
+_GUEST_SRB_COPY = r'''import hashlib,json,os,pwd,re,shutil,stat,sys,time
+copy_started = time.monotonic()
+uid=os.getuid()
+''' + _GUEST_PRIVATE_DIR + _GUEST_PACKAGE_SCAN + r'''
+source, key, relative, token = sys.argv[1:5]
+del sys.argv[1:5]
+if not re.fullmatch(r"[0-9a-f]{64}", key) or not re.fullmatch(r"[0-9a-f]{64}", token):
+    raise SystemExit(64)
+parts = relative.split("/")
+if parts[-1] != "SRBMiner-MULTI" or any(part in ("", ".", "..") for part in parts):
+    raise SystemExit(64)
+home = os.path.realpath(pwd.getpwuid(uid).pw_dir)
+rig = secure_dir(os.path.join(home, ".rigpilot"))
+cache_root = secure_dir(os.path.join(rig, "srb-cache-v1"))
+cache = secure_dir(os.path.join(cache_root, key))
+if source != os.path.join(cache, *parts):
+    raise SystemExit(65)
+run_root = secure_dir(os.path.join(rig, "srb-runs-v1"), True)
+run_parent = secure_dir(os.path.join(run_root, key), True)
+run_dir = os.path.join(run_parent, token)
+os.mkdir(run_dir, 0o700)
+run_stat = os.lstat(run_dir)
+child = None
+try:
+    digest, _, _, files = scan(cache, run_dir, writable=True)
+    if digest != key or relative not in files:
+        raise SystemExit(65)
+''' + f'''    if time.monotonic() - copy_started > {_SRB_COPY_TIMEOUT}:
+        raise SystemExit(124)
+'''
+_GUEST_SRB_CLEANUP = r'''
+finally:
+    # Retain a generation when child shutdown was not confirmed.
+    if child is None or child.poll() is not None:
+        current = os.lstat(run_dir)
+        if (current.st_dev, current.st_ino) == (run_stat.st_dev, run_stat.st_ino) and shutil.rmtree.avoids_symlink_attacks:
+            shutil.rmtree(run_dir)
+'''
+_GUEST_SRB_SUPERVISOR = _GUEST_SRB_COPY + indent(_GUEST_SUPERVISOR, "    ") + _GUEST_SRB_CLEANUP
+_GUEST_SRB_DISCOVERY = _GUEST_SRB_COPY + indent(_GUEST_PTY_DISCOVERY, "    ") + _GUEST_SRB_CLEANUP
 
 
 class WslMiningError(RuntimeError):
@@ -517,7 +570,7 @@ def _bounded_linux_path(value: str, label: str) -> str:
     return path
 
 
-def wsl_cached_executable_matches(value: str, key: str) -> bool:
+def wsl_cached_executable_matches(value: str, key: str, token: str | None = None) -> bool:
     """Return whether a guest target is inside the fixed digest cache root."""
 
     if not isinstance(key, str) or re.fullmatch(r"[0-9a-f]{64}", key) is None:
@@ -527,15 +580,25 @@ def wsl_cached_executable_matches(value: str, key: str) -> bool:
     except (TypeError, AttributeError, WslMiningError):
         return False
     parts = PurePosixPath(path).parts
-    matches = [
-        index
-        for index, part in enumerate(parts)
-        if part == ".rigpilot"
-        and index + 2 < len(parts)
-        and parts[index + 1] == "miner-cache-v1"
-        and parts[index + 2] == key
-    ]
-    return len(matches) == 1 and matches[0] + 3 < len(parts)
+    if parts.count(".rigpilot") != 1:
+        return False
+    suffix = parts[parts.index(".rigpilot") + 1:]
+    if len(suffix) < 3 or suffix[1] != key:
+        return False
+    if suffix[0] == "miner-cache-v1":
+        return True  # Also supports legacy SRB records.
+    return (suffix[0] == "srb-runs-v1" and len(suffix) >= 4
+            and suffix[-1] == "SRBMiner-MULTI"
+            and re.fullmatch(r"[0-9a-f]{64}", suffix[2]) is not None
+            and (token is None or suffix[2] == token))
+
+
+def wsl_launch_executable(cached: str, key: str, token: str) -> str:
+    marker = f"/.rigpilot/srb-cache-v1/{key}/"
+    if marker not in cached:
+        return cached
+    root, relative = cached.split(marker, 1)
+    return f"{root}/.rigpilot/srb-runs-v1/{key}/{_checked_token(token)}/{relative}"
 
 
 def _run_checked(
@@ -594,12 +657,13 @@ def _prepare_guest_package_cache(
         cwd = _bounded_linux_path(value["cwd"], "cached working directory")
     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         raise WslMiningError("WSL miner package cache returned an invalid path") from exc
+    cache_name = "srb-cache-v1" if PurePosixPath(spec.relative_executable).name == "SRBMiner-MULTI" else "miner-cache-v1"
     suffix = (
-        f"/.rigpilot/miner-cache-v1/{spec.key}/"
+        f"/.rigpilot/{cache_name}/{spec.key}/"
         f"{spec.relative_executable}"
     )
     if (
-        not wsl_cached_executable_matches(target, spec.key)
+        PurePosixPath(target).parts.count(".rigpilot") != 1
         or not target.endswith(suffix)
         or str(PurePosixPath(target).parent) != cwd
     ):
@@ -695,12 +759,16 @@ def wait_wsl_guest_ready(
     guest_executable: str,
     identity: WslLaunchIdentity,
     *,
-    timeout: float = 15.0,
+    timeout: float | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = active_user_run,
     identity_factory: Callable[[], ActiveUserIdentity] = active_user_identity,
 ) -> None:
     """Wait until the fixed guest record proves the exact miner is running."""
 
+    if timeout is None:
+        timeout = 15.0
+        if "/.rigpilot/srb-runs-v1/" in guest_executable:
+            timeout += _SRB_COPY_TIMEOUT
     deadline = time.monotonic() + timeout
     while True:
         if query_wsl_guest(
@@ -798,7 +866,7 @@ class WslMiningRuntime:
         self._translations[raw] = translated
         return translated
 
-    def command(self, argv: Sequence[str | os.PathLike[str]]) -> list[str]:
+    def _guest_argv(self, argv: Sequence[str | os.PathLike[str]]) -> list[str]:
         if not argv or Path(os.fspath(argv[0])).resolve() != self.target_executable:
             raise WslMiningError("WSL miner argv does not start with the verified executable")
         translated: list[str] = [self.linux_executable]
@@ -814,15 +882,17 @@ class WslMiningRuntime:
                     "WSL miner option contains an unsupported Windows path"
                 )
             translated.append(value)
-        return [
-            str(self.wsl_executable),
-            "--distribution",
-            self.identity.distribution,
-            "--cd",
-            self.linux_cwd,
-            "--exec",
-            *translated,
-        ]
+        return translated
+
+    def _srb_copy_arguments(self, token: str) -> list[str]:
+        relative = self.linux_executable.split(f"/.rigpilot/srb-cache-v1/{self.cache_key}/", 1)[1]
+        return [self.linux_executable, self.cache_key, relative, token]
+
+    def command(self, argv: Sequence[str | os.PathLike[str]]) -> list[str]:
+        if self.target_executable.name == "SRBMiner-MULTI":
+            return self.supervised_command(argv, token=new_wsl_supervisor_token())
+        return [str(self.wsl_executable), "--distribution", self.identity.distribution,
+                "--cd", self.linux_cwd, "--exec", *self._guest_argv(argv)]
 
     def supervised_command(
         self,
@@ -832,13 +902,10 @@ class WslMiningRuntime:
     ) -> list[str]:
         """Build the fixed supervisor invocation for one verified miner argv."""
 
-        translated = self.command(argv)
-        # ``command`` has already translated and validated every Agent-owned
-        # Windows path.  Replace its direct --exec target with the fixed Python
-        # supervisor; the miner argv remains separate argv elements.
-        guest_argv = translated[translated.index("--exec") + 1 :]
-        if not guest_argv or guest_argv[0] != self.linux_executable:
-            raise WslMiningError("WSL translated miner argv is invalid")
+        guest_argv = self._guest_argv(argv)
+        target = wsl_launch_executable(self.linux_executable, self.cache_key, token)
+        guest_argv[0] = target
+        isolated = target != self.linux_executable
         return [
             str(self.wsl_executable),
             "--distribution",
@@ -848,9 +915,10 @@ class WslMiningRuntime:
             "--exec",
             "/usr/bin/python3",
             "-c",
-            _GUEST_SUPERVISOR,
+            _GUEST_SRB_SUPERVISOR if isolated else _GUEST_SUPERVISOR,
+            *(self._srb_copy_arguments(token) if isolated else []),
             _checked_token(token),
-            self.linux_cwd,
+            str(PurePosixPath(target).parent),
             str(self.identity.linux_uid),
             self.identity.distribution,
             *guest_argv,
@@ -874,6 +942,9 @@ class WslMiningRuntime:
             or os.fspath(argv[1]) != "--list-devices"
         ):
             raise WslMiningError("WSL SRBMiner discovery command is invalid")
+        token = new_wsl_supervisor_token()
+        target = wsl_launch_executable(self.linux_executable, self.cache_key, token)
+        isolated = target != self.linux_executable
         command = [
             str(self.wsl_executable),
             "--distribution",
@@ -883,12 +954,15 @@ class WslMiningRuntime:
             "--exec",
             "/usr/bin/python3",
             "-c",
-            _GUEST_PTY_DISCOVERY,
+            _GUEST_SRB_DISCOVERY if isolated else _GUEST_PTY_DISCOVERY,
+            *(self._srb_copy_arguments(token) if isolated else []),
             str(self.identity.linux_uid),
             self.identity.distribution,
-            self.linux_executable,
+            target,
             "--list-devices",
         ]
+        if isolated and timeout is not None:
+            timeout += _SRB_COPY_TIMEOUT
         return self.runner(command, timeout=timeout)
 
     def popen(self, argv: Sequence[str | os.PathLike[str]], *, stdout: Any) -> Any:
@@ -1035,5 +1109,6 @@ __all__ = [
     "stop_wsl_guest",
     "wait_wsl_guest_ready",
     "wsl_cached_executable_matches",
+    "wsl_launch_executable",
     "wsl_executable_path",
 ]
