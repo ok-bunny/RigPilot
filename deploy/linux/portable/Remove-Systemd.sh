@@ -51,9 +51,34 @@ exec 9>/run/lock/rigpilot-agent-install.lock
 flock -n 9 || { echo "An Agent installation is running; removal was cancelled." >&2; exit 1; }
 exec 8>/run/lock/rigpilot-agent-update.lock
 flock -n 8 || { echo "An Agent online update is running; removal was cancelled." >&2; exit 1; }
+stop_for_removal() {
+    local unit="$1" load_state active_state
+    if ! load_state=$(systemctl show --property=LoadState --value "$unit"); then
+        [[ "$load_state" == "not-found" ]] || return 1
+    fi
+    if [[ "$load_state" != "not-found" ]]; then
+        if [[ "$unit" == rigpilot-agent-update-recovery.service ]]; then
+            systemctl stop "$unit" || return 1
+        else
+            systemctl disable --now "$unit" || return 1
+        fi
+    fi
+    if ! active_state=$(systemctl show --property=ActiveState --value "$unit"); then
+        [[ "$load_state" == "not-found" && "$active_state" == "inactive" ]] || return 1
+    fi
+    case "$active_state" in
+        inactive|failed) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+for unit in rigpilot-agent-update-recovery.timer rigpilot-agent-update-recovery.service rigpilot-agent.service; do
+    if ! stop_for_removal "$unit"; then
+        echo "Cannot confirm $unit stopped; keeping the installation and data." >&2
+        exit 1
+    fi
+done
 remove_managed_lan_ssh_dropin
-systemctl disable --now rigpilot-agent.service 2>/dev/null || true
-systemctl disable --now rigpilot-agent-update-recovery.timer 2>/dev/null || true
 rm -f -- /etc/systemd/system/rigpilot-agent.service.d/supervision.conf
 rm -f -- /etc/systemd/system/rigpilot-agent.service.d/remote-sessions.conf
 rm -f -- /etc/systemd/system/rigpilot-agent.service.d/wifi-management.conf
