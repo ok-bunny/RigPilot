@@ -29,6 +29,29 @@ def _lan_policy_case(source: str, *, post_commit: bool = False) -> tuple[int, st
     return start, source[start:end]
 
 
+@pytest.mark.parametrize("load,active,disable_rc,allowed", [
+    ("loaded", "active", 1, False), ("loaded", "active", 0, False),
+    ("loaded", "deactivating", 0, False), ("loaded", "inactive", 0, True),
+    ("not-found", "inactive", 1, True), ("unknown", "", 1, False),
+])
+def test_uninstall_requires_verified_stop(load, active, disable_rc, allowed):
+    source = INSTALLER.with_name("Remove-Systemd.sh").read_text(encoding="utf-8")
+    stop = _function(source, "stop_for_removal")
+    harness = f"""
+systemctl() {{
+    case "$1 $2" in
+        'show --property=LoadState') echo {shlex.quote(load)} ;;
+        'show --property=ActiveState') echo {shlex.quote(active)} ;;
+        'disable --now') return {disable_rc} ;;
+        *) return 1 ;;
+    esac
+}}
+{stop}
+stop_for_removal rigpilot-agent.service
+"""
+    assert (_run(harness).returncode == 0) is allowed
+
+
 def _run(script: str, policy: str | None = None) -> subprocess.CompletedProcess[str]:
     # Do not inherit BASH_ENV, credentials, or the real host's installer policy.
     env = {"PATH": os.defpath, "LC_ALL": "C"}

@@ -415,6 +415,12 @@ def test_linux_stage_waits_for_ready_before_stopping_live_miner(tmp_path: Path):
         return Submitted()
 
     class Miner:
+        def update_resume_identity(self, *, include_document_digest=False):
+            value = {"miner_type": "xmrig", "flight_sheet_id": "sheet-1", "runtime_fingerprint": "a" * 64}
+            if include_document_digest:
+                value["document_sha256"] = "d" * 64
+            return value
+
         def running(self):
             events.append("inspect-miner")
             return {"miner_type": "xmrig", "flight_sheet_id": "sheet-1"}
@@ -480,6 +486,12 @@ def test_linux_ready_stage_failure_aborts_and_restores_miner_intent(tmp_path: Pa
         return Submitted()
 
     class Miner:
+        def update_resume_identity(self, *, include_document_digest=False):
+            value = {"miner_type": "xmrig", "flight_sheet_id": "sheet-1", "runtime_fingerprint": "a" * 64}
+            if include_document_digest:
+                value["document_sha256"] = "d" * 64
+            return value
+
         def running(self):
             return {"miner_type": "xmrig", "flight_sheet_id": "sheet-1"}
 

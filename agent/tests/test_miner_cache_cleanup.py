@@ -344,7 +344,8 @@ def test_install_and_managed_start_use_same_cache_lock(tmp_path, monkeypatch):
     monkeypatch.setattr(manager, "_apply_unlocked", lambda _document: {"started": True})
     assert manager.apply({}) == {"started": True}
     executor = CommandExecutor(config)
-    monkeypatch.setattr(executor, "_execute_authorized", lambda *_args, **_kwargs:
+    monkeypatch.setattr(executor, "authorize", lambda command: None)
+    monkeypatch.setattr(executor, "_perform_command", lambda *_args, **_kwargs:
         CommandOutcome(status="succeeded", result={}))
     assert executor.execute(Command("id", "apply_flight_sheet", {})).status == "succeeded"
     assert calls == ["lock", "unlock"] * 3

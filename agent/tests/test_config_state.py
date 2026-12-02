@@ -450,3 +450,78 @@ def test_update_download_budget_keeps_type_positive_and_upper_limits(tmp_path, l
     }), encoding="utf-8")
     with pytest.raises(ConfigError, match="agent_update_max_mb"):
         load_config(path)
+
+
+def test_state_prunes_old_history_by_encoded_bytes_and_preserves_identity(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    state = AgentState.new("agent-id", "secret")
+    state.workload_counter_state = {"one": 7}
+    state.command_history = {str(i): {"completed_at": str(i), "text": "中" * 50} for i in range(8)}
+    monkeypatch.setattr(state_module, "_MAX_STATE_FILE_BYTES", 1200)
+    save_state(path, state, history_limit=700)
+    recovered = load_state(path)
+    assert 0 < len(recovered.command_history) < 8
+    assert list(recovered.command_history) == list(map(str, range(8 - len(recovered.command_history), 8)))
+    assert recovered == state and recovered.workload_counter_state == {"one": 7}
+    assert path.stat().st_size <= 1200
+    previous = path.read_bytes()
+    state.workload_counter_state["too_large"] = "x" * 1300
+    with pytest.raises(state_module.StateError, match="byte limit"):
+        save_state(path, state)
+    assert path.read_bytes() == previous
+
+
+def test_offline_legacy_recovery_preserves_identity_and_counters_without_overwriting(tmp_path, monkeypatch):
+    from agent.state_history_recovery import recover_state_history
+    path = tmp_path / "state.json"
+    header = {"agent_id": "agent-id", "agent_secret": "fixture", "enrolled_at": "date",
+              "heartbeat_interval": None, "workload_counter_state": {"active": 5}}
+    original = json.dumps(dict(header, command_history={
+        str(i): {"completed_at": str(i), "result": "中" * 60} for i in range(8)
+    }), separators=(",", ":"), sort_keys=True).encode("ascii")
+    path.write_bytes(original)
+    path.chmod(0o600)
+    monkeypatch.setattr(state_module, "_MAX_STATE_FILE_BYTES", 1200)
+    kept = recover_state_history(path, 700)
+    assert path.read_bytes() == original
+    restored = load_state(path.with_name("state.json.recovered"))
+    assert 0 < kept < 8 and len(restored.command_history) == kept
+    assert list(restored.command_history) == [str(i) for i in range(8 - kept, 8)]
+    for name, value in header.items():
+        assert getattr(restored, name) == value
+    with pytest.raises(state_module.StateError, match="already exists"):
+        recover_state_history(path, 700)
+    assert path.read_bytes() == original
+
+
+def test_repair_and_normal_save_at_real_64_mib_state_boundary(tmp_path):
+    import hashlib
+    from agent.state_history_recovery import recover_state_history
+
+    path = tmp_path / "state.json"
+    state = AgentState.new("synthetic-agent", "synthetic-secret")
+    state.workload_counter_state = {"one": 8}
+    result = {"output_chunks": ["x" * 8192] * 13}
+    state.command_history = {
+        f"id-{i:03d}": {"completed_at": f"time-{i:03d}", "response": {"result": result}}
+        for i in range(700)
+    }
+    with path.open("w", encoding="ascii") as handle:
+        json.dump(state.__dict__, handle, separators=(",", ":"), sort_keys=True)
+    path.chmod(0o600)
+
+    def sha256(source):
+        digest = hashlib.sha256()
+        with source.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.digest()
+
+    old_hash = sha256(path)
+    assert path.stat().st_size > 64 * 1024**2
+    kept = recover_state_history(path, 700)
+    assert sha256(path) == old_hash
+    renewed = path.with_name("new-state.json")
+    save_state(renewed, state, history_limit=700)
+    assert 0 < kept == len(state.command_history) < 700
+    assert load_state(path.with_name("state.json.recovered")) == load_state(renewed) == state
