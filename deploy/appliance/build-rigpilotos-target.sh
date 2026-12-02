@@ -142,7 +142,7 @@ IFS=. read -r agent_major agent_minor agent_patch <<<"${AGENT_VERSION}"
 for command_name in \
     awk blkid blockdev cat chmod chown chroot cp debootstrap df dumpe2fs e2fsck find findmnt flock grep head install lsblk \
     ln mkdir mktemp mount mountpoint mkfs.ext4 mkfs.vfat partprobe python3 readlink rm sgdisk \
-    sha256sum sort stat sync tail tar tr truncate udevadm umount uname wipefs dirname dpkg-deb; do
+    sha256sum sort stat sync tail tar tr truncate udevadm umount uname wipefs dirname dpkg-deb readelf; do
     command -v "${command_name}" >/dev/null 2>&1 || fail "missing build dependency: ${command_name}"
 done
 
@@ -178,6 +178,20 @@ test "$(dpkg-deb -f "${VENDORED_LINUX_HEADERS_GENERIC_DEB}" Package)" = "linux-h
     fail "vendored linux-headers-generic identity differs"
 test "$(dpkg-deb -f "${VENDORED_LINUX_HEADERS_GENERIC_DEB}" Version)" = "6.8.0-142.142" || \
     fail "vendored linux-headers-generic version differs"
+
+# Noble's qemu-user-static installs the suffixed binary. Newer native
+# builders ship the unsuffixed static interpreter. Check it before disk I/O.
+QEMU_X86_64=
+for candidate in /usr/bin/qemu-x86_64-static /usr/bin/qemu-x86_64; do
+    [[ -x "${candidate}" ]] || continue
+    program_headers="$(LC_ALL=C readelf --program-headers --wide "${candidate}")" || continue
+    [[ "${program_headers}" != *INTERP* ]] || continue
+    version_output="$("${candidate}" --version)" || continue
+    [[ "${version_output}" == qemu-x86_64\ version\ * ]] || continue
+    QEMU_X86_64="${candidate}"
+    break
+done
+[[ -n "${QEMU_X86_64}" ]] || fail "a static qemu-x86_64 user emulator is required"
 
 exec 9>/run/lock/rigpilotos-image-build.lock
 flock -n 9 || fail "another RigPilotOS image build is running"
@@ -588,10 +602,8 @@ printf '%s  %s\n' "${NVIDIA_RUN_SHA256}" "${ROOT_MOUNT}/tmp/nvidia-run/${NVIDIA_
 # natively inside the amd64 chroot), addressed through PATH so tests can mock
 # it by name; the shell extraction and the gcc/make module build stay on
 # binfmt Rosetta.
-[[ -x /bin/qemu-x86_64 ]] || \
-    fail "static qemu-x86_64 user emulator is required on the builder host (apt install qemu-user-static)"
 install -d -m 0700 "${ROOT_MOUNT}/tmp/qemu-x86_64-bin"
-install -m 0755 /bin/qemu-x86_64 "${ROOT_MOUNT}/tmp/qemu-x86_64-bin/nvidia-run-qemu"
+install -m 0755 "${QEMU_X86_64}" "${ROOT_MOUNT}/tmp/qemu-x86_64-bin/nvidia-run-qemu"
 chroot "${ROOT_MOUNT}" /usr/bin/env \
     PATH="/tmp/qemu-x86_64-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     NVIDIA_DRIVER_VERSION="${NVIDIA_DRIVER_VERSION}" \
@@ -1186,6 +1198,8 @@ rm -f "${ROOT_MOUNT}/usr/sbin/policy-rc.d"
 rm -f "${ROOT_MOUNT}/etc/resolv.conf"
 ln -s ../run/systemd/resolve/stub-resolv.conf "${ROOT_MOUNT}/etc/resolv.conf"
 chroot "${ROOT_MOUNT}" apt-get clean
+rm -f -- "${ROOT_MOUNT}/etc/machine-id"
+install -o root -g root -m 0444 /dev/null "${ROOT_MOUNT}/etc/machine-id"
 python3 "${POLICY_HELPER}" \
     --root "${ROOT_MOUNT}" --provision-root "${CONFIG_MOUNT}" \
     --dkms-deb "${RETAINED_DKMS_DEB}" \
@@ -1209,8 +1223,6 @@ rm -f -- \
     "${CONFIG_MOUNT}/.rigpilot-enrollment-retry" \
     "${CONFIG_MOUNT}/rigpilot-enroll.json" \
     "${CONFIG_MOUNT}/rigpilot-replace.json"
-rm -f -- "${ROOT_MOUNT}/etc/machine-id"
-: >"${ROOT_MOUNT}/etc/machine-id"
 rm -f -- "${ROOT_MOUNT}"/etc/ssh/ssh_host_*_key \
     "${ROOT_MOUNT}"/etc/ssh/ssh_host_*_key.pub
 find "${ROOT_MOUNT}/var/log" -type f -exec truncate -s 0 {} +
@@ -1221,7 +1233,8 @@ find "${ROOT_MOUNT}/var/log" -type f -exec truncate -s 0 {} +
 # cannot silently reintroduce them after an earlier cleanup step.
 [[ -f "${ROOT_MOUNT}/etc/machine-id" && \
    ! -L "${ROOT_MOUNT}/etc/machine-id" && \
-   ! -s "${ROOT_MOUNT}/etc/machine-id" ]] || \
+   ! -s "${ROOT_MOUNT}/etc/machine-id" && \
+   "$(stat -c '%a %u:%g %h' "${ROOT_MOUNT}/etc/machine-id")" == "444 0:0 1" ]] || \
     fail "released image contains a machine identity"
 for forbidden_path in \
     "${ROOT_MOUNT}/var/lib/dkms/mok.key" \

@@ -166,11 +166,33 @@ ready=0
 # A first boot can spend roughly a minute installing the frozen Agent and
 # applying systemd policy on slower USB media or under QEMU TCG.  Wait for the
 # complete transaction instead of treating an in-progress install as failure.
+enrollment_ready() {
+  test -s /var/lib/rigpilot-agent/state.json && test -s /etc/rigpilot-agent/config.json || return 1
+  for forbidden_path in \
+    /var/lib/rigpilot-agent/.state.json.replacement-pending \
+    /var/lib/rigpilot-agent/.state.json.enrollment-pending \
+    /var/lib/rigpilot-agent/firstboot-registration.json \
+    /etc/netplan/20-rigpilot-wifi.yaml \
+    /run/rigpilot-provision/rigpilot-wifi.json \
+    /run/rigpilot-provision/.rigpilot-enrollment-retry \
+    /run/rigpilot-provision/rigpilot-enroll.json \
+    /run/rigpilot-provision/rigpilot-replace.json; do
+    test ! -e "$forbidden_path" && test ! -L "$forbidden_path" || return 1
+  done
+  for pattern in '/var/lib/rigpilot-agent/.state.json.*.tmp' \
+      '/etc/rigpilot-agent/.config.json.appliance-*' \
+      '/var/lib/rigpilot-agent/.firstboot-registration.json.appliance-*'; do
+    residue="$(find "${pattern%/*}" -maxdepth 1 -name "${pattern##*/}" -print -quit)" || return 1
+    test -z "$residue" || return 1
+  done
+  test "$(cat /opt/rigpilot-agent/active-version)" = __AGENT_VERSION__ || return 1
+  systemctl is-active --quiet rigpilot-agent.service || return 1
+  agent_pid=$(systemctl show rigpilot-agent.service -p MainPID --value) || return 1
+  test -n "$agent_pid" && test "$agent_pid" != 0 || return 1
+  test "$(readlink -f /proc/$agent_pid/exe)" = /opt/rigpilot-agent/versions/__AGENT_VERSION__/RigPilotAgent
+}
 for attempt in $(seq 1 60); do
-  if test -s /var/lib/rigpilot-agent/state.json \
-      && test -s /etc/rigpilot-agent/config.json \
-      && test ! -e /run/rigpilot-provision/rigpilot-enroll.json \
-      && systemctl is-active --quiet rigpilot-agent.service; then
+  if enrollment_ready; then
     ready=1
     break
   fi
@@ -185,32 +207,7 @@ if test "$ready" != 1; then
   journalctl -b -u rigpilot-firstboot-enroll.service --no-pager -n 40 || true
 fi
 test "$ready" = 1
-test -s /var/lib/rigpilot-agent/state.json
-test -s /etc/rigpilot-agent/config.json
-for forbidden_path in \
-  /var/lib/rigpilot-agent/.state.json.replacement-pending \
-  /var/lib/rigpilot-agent/.state.json.enrollment-pending \
-  /var/lib/rigpilot-agent/firstboot-registration.json \
-  /etc/netplan/20-rigpilot-wifi.yaml \
-  /run/rigpilot-provision/rigpilot-wifi.json \
-  /run/rigpilot-provision/.rigpilot-enrollment-retry \
-  /run/rigpilot-provision/rigpilot-enroll.json \
-  /run/rigpilot-provision/rigpilot-replace.json; do
-  test ! -e "$forbidden_path"
-  test ! -L "$forbidden_path"
-done
-test -z "$(find /var/lib/rigpilot-agent -maxdepth 1 \
-  -name '.state.json.*.tmp' -print -quit 2>/dev/null)"
-test -z "$(find /etc/rigpilot-agent -maxdepth 1 \
-  -name '.config.json.appliance-*' -print -quit 2>/dev/null)"
-test -z "$(find /var/lib/rigpilot-agent -maxdepth 1 \
-  -name '.firstboot-registration.json.appliance-*' -print -quit 2>/dev/null)"
-test "$(cat /opt/rigpilot-agent/active-version)" = __AGENT_VERSION__
 test "$(/opt/rigpilot-agent/versions/__AGENT_VERSION__/RigPilotAgent --version)" = 'RigPilot Agent __AGENT_VERSION__'
-systemctl is-active --quiet rigpilot-agent.service
-agent_pid=$(systemctl show rigpilot-agent.service -p MainPID --value)
-test -n "$agent_pid" && test "$agent_pid" != 0
-test "$(readlink -f /proc/$agent_pid/exe)" = /opt/rigpilot-agent/versions/__AGENT_VERSION__/RigPilotAgent
 python3 - <<'PY'
 import json
 with open('/etc/rigpilot-agent/config.json', encoding='utf-8-sig') as handle:
@@ -351,6 +348,8 @@ sshd -T -C user=user,addr=203.0.113.2,host=rigpilot | grep -x 'passwordauthentic
 sshd -T -C user=root,addr=192.168.1.2,host=rigpilot | grep -x 'permitrootlogin no' >/dev/null
 test "$(timedatectl show -p Timezone --value)" = Asia/Shanghai
 systemctl is-active --quiet systemd-timesyncd.service
+test -s /etc/machine-id
+runuser -u systemd-network -- test -r /etc/machine-id
 systemctl is-active --quiet rigpilotos-nvidia-guard.service
 systemctl is-enabled --quiet nvidia-persistenced.service
 test "$(journalctl -k -b --no-pager | grep -Fc 'NVRM: No NVIDIA GPU found' || true)" = 0
