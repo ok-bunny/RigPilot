@@ -3822,6 +3822,30 @@ def _serialized_agent_has_current_hashrate(agent: dict[str, Any]) -> bool:
     return configured_roles <= positive_roles
 
 
+def _load_flight_sheet_for_dispatch(
+    db: sqlite3.Connection, sheet_id: str,
+) -> sqlite3.Row | None:
+    row = db.execute(
+        """SELECT fs.*, w.address AS wallet_address, w.coin AS wallet_coin,
+                  sw.address AS secondary_wallet_address, sw.coin AS secondary_wallet_coin
+           FROM flight_sheets fs
+           JOIN wallets w ON fs.wallet_id=w.id
+           LEFT JOIN wallets sw ON fs.secondary_wallet_id=sw.id
+           WHERE fs.id=?""",
+        (sheet_id,),
+    ).fetchone()
+    if row is not None:
+        for coin, wallet_coin, role in (
+            (row["coin"], row["wallet_coin"], "primary"),
+            (row["secondary_coin"], row["secondary_wallet_coin"], "secondary"),
+        ):
+            if coin and str(coin).upper() != str(wallet_coin or "").upper():
+                raise HTTPException(
+                    409, f"Stored {role} flight sheet coin does not match its wallet coin"
+                )
+    return row
+
+
 def _flight_sheet_configuration_fingerprint(
     row: sqlite3.Row | dict[str, Any],
 ) -> str:
@@ -6041,6 +6065,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 reason = "Unsupported or retired miner type; reconfigure the flight sheet"
             if reason is None:
                 try:
+                    sheet_id = payload.get("flight_sheet_id")
+                    if isinstance(sheet_id, str):
+                        # Pending commands from older controllers may reference
+                        # a sheet that was created with mismatched wallet coins.
+                        _load_flight_sheet_for_dispatch(db, sheet_id)
                     _validate_prepared_flight_hardware({
                         "os_family": heartbeat.os_family,
                         "agent_version": heartbeat.agent_version,
@@ -13625,10 +13654,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sheet_id = str(uuid.uuid4())
         now = utcnow()
         with database.connection() as db:
-            if (body.miner_type == "seine" and body.miner_package_id) or (
-                body.secondary and body.secondary.miner_type == "seine" and body.secondary.miner_package_id
-            ):
-                db.execute("BEGIN IMMEDIATE")
+            db.execute("BEGIN IMMEDIATE")
             wallet = db.execute(
                 "SELECT id, name, coin, address FROM wallets WHERE id=?",
                 (body.wallet_id,),
@@ -14339,15 +14365,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # first-use GitHub download.  The download may cache package metadata
         # in its own transaction and must not be blocked by this read handle.
         with database.connection() as db:
-            sheet = db.execute(
-                """SELECT fs.*, w.address AS wallet_address,
-                          sw.address AS secondary_wallet_address
-                   FROM flight_sheets fs
-                   JOIN wallets w ON fs.wallet_id=w.id
-                   LEFT JOIN wallets sw ON fs.secondary_wallet_id=sw.id
-                   WHERE fs.id=?""",
-                (sheet_id,),
-            ).fetchone()
+            sheet = _load_flight_sheet_for_dispatch(db, sheet_id)
             if not sheet:
                 raise HTTPException(404, "Flight sheet not found")
             agent = db.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
@@ -14788,15 +14806,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         prepared_fingerprint = _flight_sheet_configuration_fingerprint(sheet)
         with database.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            current_sheet = db.execute(
-                """SELECT fs.*, w.address AS wallet_address,
-                          sw.address AS secondary_wallet_address
-                   FROM flight_sheets fs
-                   JOIN wallets w ON fs.wallet_id=w.id
-                   LEFT JOIN wallets sw ON fs.secondary_wallet_id=sw.id
-                   WHERE fs.id=?""",
-                (sheet_id,),
-            ).fetchone()
+            current_sheet = _load_flight_sheet_for_dispatch(db, sheet_id)
             if not current_sheet:
                 raise HTTPException(404, "Flight sheet not found")
             current_fingerprint = _flight_sheet_configuration_fingerprint(current_sheet)
@@ -15236,6 +15246,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def _ensure_agent_gpu_oc_idle(
         db: sqlite3.Connection,
         agent_id: str,
+        *,
+        allow_queued_gpu_profiles: bool = False,
     ) -> None:
         now = utcnow()
         expire_stale_agent_commands(db, agent_id=agent_id, now=now)
@@ -15265,8 +15277,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                  AND action IN ('apply_gpu_profile','migrate_gpu_oc_state.v1')
                   AND status IN ('queued','dispatched','running')
                   AND expires_at >= ?
+                  AND NOT (? AND action='apply_gpu_profile' AND status='queued')
                LIMIT 1""",
-            (agent_id, now),
+            (agent_id, now, allow_queued_gpu_profiles),
         ).fetchone()
         if unfinished:
             if unfinished["action"] == GPU_OC_STATE_MIGRATION_ACTION:
@@ -15686,35 +15699,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         409, "The selected GPU identity is no longer reported"
                     )
                 forget_without_reset = True
-            mining_transition = db.execute(
-                """SELECT action FROM commands
-                   WHERE agent_id=?
-                     AND action IN (
-                       'apply_flight_sheet','stop_mining','restart_mining',
-                       'remove_flight_sheet','scan_mining_residue.v1',
-                       'cleanup_mining_residue.v1','scan_miner_cache.v1',
-                       'cleanup_miner_cache.v1'
-                     )
-                     AND status IN ('queued','dispatched','running')
-                     AND expires_at >= ?
-                   ORDER BY created_at DESC LIMIT 1""",
-                (agent_id, utcnow()),
-            ).fetchone()
-            if mining_transition:
-                raise HTTPException(
-                    409,
-                    "Saved GPU OC cannot be deleted while mining command "
-                    f"{mining_transition['action']} is in progress",
-                )
-            in_flight = db.execute(
-                """SELECT id FROM commands
-                   WHERE agent_id=? AND action='apply_gpu_profile'
-                     AND status IN ('dispatched','running')
-                     AND expires_at >= ? LIMIT 1""",
-                (agent_id, utcnow()),
-            ).fetchone()
-            if in_flight:
-                raise HTTPException(409, "A GPU OC command is already in progress")
+            # A single-card reset supersedes its own queued profile. Queued
+            # resets for other cards may coexist until the next heartbeat.
+            _ensure_agent_gpu_oc_idle(db, agent_id, allow_queued_gpu_profiles=True)
             cancel_queued_gpu_oc_commands(
                 db,
                 agent_id=agent_id,
