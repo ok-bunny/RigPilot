@@ -232,6 +232,7 @@ def test_required_executable_cannot_be_replaced_with_directory(tmp_path):
 def test_package_preflight_happens_before_erasure_and_again_before_extraction():
     source = SCRIPT.read_text(encoding="utf-8")
     erase = source.index('wipefs --all --force')
+    assert source.index('[[ -n "${QEMU_X86_64}" ]]') < erase
     assert source.index('\nvalidate_agent_package\n') < erase
     assert source.index('\nverify_target_device\n') < erase
     assert erase < source.rindex('\nvalidate_agent_package\n') < source.index('tar --extract --gzip')
