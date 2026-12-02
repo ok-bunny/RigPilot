@@ -239,3 +239,21 @@ def test_gpu_oc_new_save_for_another_card_preserves_the_first_card_hold(client):
     assert len(commands) == 1 and commands[0]['payload']['expected_gpu_uuid'] == gpus[1]['uuid']
     assert post_result(client, aid, secret, commands[0]['id'], gpu_oc_command=commands[0]).status_code == 200
     assert heartbeat() == []
+
+
+def test_single_and_batch_clear_preserve_saved_oc_during_device_transition(client):
+    token, agent, _, _ = seeded(client)
+    headers = auth(token)
+    before = desired(client, agent)
+    uuid = before[0]["gpu_uuid"]
+    reboot = client.post(f"/api/agents/{agent}/commands", headers=headers,
+                         json={"action": "reboot", "payload": {}})
+    assert reboot.status_code == 201, reboot.text
+    single = client.delete(f"/api/agents/{agent}/gpu-oc/2", headers=headers,
+                           params={"gpu_uuid": uuid})
+    batch = client.post(f"/api/agents/{agent}/gpu-oc/batch-clear", headers=headers,
+                        json={"vendor": "nvidia", "gpu_uuids": [uuid]})
+    assert single.status_code == batch.status_code == 409, (single.text, batch.text)
+    assert single.json()["detail"] == batch.json()["detail"]
+    assert "reboot" in single.json()["detail"]
+    assert desired(client, agent) == before

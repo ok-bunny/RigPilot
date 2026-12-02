@@ -2511,3 +2511,14 @@ def test_r9_charcoal_controls_login_and_detail_cta_share_their_intended_cascade(
     assert '.overview-summary-grid .summary-hashrate .summary-icon { display: none; }' not in styles
     assert '.summary-card small { display: none; }' not in styles
     assert 'grid-auto-rows: max-content' in styles
+
+
+def test_flight_and_gpu_controls_have_active_layout_rules():
+    css = (ROOT / "server/static/styles.css").read_text(encoding="utf-8")
+    active = re.sub(r"/\*[\s\S]*?\*/", "", css)
+    for selector, display in (
+        (".flight-toolbar-actions", "flex"), (".flight-version-head", "flex"),
+        (".flight-version-field", "grid"), (".gpu-batch-parameter", "grid"),
+        (".gpu-batch-reset-option", "flex"),
+    ):
+        assert re.search(re.escape(selector) + r"\s*\{[^{}]*\bdisplay:\s*" + display + r"\b", active)

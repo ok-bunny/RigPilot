@@ -572,3 +572,66 @@ def test_operator_can_edit_wallet_but_not_change_referenced_coin(
     updates = [item for item in audit if item["action"] == "wallet_updated"]
     assert len(updates) == 2
     assert all("address" not in item["details"] for item in updates)
+
+
+@pytest.mark.parametrize("mismatched_role", ["primary", "secondary"])
+def test_flight_wallet_validation_spans_create_queue_and_dispatch(client, monkeypatch, mismatched_role):
+    from contextlib import contextmanager
+
+    token = login(client)
+    headers = auth(token)
+    agent, secret = enroll(client, token, "wallet-check")
+    assert heartbeat(client, agent, secret).status_code == 200
+    legs = {}
+    for role, coin in (("primary", "XMR"), ("secondary", "LTC")):
+        result = client.post("/api/wallets", headers=headers, json={
+            "name": role, "coin": coin, "address": f"synthetic-{role}-public-address",
+        })
+        assert result.status_code == 201, result.text
+        legs[role] = {"coin": coin, "wallet_id": result.json()["id"],
+                      "pool_url": "stratum+tcp://pool.example.test:3333"}
+
+    database = client.app.state.db
+    original_connection = database.connection
+    wallet_read_transactions = []
+
+    @contextmanager
+    def traced_connection():
+        with original_connection() as connection:
+            def record(statement):
+                if "FROM wallets WHERE id=" in statement:
+                    wallet_read_transactions.append(connection.in_transaction)
+            connection.set_trace_callback(record)
+            yield connection
+
+    with monkeypatch.context() as patch:
+        patch.setattr(database, "connection", traced_connection)
+        sheet = client.post("/api/flight-sheets", headers=headers, json={
+            "name": "wallet validation", **legs["primary"], "secondary": legs["secondary"],
+        })
+    assert sheet.status_code == 201, sheet.text
+    assert wallet_read_transactions == [True, True]
+
+    # A normal historical sheet may use mixed case. Its original fingerprint
+    # and ordinary generic command remain valid.
+    wallet = legs[mismatched_role]
+    with database.connection() as db:
+        db.execute("UPDATE wallets SET coin=? WHERE id=?", (wallet["coin"].lower(), wallet["wallet_id"]))
+    endpoint = f"/api/agents/{agent}/flight-sheets/{sheet.json()['id']}/apply"
+    queued = client.post(endpoint, headers=headers)
+    assert queued.status_code == 201, queued.text
+    command_id = queued.json()["id"]
+
+    # Model a record saved by an older controller before the references
+    # were serialized. Both new preparation and a pending dispatch must stop.
+    with database.connection() as db:
+        db.execute("UPDATE wallets SET coin='BTC' WHERE id=?", (wallet["wallet_id"],))
+    rejected = client.post(endpoint, headers=headers)
+    assert rejected.status_code == 409, rejected.text
+    assert f"Stored {mismatched_role}" in rejected.json()["detail"]
+    beat = heartbeat(client, agent, secret)
+    assert beat.status_code == 200, beat.text
+    assert command_id not in [item["id"] for item in beat.json()["commands"]]
+    command = client.get(f"/api/commands/{command_id}", headers=headers).json()
+    assert command["status"] == "failed"
+    assert f"Stored {mismatched_role}" in command["error"]

@@ -2044,3 +2044,83 @@ def test_windows_update_recovery_watchdog_wiring():
     # Recovery failure is bounded, never silent success.
     recover_block = updater.split('if ($Action -eq "Recover")', 1)[1]
     assert "exit (Invoke-PortableRecovery" in recover_block
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows migration path semantics")
+@pytest.mark.parametrize("role", ["primary", "secondary"])
+def test_migration_refuses_independent_record_before_process_actions(tmp_path, role):
+    result = _run_source_harness(tmp_path, PORTABLE / "portable-migrate.ps1", role, r'''
+foreach ($Name in @("Test-LiveManagedMiner","Test-LiveMinerRecord","Assert-PlainPath")) {
+    $Function = $Ast.Find({param($n) $n.Name -eq $Name}, $true)
+    . ([ScriptBlock]::Create($Function.Extent.Text))
+}
+$Data = Join-Path $Workspace "data"
+$RoleDir = Join-Path (Join-Path $Data "runtime") $Scenario
+[void][IO.Directory]::CreateDirectory($RoleDir)
+[IO.File]::WriteAllText((Join-Path $Data "config.json"), '{"managed_miner_runtime_dir":"runtime"}')
+$Record = Join-Path $RoleDir "managed-miner-process.json"
+$When = [DateTime]::UtcNow
+$Exe = Join-Path $Workspace "miner.exe"
+$Value = @{pid=42; executable=$Exe; create_time=([DateTimeOffset]$When).ToUnixTimeMilliseconds()/1000.0}
+[IO.File]::WriteAllText($Record, ($Value | ConvertTo-Json))
+function Get-Process { return [pscustomobject]@{Path=$Exe; StartTime=$When} }
+$Reason = ""
+try { Test-LiveManagedMiner $Workspace | Out-Null } catch { $Reason = $_.Exception.Message }
+$When = $When.AddMinutes(1)
+@{reason=$Reason; stopped=Test-LiveManagedMiner $Workspace} | ConvertTo-Json -Compress
+''')
+    assert "Stop managed mining" in result["reason"]
+    assert result["stopped"] is False
+
+
+def test_pid_publication_failure_reaps_exact_child_before_unlock(tmp_path):
+    result = _run_source_harness(tmp_path, PORTABLE / "portable-agent.ps1", "publication", r'''
+$Function = $Ast.Find({param($n) $n.Name -eq "Invoke-PortableForegroundAgentRun"}, $true)
+. ([ScriptBlock]::Create($Function.Extent.Text))
+$DataDir = $Workspace
+$ConfigPath = Join-Path $Workspace "config.json"
+$PidPath = Join-Path $Workspace "agent.pid.json"
+$AgentExe = Join-Path $Workspace "agent.exe"
+$Utf8NoBom = New-Object Text.UTF8Encoding($false)
+[Environment]::SetEnvironmentVariable("RIGPILOT_UPDATE_RECOVERY_ID",$null,"Process")
+$script:Events = @()
+function Enter-PortableLaunchMutex { }
+function Exit-PortableLaunchMutex { $script:Events += "unlock" }
+function Get-OwnedAgentProcesses { }
+function Initialize-PortableEnrollment { }
+function Start-Process {
+    $Child = [PSCustomObject]@{Id=42; StartTime=[DateTime]::UtcNow; HasExited=$false}
+    $Child | Add-Member ScriptMethod Kill { $script:Events += "kill" }
+    $Child | Add-Member ScriptMethod WaitForExit { param($ms) $script:Events += "wait"; return $true }
+    return $Child
+}
+function Install-TemporaryFile { throw "synthetic publication fault" }
+$Failure = ""
+try { Invoke-PortableForegroundAgentRun $true } catch { $Failure = $_.Exception.Message }
+@{failure=$Failure; events=$script:Events; temps=@(Get-ChildItem -LiteralPath $DataDir -Filter ".agent.pid.*.tmp").Count} | ConvertTo-Json -Compress
+''')
+    assert result == {"failure": "synthetic publication fault", "events": ["kill", "wait", "unlock"], "temps": 0}
+
+
+@pytest.mark.parametrize("source", ["portable-migrate.ps1", "portable-agent.ps1"])
+def test_windows_maintenance_accepts_agent_state_over_four_mib(tmp_path, source):
+    result = _run_source_harness(tmp_path, PORTABLE / source, source, r'''
+foreach ($Name in @("Read-EnrollmentIdentity","Test-PortableEnrolledIdentityFile","Assert-PlainPath")) {
+    $Function = $Ast.Find({param($n) $n.Name -eq $Name}, $true)
+    if ($null -ne $Function) { . ([ScriptBlock]::Create($Function.Extent.Text)) }
+}
+$Data = Join-Path $Workspace "data"
+[void][IO.Directory]::CreateDirectory($Data)
+$StatePath = Join-Path $Data "state.json"
+$ConfigPath = Join-Path $Data "config.json"
+[IO.File]::WriteAllText($ConfigPath, "{}")
+$State = @{agent_id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";agent_secret="synthetic";command_history=@{}}
+foreach ($i in 1..64) { $State.command_history["id-$i"] = @{result=@(("x"*8192))*9} }
+[IO.File]::WriteAllText($StatePath, ($State | ConvertTo-Json -Depth 6 -Compress))
+$Accepted = if ($Scenario -eq "portable-migrate.ps1") {
+    (Read-EnrollmentIdentity $Workspace).AgentId -eq $State.agent_id
+} else { Test-PortableEnrolledIdentityFile }
+@{accepted=$Accepted; bytes=(Get-Item -LiteralPath $StatePath).Length} | ConvertTo-Json -Compress
+''')
+    assert result["accepted"]
+    assert 4 * 1024**2 < result["bytes"] < 64 * 1024**2
