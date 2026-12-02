@@ -975,7 +975,7 @@ function Test-PortableEnrolledIdentityFile {
         return $false
     }
     $Item = Get-Item -LiteralPath $StatePath -Force
-    if ($Item.PSIsContainer -or $Item.Length -gt 4MB) {
+    if ($Item.PSIsContainer -or $Item.Length -gt 64MB) {
         return $false
     }
     try {
@@ -1992,21 +1992,38 @@ function Invoke-PortableForegroundAgentRun([bool]$ScheduledMode) {
             -WorkingDirectory (Split-Path -Parent $AgentExe) `
             -NoNewWindow `
             -PassThru
-        $Record = [ordered]@{
-            pid = $AgentProcess.Id
-            executable_path = [IO.Path]::GetFullPath($AgentExe)
-            started_at = $AgentProcess.StartTime.ToUniversalTime().ToString("o")
+        $TemporaryPid = $null
+        try {
+            $Record = [ordered]@{
+                pid = $AgentProcess.Id
+                executable_path = [IO.Path]::GetFullPath($AgentExe)
+                started_at = $AgentProcess.StartTime.ToUniversalTime().ToString("o")
+            }
+            $TemporaryPid = Join-Path $DataDir (".agent.pid." + [Guid]::NewGuid().ToString("N") + ".tmp")
+            [IO.File]::WriteAllText(
+                $TemporaryPid,
+                (($Record | ConvertTo-Json -Compress) + [Environment]::NewLine),
+                $Utf8NoBom
+            )
+            Install-TemporaryFile $TemporaryPid $PidPath
         }
-        $TemporaryPid = Join-Path $DataDir (".agent.pid." + [Guid]::NewGuid().ToString("N") + ".tmp")
-        [IO.File]::WriteAllText(
-            $TemporaryPid,
-            (($Record | ConvertTo-Json -Compress) + [Environment]::NewLine),
-            $Utf8NoBom
-        )
-        if (Test-Path -LiteralPath $PidPath) {
-            Remove-Item -LiteralPath $PidPath -Force
+        catch {
+            # Use the process object returned by Start-Process. Looking up a
+            # numeric PID again could target a different process after exit.
+            if (-not $AgentProcess.HasExited) {
+                try { $AgentProcess.Kill() }
+                catch { if (-not $AgentProcess.HasExited) { throw } }
+                if (-not $AgentProcess.WaitForExit(15000)) {
+                    throw "Could not confirm exit of the Agent whose PID record failed to publish."
+                }
+            }
+            throw
         }
-        [IO.File]::Move($TemporaryPid, $PidPath)
+        finally {
+            if ($TemporaryPid -and (Test-Path -LiteralPath $TemporaryPid -PathType Leaf)) {
+                Remove-Item -LiteralPath $TemporaryPid -Force
+            }
+        }
     }
     finally {
         Exit-PortableLaunchMutex $LaunchMutex

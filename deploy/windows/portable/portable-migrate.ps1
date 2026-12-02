@@ -198,7 +198,8 @@ function Read-EnrollmentIdentity([string]$Root) {
     }
     foreach ($File in @($Config, $State)) {
         $Item = Get-Item -LiteralPath $File -Force
-        if ($Item.PSIsContainer -or $Item.Length -gt 4MB) {
+        $Limit = if ($File -eq $State) { 64MB } else { 4MB }
+        if ($Item.PSIsContainer -or $Item.Length -gt $Limit) {
             throw "Portable identity/config file is unsafe: $File"
         }
     }
@@ -576,7 +577,18 @@ function Test-LiveManagedMiner([string]$Root) {
     )) {
         throw "Managed miner runtime must stay inside portable data before migration."
     }
-    $RecordPath = Join-Path $Runtime "managed-miner-process.json"
+    # One-shot resume starts the entire sheet, including delayed legs. It
+    # cannot reproduce the prior role set of a live independent installation.
+    foreach ($Role in @("primary", "secondary")) {
+        $RoleRecord = Join-Path (Join-Path $Runtime $Role) "managed-miner-process.json"
+        if (Test-LiveMinerRecord $RoleRecord) {
+            throw "A live independent miner is present. Stop managed mining from the current installation and retry migration."
+        }
+    }
+    return (Test-LiveMinerRecord (Join-Path $Runtime "managed-miner-process.json"))
+}
+
+function Test-LiveMinerRecord([string]$RecordPath) {
     if (-not (Test-Path -LiteralPath $RecordPath)) { return $false }
     Assert-PlainPath $RecordPath "Managed miner process record"
     $Item = Get-Item -LiteralPath $RecordPath -Force
@@ -589,7 +601,12 @@ function Test-LiveManagedMiner([string]$Root) {
         throw "Managed miner process record is invalid."
     }
     $Miner = Get-Process -Id ([int]$MinerPid) -ErrorAction SilentlyContinue
-    if ($null -eq $Miner) { return $false }
+    if ($null -eq $Miner) {
+        if ($Record.execution_mode -eq "wsl") {
+            throw "A WSL miner record cannot be verified from its exited wrapper. Stop managed mining and retry migration."
+        }
+        return $false
+    }
     $Actual = $null
     try { $Actual = [IO.Path]::GetFullPath([string]$Miner.Path) } catch {}
     if ([string]::IsNullOrWhiteSpace($Actual)) {
@@ -600,6 +617,9 @@ function Test-LiveManagedMiner([string]$Root) {
     $ActualStart = ([DateTimeOffset]$Miner.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds() / 1000.0
     if (-not [string]::Equals($Actual, $Recorded, [StringComparison]::OrdinalIgnoreCase) -or
         [Math]::Abs($ActualStart - $RecordedStart) -gt 0.5) {
+        if ($Record.execution_mode -eq "wsl") {
+            throw "A WSL miner record has a stale wrapper. Stop managed mining and retry migration."
+        }
         # A reboot commonly leaves a process record whose PID has since been
         # reused.  It is stale, not a live RigPilot-owned miner.  Never stop the
         # unrelated process, but do not let the stale record block a same-
@@ -909,6 +929,12 @@ try {
     if ($TargetExisted) {
         $TargetAgentStopAttempted = $true
         Stop-AgentForRoot $TargetRoot | Out-Null
+    }
+    # Recheck after both Agent command loops have stopped. A flight command
+    # could have changed the topology since the read-only preflight.
+    if ((Test-LiveManagedMiner $SourceRoot) -ne $SourceMinerWasRunning -or
+        ($TargetExisted -and (Test-LiveManagedMiner $TargetRoot) -ne $TargetMinerWasRunning)) {
+        throw "Managed miner state changed during migration. Review the current installation and retry."
     }
     $OriginalMiningRoot = if ($TargetMinerWasRunning) { $TargetRoot } else { $SourceRoot }
     if ($SourceMinerWasRunning -or $TargetMinerWasRunning) {
