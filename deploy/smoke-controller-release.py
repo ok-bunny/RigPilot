@@ -14,6 +14,7 @@ from email.policy import compat32
 import hashlib
 import io
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
@@ -302,7 +303,7 @@ def main():
     argv = ["docker", "run", "--rm", "--pull", "never", "--name", name, "--label", label + "=" + token,
             "--network", "none", "--platform", "linux/amd64", "--env", "PYTHONDONTWRITEBYTECODE=1",
             "--env", "PIP_NO_INDEX=1", "--env", "PIP_DISABLE_PIP_VERSION_CHECK=1",
-            "--user", "root", "--cpus", "2", "--memory", "2g",
+            "--user", "root", "--cpus", str(min(2, os.cpu_count() or 1)), "--memory", "2g",
             "--mount", "type=bind,src=" + str(source) + ",dst=/input,readonly",
             "--mount", "type=bind,src=" + str(scripts) + ",dst=/scripts,readonly",
             "--mount", "type=bind,src=" + str(output) + ",dst=/output",

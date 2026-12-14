@@ -48,8 +48,8 @@ def _enroll(client: TestClient, token: str) -> tuple[str, str]:
         "/api/agent/enroll",
         json={
             "enrollment_token": issued.json()["token"],
-            "name": "xy3",
-            "hostname": "xy3.local",
+            "name": "migration-rig",
+            "hostname": "migration-rig.local",
             "os_family": "windows",
             "agent_version": "0.6.15",
         },
@@ -123,7 +123,7 @@ def _heartbeat(
         "/api/agent/heartbeat",
         headers=_agent_headers(agent_id, agent_secret),
         json={
-            "hostname": "xy3.local",
+            "hostname": "migration-rig.local",
             "os_family": "windows",
             "agent_version": "0.6.17",
             "metrics": {"gpus": gpus},

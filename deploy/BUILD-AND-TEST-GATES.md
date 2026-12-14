@@ -37,3 +37,16 @@ Use Windows, a `win-amd64` Python interpreter and the .NET 8 SDK. In PowerShell 
 ```
 
 The builder runs the Windows contract tests, checks the frozen executable and verifies the contents of the full ZIP. See the [Windows packaging guide](windows/README-Windows.md).
+
+### Optional Windows registration app
+
+After verifying the full ZIP, you can build a Chinese-language registration app with Windows PowerShell 5.1 and .NET Framework 4.8 on Windows x64. Use the actual ZIP version and its previously recorded SHA-256.
+
+```powershell
+$version = '0.8.65'
+$full = ".\outputs\RigPilotAgent-$version-Windows-x64-Portable.zip"
+$pin = Read-Host 'SHA-256 of the verified full ZIP'
+.\deploy\windows\build-registration-app.ps1 -Package $full -ExpectedSha256 $pin -OutputDirectory .\outputs -Python (Get-Command python.exe).Source
+```
+
+The builder verifies the ZIP before and after embedding it in the x64 application. It writes an unsigned `Setup.exe` and a checksum file. At installation, enter your own controller URL, device name and single-use enrollment or replacement code. Verify enrollment, replacement, interrupted installation recovery and startup heartbeats on a disposable Windows machine before distribution. Continue to use the full ZIP for online Agent updates.

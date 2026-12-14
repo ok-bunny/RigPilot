@@ -272,7 +272,7 @@ def test_nvml_backend_applies_offsets_and_absolute_locks_on_separate_gpus():
     ]
 
 
-def test_nvml_backend_applies_offset_then_lock_for_the_same_clock():
+def test_nvml_backend_applies_locks_before_positive_offsets():
     library = FakeNvml()
     result = NvmlGpuOcBackend(library).apply(
         [
@@ -286,16 +286,16 @@ def test_nvml_backend_applies_offset_then_lock_for_the_same_clock():
         ]
     )
     assert library.calls == [
-        ("core_offset", 100),
-        ("memory_offset", 700),
         ("core_lock", 1450, 1450),
         ("memory_lock", 8100, 8100),
+        ("core_offset", 100),
+        ("memory_offset", 700),
     ]
     assert result["operations"][0]["applied"] == [
-        "core_clock_offset_mhz",
-        "memory_clock_offset_mhz",
         "core_clock_lock_mhz",
         "memory_clock_lock_mhz",
+        "core_clock_offset_mhz",
+        "memory_clock_offset_mhz",
     ]
 
 
@@ -356,10 +356,7 @@ def test_transition_reapplies_equal_settings_after_a_possible_driver_reset():
     library = FakeNvml()
     settings = [{"index": 0, "core_clock_offset_mhz": 75}]
     result = NvmlGpuOcBackend(library).transition(settings, settings)
-    assert library.calls == [
-        ("core_offset", 0),
-        ("core_offset", 75),
-    ]
+    assert library.calls == [("core_offset", 75)]
     assert result["operations"][0]["applied"] == ["core_clock_offset_mhz"]
 
 
@@ -380,20 +377,23 @@ def test_transition_compensates_attempted_fields_and_does_not_touch_later_fields
                     "power_limit_w": 125,
                     "core_clock_offset_mhz": 100,
                     "memory_clock_lock_mhz": 8100,
+                    "memory_clock_offset_mhz": 500,
                 }
             ],
         )
 
     assert library.calls == [
         ("power", 125_000),
+        ("memory_lock", 8100, 8100),
         ("core_offset_failed", 100),
         ("core_offset_failed", 0),
+        ("reset_memory_lock",),
         ("power", 150_000),
     ]
     assert failure.value.write_attempted is True
     assert failure.value.recovery["status"] == "partial"
     assert failure.value.recovery["confirmed_reset"] == [
-        {"index": 0, "reset": ["power_limit_w"]}
+        {"index": 0, "reset": ["power_limit_w", "memory_clock_lock_mhz"]}
     ]
 
 
@@ -425,8 +425,8 @@ def test_transition_verifies_uuid_in_the_same_session_as_the_write():
             }
         ],
     )
-    # Complete read-only preflight, then revalidation in the write session.
-    assert library.uuid_queries == [0, 0, 0]
+    # Mismatch, successful preflight, write-session binding, then readback.
+    assert library.uuid_queries == [0, 0, 0, 0]
     assert library.calls == [("power", 125_000)]
 
 
@@ -1111,7 +1111,7 @@ def test_transition_keeps_normal_previous_restore_but_never_replays_same_failed_
             [bound_setting(1, core_clock_offset_mhz=300)],
             [bound_setting(1, core_clock_offset_mhz=420)],
         )
-    assert library.calls == [("core", 1, 0), ("core", 1, 420), ("core", 1, 0), ("core", 1, 300)]
+    assert library.calls == [("core", 1, 420), ("core", 1, 0), ("core", 1, 300)]
     assert library.hardware[1]["core_clock_offset_mhz"] == 300
     assert failure.value.recovery["status"] == "rolled_back"
     assert failure.value.recovery["confirmed_reset"] == []
@@ -1122,7 +1122,7 @@ def test_transition_keeps_normal_previous_restore_but_never_replays_same_failed_
             [bound_setting(1, core_clock_offset_mhz=420)],
             [bound_setting(1, core_clock_offset_mhz=420)],
         )
-    assert library.calls == [("core", 1, 0), ("core", 1, 420), ("core", 1, 0)]
+    assert library.calls == [("core", 1, 420), ("core", 1, 0)]
     assert library.hardware[1]["core_clock_offset_mhz"] == 0
     assert same_failure.value.recovery["status"] == "defaults_restored"
     assert same_failure.value.recovery["confirmed_reset"] == [
@@ -1135,11 +1135,11 @@ def test_transition_reset_required_leaves_proven_defaults_and_does_not_replay_pr
     with pytest.raises(GpuOcError) as failure:
         NvmlGpuOcBackend(library).transition(
             [bound_setting(1, power_limit_w=125, core_clock_offset_mhz=400)],
-            [bound_setting(1, power_limit_w=175, core_clock_offset_mhz=420)],
+            [bound_setting(1, power_limit_w=110, core_clock_offset_mhz=420)],
         )
 
     assert library.calls == [
-        ("power", 1, 150_000), ("core", 1, 0), ("power", 1, 175_000),
+        ("power", 1, 110_000),
         ("core", 1, 420), ("core", 1, 0), ("power", 1, 150_000),
     ]
     assert library.hardware[1] == {"core_clock_offset_mhz": 0, "power_limit_w": 150}
@@ -1241,7 +1241,7 @@ def test_requested_fan_query_retains_numeric_fault_but_discovery_stays_read_only
     }
 
 
-def test_transition_retains_proof_of_default_unattempted_fans_after_partial_apply():
+def test_transition_does_not_claim_unattempted_fans_were_reset_after_partial_apply():
     library = FakeNvmlWithFanReadback()
     speeds = [65, 65, 65]
     library.nvmlDeviceGetNumFans = FakeFunction(
@@ -1265,12 +1265,11 @@ def test_transition_retains_proof_of_default_unattempted_fans_after_partial_appl
         NvmlGpuOcBackend(library).transition([setting], [setting])
 
     assert library.calls == [
-        ("reset_fan", 0), ("reset_fan", 1), ("reset_fan", 2),
         ("fan", 0, 65), ("fan", 1, 65), ("reset_fan", 1), ("reset_fan", 0),
     ]
-    assert speeds == [None, None, None]
-    assert failure.value.recovery["confirmed_reset"] == [{"index": 0, "reset": ["fan_percent"]}]
-    assert failure.value.recovery["status"] == "defaults_restored"
+    assert speeds == [None, None, 65]
+    assert failure.value.recovery["confirmed_reset"] == []
+    assert failure.value.recovery["status"] == "failed"
 
 
 @pytest.mark.parametrize("code", [15, 16])
@@ -1353,7 +1352,7 @@ def test_lost_gpu_never_replays_old_core_value_after_the_new_setter_fails():
             [bound_setting(1, core_clock_offset_mhz=300)],
             [bound_setting(1, core_clock_offset_mhz=420)],
         )
-    assert library.calls == [("core", 1, 0), ("core", 1, 420), ("core", 1, 0)]
+    assert library.calls == [("core", 1, 420), ("core", 1, 0)]
     assert library.hardware[1]["core_clock_offset_mhz"] == 0
     assert failure.value.reset_required is False
     assert failure.value.hardware_fault is True

@@ -18,6 +18,7 @@ import pytest
 import agent.commands as commands
 import agent.managed_miners as miners
 from agent.commands import Command, CommandExecutor
+from agent.gpu_oc import GpuOcError
 from agent.managed_miners import ManagedMinerManager
 from agent.tests.test_managed_mining_commands import config, package, srb_payload
 from agent.tests.test_managed_miners import (
@@ -55,8 +56,24 @@ class SyntheticGpu:
     def enumerate_device_indices(self):
         return {uuid: identity["index"] for uuid, identity in self.identities.items()}
 
-    def enumerate_device_identities(self):
-        return copy.deepcopy(self.identities)
+    def enumerate_device_identities(self, *, include_pci=False):
+        devices = copy.deepcopy(self.identities)
+        if include_pci:
+            for card in devices.values():
+                card.setdefault("pci_bus_id", f"00000000:{card['index'] + 1:02x}:00.0")
+        return devices
+
+    def validate_memory_locks(self, targets):
+        for target in targets:
+            self.verify_device_uuid(target["index"], target["_expected_gpu_uuid"])
+            if target["memory_clock_lock_mhz"] not in {405, 810, 7001}:
+                raise GpuOcError("unsupported memory clock")
+        self.events.append("memory_lock_preflight")
+
+    def verify_applied(self, targets, *, strict):
+        assert strict is False
+        self.events.append("readback")
+        return [{"index": row["index"], "status": "observed"} for row in targets]
 
     def transition(self, previous, current):
         self.transitions.append((copy.deepcopy(previous), copy.deepcopy(current)))
@@ -382,6 +399,143 @@ def model_cli_flight(h):
         "power_limit_w": 300.0, "core_clock_offset_mhz": 300,
     }]}
     return old
+
+
+@pytest.mark.parametrize("system_name", ["Windows", "Linux"])
+@pytest.mark.parametrize("independent", [False, True])
+def test_cli_memory_preflight_precedes_resets_and_binds_actual_miner_pci(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, system_name: str, independent: bool,
+):
+    h = harness(tmp_path, monkeypatch, system_name=system_name, independent=independent)
+    succeed(h, profile_command("standalone"))
+    h.manager.device_runner = completed_device_list(
+        "GPU3 [CUDA][0] [0000:01:00.0] : nvidia_geforce_rtx_5080 [16384 MB]\n"
+        "GPU0 [CUDA][1] [0000:02:00.0] : nvidia_geforce_rtx_5060_ti [8192 MB]"
+    )
+    h.gpu.identities["GPU-unmatched"] = {"index": 3, "name": "NVIDIA RTX 5060 Ti",
+                                         "pci_bus_id": "00000000:02:00.0"}
+    succeed(h, profile_command("standalone-other", uuid="GPU-unmatched", index=3))
+    flight = model_cli_flight(h)
+    h.events.clear()
+    outcome = succeed(h, Command("cli", "apply_flight_sheet", flight))
+    assert h.events.index("memory_lock_preflight") < h.events.index("nvml_reset")
+    assert h.events.index("nvml_reset") < h.events.index("launch_srb") < h.events.index("readback")
+    assert h.events.count("memory_lock_preflight") == 1
+    assert outcome.result["gpu_oc"]["resolved_gpu_uuids"] == ["GPU-synthetic-order"]
+    assert outcome.result["gpu_oc"]["verification"] == [{"index": 0, "status": "observed"}]
+    assert [row["index"] for row in h.gpu.transitions[-1][0]] == [0]
+    assert set(commands._load_gpu_oc_state_record(h.cfg)[1]) == {"GPU-unmatched"}
+    assert "_expected_gpu_uuid" not in h.cfg.flight_sheet_file.read_text()
+    restarted = succeed(h, Command("restart", "restart_mining", {}))
+    assert restarted.result["gpu_oc"]["source"] == "srbminer_cli"
+    assert restarted.result["gpu_oc"]["resolved_gpu_uuids"] == ["GPU-synthetic-order"]
+
+
+@pytest.mark.parametrize("problem", ["invalid_clock", "missing_pci", "ambiguous_pci", "unknown_owner"])
+def test_cli_preflight_rejection_preserves_previous_miner_and_all_nvml_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str,
+):
+    h = harness(tmp_path, monkeypatch)
+    succeed(h, Command("active", "apply_flight_sheet", h.flight))
+    succeed(h, profile_command("active-profile"))
+    old_flight = h.cfg.flight_sheet_file.read_bytes()
+    state_path = h.cfg.managed_miner_runtime_dir / "rigpilot-gpu-oc-state.json"
+    old_state = state_path.read_bytes()
+    target = model_cli_flight(h)
+    target["flight_sheet_id"] = "invalid-oc"
+    if problem == "invalid_clock":
+        target["gpu_oc"]["settings"][0]["memory_clock_lock_mhz"] = 801
+    elif problem == "missing_pci":
+        h.manager.device_runner = completed_device_list(
+            "GPU0 [CUDA][0] : nvidia_geforce_rtx_5080 [16384 MB]"
+        )
+    elif problem == "ambiguous_pci":
+        h.gpu.identities["GPU-duplicate"] = {
+            "index": 1, "name": "NVIDIA RTX 5080", "pci_bus_id": "0000:01:00.0",
+        }
+    else:
+        target["gpu_oc"]["settings"][0].pop("memory_clock_lock_mhz")
+
+        def missing_identity(*, include_pci):
+            assert include_pci
+            raise GpuOcError("PCI discovery unavailable")
+
+        monkeypatch.setattr(h.gpu, "enumerate_device_identities", missing_identity)
+    h.events.clear()
+    outcome = h.executor.execute(Command("rejected", "apply_flight_sheet", target))
+    assert outcome.status == "failed"
+    if problem == "unknown_owner":
+        assert "cannot transfer device OC" in outcome.error
+    else:
+        assert "SRBMiner OC preflight failed" in outcome.error
+    assert not h.events
+    assert h.cfg.flight_sheet_file.read_bytes() == old_flight
+    assert state_path.read_bytes() == old_state
+    assert len(h.launches) == 1 and h.launches[0].running
+
+
+def test_unmatched_model_declares_empty_ownership_without_checking_another_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    h = harness(tmp_path, monkeypatch)
+    succeed(h, profile_command("keep-me"))
+    h.gpu.transitions.clear()
+    flight = model_cli_flight(h)
+    flight["gpu_oc"]["settings"][0].update(model_match="5060 ti", memory_clock_lock_mhz=801)
+    result = succeed(h, Command("no-match", "apply_flight_sheet", flight)).result
+    assert result["gpu_oc"]["resolved_gpu_uuids"] == []
+    assert "readback" not in h.events and "memory_lock_preflight" not in h.events
+    assert "--gpu-mclock0" not in srb_processes(h)[0].argv
+    assert "--gpu-reset-oc" not in srb_processes(h)[0].argv
+    restarted = succeed(h, Command("restart", "restart_mining", {}))
+    assert restarted.result["gpu_oc"]["resolved_gpu_uuids"] == []
+    assert "--gpu-reset-oc" not in srb_processes(h)[-1].argv
+    assert h.gpu.transitions == []
+    assert set(commands._load_gpu_oc_state_record(h.cfg)[1]) == {"GPU-synthetic-order"}
+
+
+def test_unmatched_new_rule_still_clears_a_previous_cli_owner(tmp_path, monkeypatch):
+    h = harness(tmp_path, monkeypatch)
+    succeed(h, Command("owned", "apply_flight_sheet", model_cli_flight(h)))
+    target = model_cli_flight(h)
+    target["flight_sheet_id"] = "now-unmatched"
+    target["gpu_oc"]["settings"][0]["model_match"] = "5060 ti"
+    status = succeed(h, Command("switch", "apply_flight_sheet", target)).result
+    assert status["gpu_oc"]["resolved_gpu_uuids"] == []
+    assert "--gpu-reset-oc" in srb_processes(h)[-1].argv
+    assert "--gpu-mclock0" not in srb_processes(h)[-1].argv
+
+
+def test_cli_readback_fault_reports_started_miner_without_replaying_old_oc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    h = harness(tmp_path, monkeypatch)
+
+    def failed_readback(_targets, *, strict):
+        assert strict is False
+        raise GpuOcError("GPU requires reset", nvml_codes=(16,))
+
+    monkeypatch.setattr(h.gpu, "verify_applied", failed_readback)
+    result = succeed(h, Command("verify-fault", "apply_flight_sheet", model_cli_flight(h))).result
+    assert result["gpu_oc"]["hardware_reset_required"] is True
+    assert result["gpu_oc"]["resolved_gpu_uuids"] == ["GPU-synthetic-order"]
+    assert result["gpu_oc"]["verification_error"] == "GPU requires reset"
+    assert "verification" not in result["gpu_oc"]
+    assert len(h.launches) == 1 and h.launches[0].running
+    assert h.gpu.transitions == []
+
+
+def test_device_replay_forces_incremental_backend_without_persisting_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    h = harness(tmp_path, monkeypatch)
+    h.gpu.supports_incremental_transitions = True
+    succeed(h, profile_command("first"))
+    assert "_force_reapply" not in h.gpu.transitions[0][1][0]
+    succeed(h, profile_command("reapply-recovered"))
+    assert h.gpu.transitions[-1][1][0]["_force_reapply"] is True
+    assert "_force_reapply" not in (h.cfg.managed_miner_runtime_dir /
+                                    "rigpilot-gpu-oc-state.json").read_text()
 
 
 @pytest.mark.parametrize("independent", [False, True])

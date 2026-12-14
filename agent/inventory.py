@@ -1022,6 +1022,7 @@ def annotate_nvidia_oc_capabilities(
         return
     capabilities: dict[int, list[str]] = {}
     fan_limits: dict[int, tuple[int, int]] = {}
+    memory_clocks: dict[tuple[int, str], list[int]] = {}
     try:
         if backend_factory is None:
             from .gpu_oc import NvmlGpuOcBackend
@@ -1035,6 +1036,9 @@ def annotate_nvidia_oc_capabilities(
         candidate_limits = limit_reader() if callable(limit_reader) else {}
         if isinstance(candidate_limits, dict):
             fan_limits = candidate_limits
+        clock_reader = getattr(backend, "supported_memory_clocks", None)
+        if callable(clock_reader):
+            memory_clocks = clock_reader()
     except Exception:
         capabilities = {}
     allowed = {
@@ -1057,6 +1061,13 @@ def annotate_nvidia_oc_capabilities(
         gpu["oc_capabilities"] = [
             value for value in values if isinstance(value, str) and value in allowed
         ]
+        gpu.pop("supported_memory_clocks_mhz", None)
+        uuid = gpu.get("uuid")
+        if isinstance(uuid, str) and "memory_clock_lock_mhz" in gpu["oc_capabilities"]:
+            clocks = memory_clocks.get((index, uuid), [])
+            usable = [clock for clock in clocks if 100 <= clock <= 20000]
+            if usable:
+                gpu["supported_memory_clocks_mhz"] = usable
         fan_range = fan_limits.get(index)
         if (
             "fan_percent" in gpu["oc_capabilities"]

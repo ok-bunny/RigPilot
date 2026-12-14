@@ -1,3 +1,3 @@
 """RigPilot control server package."""
 
-__version__ = "0.8.55"
+__version__ = "0.8.62"

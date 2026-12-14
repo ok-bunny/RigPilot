@@ -36,6 +36,8 @@ test('coin aggregate renders correct units and a missing-point gap from API-shap
   assert.doesNotMatch(h.chart.innerHTML, /pearlhash|PEARL · pearl/);
   assert.match(h.chart.innerHTML, /3.53 PH\/s/); assert.match(h.chart.innerHTML, /300 TH\/s/);
   assert.equal((h.chart.innerHTML.match(/<polyline/g)||[]).length, 1);
+  assert.equal((h.chart.innerHTML.match(/<polygon /g)||[]).length, 1,
+    'the area ends at the gap and does not extend to the isolated sample');
   assert.equal((h.chart.innerHTML.match(/class="hashrate-history-point"/g)||[]).length, 1);
 });
 test('unknown-source labels stay explicit and known coin labels omit algorithm aliases', () => {
@@ -56,6 +58,8 @@ test('three API coin series keep independent cards and unit-aware axes', () => {
   h.context.renderHashrateHistory();
   assert.equal((h.chart.innerHTML.match(/class="hashrate-series-card"/g) || []).length, 3);
   assert.equal((h.chart.innerHTML.match(/<polyline/g) || []).length, 3);
+  assert.equal(new Set([...h.chart.innerHTML.matchAll(/<linearGradient id="([^"]+)"/g)]
+    .map(match => match[1])).size, 3);
   assert.match(h.chart.innerHTML, /<strong>PEARL<\/strong>/);
   assert.match(h.chart.innerHTML, /<strong>XMR<\/strong>/);
   assert.match(h.chart.innerHTML, /<strong>XEL<\/strong>/);

@@ -842,28 +842,41 @@ function renderHashrateSeries(container, history) {
     month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
   });
   const colors = hashrateChartColors();
+  const timeline = [0, .25, .5, .75, 1].map(fraction => {
+    const label = timeLabel(from + (to - from) * fraction);
+    return `<span>${escapeHtml(label)}</span>`;
+  }).join("");
   const cards = series.map((entry, index) => {
     const label = hashrateHistorySeriesLabel(entry.item), unit = entry.item.unit || "H/s";
     const color = colors[index % colors.length];
     if (!entry.points.length) return `<section class="hashrate-series-card"><header><span><i style="background:${color}"></i><strong>${escapeHtml(label)}</strong></span><b>—</b></header><div class="device-hashrate-empty">此币种暂无有效算力采样</div></section>`;
     const actualMaximum = Math.max(...entry.points.map((point) => point.value));
-    const maximumValue = actualMaximum || 1;
+    // Share the same headroom with the pointer and keyboard readout.
+    const maximumValue = actualMaximum * 1.12;
+    entry.axisMaximum = maximumValue || 1;
+    const fillId = `history-fill-${container.id === "hashrateHistoryChart" ? "fleet" : "device"}-${index}`;
     const last = entry.points[entry.points.length - 1];
     const lines = hashrateHistorySegments(entry.points, gapMilliseconds).map((segment) => {
       const positions = segment.map((point) => ({
         x: Math.max(0, Math.min(width, ((point.timestamp - from) / (to - from)) * width)),
-        y: height - (point.value / maximumValue) * height,
+        y: height - (point.value / entry.axisMaximum) * height,
       }));
       if (positions.length === 1) return `<circle class="hashrate-history-point" style="fill:${color}" cx="${positions[0].x.toFixed(2)}" cy="${positions[0].y.toFixed(2)}" r="3"/>`;
-      return `<polyline class="hashrate-history-line" style="stroke:${color}" points="${positions.map((point) => point.x.toFixed(2) + "," + point.y.toFixed(2)).join(" ")}"/>`;
+      const points = positions.map(point => point.x.toFixed(2) + "," + point.y.toFixed(2)).join(" ");
+      const firstX = positions[0].x.toFixed(2);
+      const lastX = positions[positions.length - 1].x.toFixed(2);
+      // Close each sampled stretch separately. Gaps must stay empty.
+      return `<polygon points="${firstX},${height} ${points} ${lastX},${height}" fill="url(#${fillId})"/>
+        <polyline class="hashrate-history-line" style="stroke:${color}" points="${points}"/>`;
     }).join("");
     return `<section class="hashrate-series-card"><header><span><i style="background:${color}"></i><strong>${escapeHtml(label)}</strong></span><b>${escapeHtml(formatHashrateAmount(last.value, unit))}</b></header>
       <div class="hashrate-history-axis-label"><span>算力 (${escapeHtml(unit)}) · 最高 ${escapeHtml(formatHashrateAmount(actualMaximum, unit))}</span><span>时间</span></div>
-      <div class="hashrate-history-plot"><div class="hashrate-history-y"><span>${escapeHtml(formatHashrateAmount(actualMaximum, unit))}</span><span>${escapeHtml(formatHashrateAmount(actualMaximum / 2, unit))}</span><span>${escapeHtml(formatHashrateAmount(0, unit))}</span></div>
+      <div class="hashrate-history-plot"><div class="hashrate-history-y"><span>${escapeHtml(formatHashrateAmount(maximumValue, unit))}</span><span>${escapeHtml(formatHashrateAmount(maximumValue / 2, unit))}</span><span>${escapeHtml(formatHashrateAmount(0, unit))}</span></div>
       <div class="hashrate-history-canvas"><svg class="hashrate-history-svg" data-series-index="${index}" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="${escapeHtml(label)} 过去 ${hours} 小时算力，左右方向键查看采样" tabindex="0">
+      <defs><linearGradient id="${fillId}" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="0" y2="${height}"><stop stop-color="${color}" stop-opacity=".27"/><stop offset="1" stop-color="${color}" stop-opacity=".01"/></linearGradient></defs>
       <line x1="0" y1="0" x2="${width}" y2="0"/><line x1="0" y1="${height / 2}" x2="${width}" y2="${height / 2}"/><line x1="0" y1="${height}" x2="${width}" y2="${height}"/>${lines}
       <line class="hashrate-history-hover-line" x1="0" y1="0" x2="0" y2="${height}" visibility="hidden"/><circle class="hashrate-history-hover-point" cx="0" cy="0" r="4" visibility="hidden"/></svg><div class="hashrate-history-tooltip" role="status" hidden></div></div></div>
-      <div class="hashrate-history-time"><span>${escapeHtml(timeLabel(from))}</span><span class="hashrate-history-time-mid">${escapeHtml(timeLabel((from + to) / 2))}</span><span>${escapeHtml(timeLabel(to))}</span></div></section>`;
+      <div class="hashrate-history-time">${timeline}</div></section>`;
   }).join("");
   container.innerHTML = '<div class="hashrate-series-grid">' + cards + '</div>';
   bindHashrateHistoryHover(container, series, { from, to, width, height, colors });
@@ -876,7 +889,7 @@ function bindHashrateHistoryHover(container, series, { from, to, width, height, 
     const tooltip = canvas?.querySelector(".hashrate-history-tooltip");
     const line = svg.querySelector(".hashrate-history-hover-line"), dot = svg.querySelector(".hashrate-history-hover-point");
     if (!entry?.points.length || !canvas || !tooltip || !line || !dot) return;
-    const maximum = Math.max(...entry.points.map((point) => point.value)) || 1;
+    const maximum = entry.axisMaximum;
     let selected = entry.points.length - 1;
     const hide = () => {
       tooltip.hidden = true;
@@ -1851,13 +1864,23 @@ function bindAgentRows(elements) {
     });
   });
 }
+function deviceIsMining(agent) {
+  const status = miningStatusForAgent(agent);
+  if (agent.status !== "online" || !status || status.configured === false) return false;
+  // A confirmed miner may still be waiting for its first hashrate report.
+  if (miningProcessIsConfirmed(status, agent)) return true;
+  return ["running", "active", "degraded", "running_zero_hashrate", "running_partial_hashrate"]
+    .includes(miningDisplayState(status, agent));
+}
+
 function filteredAgents() {
   const query = $("#deviceSearch").value.trim().toLowerCase();
   return state.agents.filter((agent) => {
     const searchable = [agent.name, agent.note, agent.hostname, agent.os_family, agent.platform, agent.public_ip, agent.local_ip, ...(agent.local_ip_addresses || [])].join(" ").toLowerCase();
-    const queryMatch = !query || searchable.includes(query);
-    const filterMatch = state.filter === "all" || agent.status === state.filter || (state.filter === "alerts" && agent.alerts?.length);
-    return queryMatch && filterMatch;
+    if (query && !searchable.includes(query)) return false;
+    if (state.filter === "mining") return deviceIsMining(agent);
+    if (state.filter === "not-mining") return !deviceIsMining(agent);
+    return true;
   });
 }
 
@@ -2126,7 +2149,9 @@ function miningControlButtons(agent) {
     miningStateLabel(miningState),
     ...miningStatusErrorMessages(miningStatus),
   ].filter(Boolean).map(String).join("；");
-  const stateMarkup = `<span class="status-pill mining-list-state ${presentation.className}" title="${escapeHtml(stateTitle)}">${escapeHtml(presentation.label)}</span>`;
+  const cardLabel = agent.status === "online" && ["running", "active"].includes(miningState)
+    ? `<span class="fleet-state-long">${escapeHtml(presentation.label)}</span><span class="fleet-state-short">挖矿中</span>` : escapeHtml(presentation.label);
+  const stateMarkup = `<span class="status-pill mining-list-state ${presentation.className}" title="${escapeHtml(stateTitle)}">${cardLabel}</span>`;
   if (!canOperate) return stateMarkup;
   const hasPendingControl = state.commands.some((command) => command.agent_id === agent.id
     && ["stop_mining", "restart_mining"].includes(command.action)
@@ -2948,6 +2973,43 @@ function deviceStatusCellMarkup(agent, showConfigurationRefresh = false) {
   return `<div class="device-status-stack"><span class="status-pill ${escapeHtml(agent.status)}">${escapeHtml(statusLabel(agent.status))}</span><small class="device-last-seen" title="最后在线：${escapeHtml(absolute)}" aria-label="最后在线：${escapeHtml(absolute)}">${escapeHtml(lastSeen)}</small>${agentUpdateStatusMarkup(agent)}${showConfigurationRefresh ? configurationRefreshBadge(agent) : ""}</div>`;
 }
 
+// Mobile summaries use the same snapshot as the full table. Never present a subtotal as total power.
+let expandedFleetId = null;
+function fleetCardMetrics(agent, snapshot) {
+  const fresh = overviewFreshOnlineAgent(agent);
+  const reported = fresh && Array.isArray(agent.metrics?.gpus) ? agent.metrics.gpus : null;
+  const cpuOnly = reported?.length === 0;
+  const cpu = cpuOnly ? cpuTemperatureC(agent.metrics) : null;
+  const driverFault = reported?.some(gpu => gpu?.driver_available === false);
+  const cleanReading = value => (typeof value === "number" || (typeof value === "string" && value.trim())) ? value : null;
+  const gpus = reported?.map(gpu => {
+    if (!gpu || typeof gpu !== "object") return null;
+    const available = gpu.driver_available !== false;
+    return {uuid:gpuMetricUuid(gpu), index:gpuMetricIndex(gpu), pci_bus_id:gpu.pci_bus_id,
+      power_w:available ? cleanReading(gpu.power_w) : null,
+      temperature_c:available ? cleanReading(gpu.temperature_c) : null};
+  }) || [];
+  const info = overviewGpuTelemetry({status:agent.status, last_seen:agent.last_seen, metrics:{gpus}});
+  const complete = info.total > 0 && !gpus.includes(null) && !driverFault;
+  const power = complete && info.powerCount === info.total ? overviewFormatPower(info.powerW) : "—";
+  const peak = cpuOnly ? cpu : complete && info.temperatures.length === info.total ? Math.max(...info.temperatures) : null;
+  const degrees = Number.isFinite(peak) ? Math.round(peak) + " °C" : "—";
+  const field = (label, amount, kind) => {
+    const [value, ...unit] = String(amount).split(" ");
+    return `<div class="fleet-reading ${kind}${amount === "—" ? " is-empty" : ""}"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}${unit.length ? ` <small>${escapeHtml(unit.join(" "))}</small>` : ""}</strong></div>`;
+  };
+  const rates = fresh && snapshot.rows.length
+    ? snapshot.rows.map(row => field([row.coin, snapshot.rows.length > 1 ? row.roleLabel : "", "算力"].filter(Boolean).join(" "), row.amount === "--" ? "—" : row.amount, "is-rate")).join("")
+    : field("算力", "—", "is-rate");
+  const warning = driverFault ? "GPU 驱动异常" : agent.status === "online" && !fresh ? "心跳过期" : "";
+  const powerCell = cpuOnly ? "" : field("GPU 功耗", power, "is-power");
+  return `<div class="fleet-card-metrics${cpuOnly ? " cpu-only" : ""}">
+    <div class="fleet-rates">${rates}</div>${powerCell}
+    ${field(cpuOnly ? "CPU 温度" : "GPU 最高温", degrees, Number.isFinite(peak) ? (peak >= 75 ? "is-hot" : "is-normal") : "")}
+    ${warning ? `<div class="fleet-card-warning">${warning}</div>` : ""}
+  </div>`;
+}
+
 function deviceTableRow(agent) {
   const os = osLabel(agent);
   const metrics = agent.metrics || {};
@@ -2964,7 +3026,8 @@ function deviceTableRow(agent) {
     <td class="fleet-col-coin">${deviceMiningColumnMarkup(miningSnapshot, "coin")}</td>
     <td class="fleet-col-miner">${deviceMiningColumnMarkup(miningSnapshot, "miner")}</td>
     <td class="fleet-col-hashrate">${deviceMiningColumnMarkup(miningSnapshot, "hashrate")}</td>
-    <td class="fleet-col-cpu">${cpuCell}</td><td class="fleet-col-memory">${memoryCell}</td><td class="fleet-col-gpu">${gpuCell}</td>
+    <td class="fleet-col-cpu">${cpuCell}</td><td class="fleet-col-memory">${memoryCell}</td><td class="fleet-col-gpu">${gpuCell}${fleetCardMetrics(agent, miningSnapshot)}
+      <button type="button" class="fleet-card-more" aria-expanded="${String(expandedFleetId === String(agent.id))}" aria-label="${escapeHtml(agent.name)} 的更多操作"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="4" cy="10" r="1.6"/><circle cx="10" cy="10" r="1.6"/><circle cx="16" cy="10" r="1.6"/></svg></button></td>
     <td class="fleet-col-agent">${agentVersionCellMarkup(agent)}</td><td class="fleet-col-actions"><div class="table-row-actions">${miningControlButtons(agent)}${state.user?.role === "admin" && agent.status === "offline" ? `<button class="text-button danger-text" type="button" data-delete-agent="${escapeHtml(agent.id)}" data-agent-name="${escapeHtml(agent.name)}">删除</button>` : ""}<span class="row-arrow">›</span></div></td>
   </tr>`;
 }
@@ -2973,6 +3036,16 @@ function setTableVisible(table, visible) {
   if (!table) return;
   table.classList.toggle("hidden", !visible);
   table.closest(".table-wrap")?.classList.toggle("hidden", !visible);
+  // The narrow layout stacks fields in the same row, using the actual column labels.
+  if (visible && table.tHead && table.matches(".resource-table:not(.flight-table)")) {
+    const headers = Array.from(table.tHead.rows[0].cells, cell => cell.textContent.trim());
+    for (const row of table.tBodies[0].rows) {
+      for (const cell of row.cells) {
+        const label = headers[cell.cellIndex];
+        if (label && cell.cellIndex > 1) cell.dataset.column = label;
+      }
+    }
+  }
 }
 
 function overviewFreshOnlineAgent(agent) {
@@ -3166,6 +3239,11 @@ function renderOverviewDevices() {
 
 function renderDevices() {
   const agents = filteredAgents();
+  $$(".filter-tab[data-filter]").forEach((button) => {
+    const selected = button.dataset.filter === state.filter;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  });
   $("#deviceTableBody").innerHTML = agents.map(deviceTableRow).join("");
   $("#deviceEmpty").classList.toggle("hidden", agents.length > 0);
   setTableVisible($("#deviceTableBody").closest("table"), agents.length > 0);
@@ -5000,6 +5078,9 @@ function gpuOcButtonMarkup(agent, gpu, canOperate) {
   const index = gpuMetricIndex(gpu);
   if (!canOperate || index === null || !gpuMetricIsNvidia(gpu) || !gpuMetricUuid(gpu)
       || !gpuOcCapabilities(gpu).length || gpu.driver_available === false) return "";
+  if (agent.flight_gpu_oc_uuids?.includes(gpuMetricUuid(gpu))) {
+    return '<button class="btn btn-secondary btn-small" type="button" disabled title="请在当前飞行表中调整这张卡的参数">飞行表管理 OC</button>';
+  }
   const online = agent.status === "online";
   const maintenanceReason = deviceRuntimePreparationReason(agent);
   const supportsSafePerGpuOc = agentVersionAtLeast(agent.agent_version, [0, 6, 16]);
@@ -5026,6 +5107,30 @@ function gpuMissingDesiredOcMarkup(agent, canOperate) {
   }).join("")}</section>`;
 }
 
+function gpuMemoryClockHint(gpus) {
+  const lists = gpus.map((gpu) => gpu.supported_memory_clocks_mhz)
+    .filter((clocks) => Array.isArray(clocks) && clocks.length);
+  if (!lists.length) return "驱动未报告显存档位，提交时由 Agent 再校验";
+  const common = lists[0].filter((mhz) => lists.every((clocks) => clocks.includes(mhz)));
+  if (!common.length) return "所选卡没有共同的显存档位，可留空或恢复默认";
+  const available = common.slice(0, 12).join("、") + (common.length > 12 ? "…" : "");
+  const label = lists.length < gpus.length ? "部分显卡上报的可选值" : "可选档位";
+  return `${label} ${available} MHz`;
+}
+
+function validateGpuMemoryClock(gpus, setting) {
+  const requested = setting.memory_clock_lock_mhz;
+  if (requested == null) return;
+  const incompatible = gpus.filter((gpu) => {
+    const clocks = gpu.supported_memory_clocks_mhz;
+    return Array.isArray(clocks) && clocks.length && !clocks.includes(requested);
+  });
+  if (incompatible.length) {
+    const indices = incompatible.map((gpu) => gpu.index).join("、");
+    throw new Error(`GPU ${indices} 不支持显存锁频 ${requested} MHz。请选用驱动上报的档位或清空该项。`);
+  }
+}
+
 function fillDeviceGpuOcControls(form, target, gpu, currentSetting) {
   $$('[data-device-gpu-control]', form).forEach((label) => {
     const field = label.dataset.deviceGpuControl;
@@ -5036,6 +5141,10 @@ function fillDeviceGpuOcControls(form, target, gpu, currentSetting) {
     input.disabled = !supported;
     const currentValue = currentSetting?.[field];
     input.value = supported && currentValue != null ? String(currentValue) : "";
+    if (field === "memory_clock_lock_mhz") {
+      const hint = $("small", label);
+      if (hint) hint.textContent = gpuMemoryClockHint([gpu]);
+    }
     if (field === "power_limit_w") {
       const range = gpuPowerRange(gpu);
       input.min = String(range.minimum ?? 0);
@@ -5076,6 +5185,10 @@ function openDeviceGpuOc(index, selectedAgent = null) {
   const gpu = gpus.find((candidate) => gpuMetricIndex(candidate) === index && gpuMetricIsNvidia(candidate) && gpuMetricUuid(candidate));
   if (!gpu) {
     toast("该 GPU 已不在设备最新上报列表中，请刷新后重试", "error");
+    return;
+  }
+  if (agent.flight_gpu_oc_uuids?.includes(gpuMetricUuid(gpu))) {
+    toast("这张卡的超频参数由当前飞行表管理", "error");
     return;
   }
   if (gpu.driver_available === false) {
@@ -5195,6 +5308,7 @@ async function submitDeviceGpuOc(target, form, error, button) {
   let setting;
   try {
     setting = collectDeviceGpuOcSetting(target, form);
+    if (setting.memory_clock_lock_mhz != null) validateGpuMemoryClock([currentGpu], setting);
   } catch (collectError) {
     error.textContent = collectError.message;
     return;
@@ -5229,7 +5343,7 @@ async function applyDeviceGpuOc() {
 function batchDeviceGpuCandidates(agent) {
   return (Array.isArray(agent?.metrics?.gpus) ? agent.metrics.gpus : [])
     .filter((gpu) => gpuMetricIndex(gpu) != null && gpuMetricIsNvidia(gpu) && gpuMetricUuid(gpu)
-      && gpu.driver_available !== false)
+      && gpu.driver_available !== false && !agent.flight_gpu_oc_uuids?.includes(gpuMetricUuid(gpu)))
     .map((gpu) => {
       const power = gpuPowerRange(gpu);
       return {
@@ -5237,6 +5351,7 @@ function batchDeviceGpuCandidates(agent) {
       uuid: gpuMetricUuid(gpu),
       name: gpu.name || `GPU ${gpuMetricIndex(gpu)}`,
       hasSavedOc: Boolean(gpuDesiredOcEntry(agent, gpu)),
+      supported_memory_clocks_mhz: gpu.supported_memory_clocks_mhz,
       capabilities: gpuOcCapabilities(gpu),
       powerMin: power.minimum,
       powerMax: power.maximum,
@@ -5264,7 +5379,9 @@ function openDeviceGpuOcBatch() {
   }
   const gpus = batchDeviceGpuCandidates(agent);
   if (!gpus.length) {
-    toast("设备没有上报可安全识别的 NVIDIA GPU UUID", "error");
+    toast(agent.flight_gpu_oc_uuids?.length
+      ? "当前飞行表已管理可用显卡的 OC，请在飞行表中调整"
+      : "设备没有上报可安全识别的 NVIDIA GPU UUID", "error");
     return;
   }
   const form = $("#deviceGpuOcBatchForm");
@@ -5314,6 +5431,10 @@ function syncDeviceGpuOcBatchSelection() {
     if (reset) { reset.disabled = !supported; if (!supported) reset.checked = false; }
     input.disabled = !supported || reset?.checked === true;
     if (!supported) input.value = "";
+    if (field === "memory_clock_lock_mhz" && supported) {
+      const hint = $("small", label);
+      if (hint) hint.textContent = gpuMemoryClockHint(selected);
+    }
   });
   const powerInput = $('[data-device-gpu-batch-field="power_limit_w"]', $("#deviceGpuOcBatchForm"));
   const powerMinima = selected.map((gpu) => gpu.powerMin).filter(Number.isFinite);
@@ -5387,6 +5508,10 @@ async function applyDeviceGpuOcBatch() {
   let setting;
   try {
     setting = collectDeviceGpuOcBatchSetting();
+    if (setting.memory_clock_lock_mhz != null) {
+      const current = batchDeviceGpuCandidates(agent).filter((gpu) => selected.some((item) => item.uuid === gpu.uuid));
+      validateGpuMemoryClock(current, setting);
+    }
   } catch (collectError) {
     error.textContent = collectError.message;
     return;
@@ -5568,7 +5693,6 @@ async function openAgent(agentId) {
   const authEpoch = state.authEpoch;
   const stillCurrent = () => requestId === state.deviceTelemetryRequestId
     && authEpoch === state.authEpoch && state.selectedAgent?.id === agent.id;
-  $("#drawerName").textContent = agent.name;
   renderDrawer(agent, false);
   $("#drawerContent").scrollTop = 0;
   $("#backdrop").classList.remove("hidden");
@@ -7175,6 +7299,7 @@ function switchDeviceDetailTab(tab) {
 }
 
 function renderDrawer(agent, preserveInputs = true) {
+  $("#drawerName").textContent = agent.name;
   const content = $("#drawerContent");
   const sameDevice = content.dataset.agentId === agent.id;
   const snapshot = sameDevice && preserveInputs ? captureDrawerState() : null;
@@ -7203,7 +7328,7 @@ function renderDrawer(agent, preserveInputs = true) {
     : "—";
   if (!gpus.length && state.deviceDetailTab === "gpus") state.deviceDetailTab = "overview";
   $("#drawerContent").innerHTML = `
-    <div class="device-hero"><div class="device-hero-copy"><div class="device-hero-title"><h3>${escapeHtml(agent.name)}</h3><span class="status-pill ${escapeHtml(agent.status)}">${statusLabel(agent.status)}</span>${configurationRefreshBadge(agent, true)}${agentUpdateStatusMarkup(agent)}</div><p>${escapeHtml(agent.hostname)} · ${escapeHtml(agent.platform || agent.os_family)} · Agent ${escapeHtml(agent.agent_version)}${bootstrapLabel ? ` · ${escapeHtml(bootstrapLabel)}` : ""}</p></div><div class="device-hero-shortcuts"><button class="btn btn-secondary btn-small" type="button" data-device-tab="logs">日志</button><div class="device-hero-mining-controls">${miningControlButtons(agent)}</div></div></div>
+    <div class="device-hero"><div class="device-hero-copy"><div class="device-hero-title"><span class="status-pill ${escapeHtml(agent.status)}">${statusLabel(agent.status)}</span>${configurationRefreshBadge(agent, true)}${agentUpdateStatusMarkup(agent)}</div><p>${escapeHtml(agent.hostname)} · ${escapeHtml(agent.platform || agent.os_family)} · Agent ${escapeHtml(agent.agent_version)}${bootstrapLabel ? ` · ${escapeHtml(bootstrapLabel)}` : ""}</p></div><div class="device-hero-shortcuts"><button class="btn btn-secondary btn-small" type="button" data-device-tab="logs">日志</button><div class="device-hero-mining-controls">${miningControlButtons(agent)}</div></div></div>
     <div class="device-kpi-strip">
       <div><span>当前算力</span>${deviceMiningColumnMarkup(deviceTableMiningSnapshot(agent), "hashrate")}</div>
       <div><span>已上报 GPU 功耗</span><strong>${gpuTelemetry.powerCount ? overviewFormatPower(gpuTelemetry.powerW) : "—"}</strong><small>不含 CPU / 主机${gpuTelemetry.total > gpuTelemetry.powerCount ? ` · ${gpuTelemetry.total - gpuTelemetry.powerCount} 张未报` : ""}</small></div>
@@ -9747,10 +9872,28 @@ function bindEvents() {
   });
   setWorkloadPreset(24, false);
   $("#deviceSearch").addEventListener("input", renderDevices);
+  $("#fleetLayout").addEventListener("click", event => {
+    const full = $("#devicesPage").classList.toggle("fleet-full");
+    const label = full ? "卡片" : "表格";
+    event.currentTarget.querySelector("span").textContent = label;
+    event.currentTarget.setAttribute("aria-label", `切换到${label}视图`);
+    event.currentTarget.querySelector("path").setAttribute("d", full ? "M2 10h16M5 6.5h4M5 13.5h4" : "M2 8h16M2 12.5h16M8 8v9");
+  });
+  $("#fleetBatch").addEventListener("click", event => {
+    const open = $("#devicesPage").classList.toggle("fleet-batch-open");
+    event.currentTarget.setAttribute("aria-expanded", String(open));
+  });
+  $("#deviceTableBody").addEventListener("click", event => {
+    const more = event.target.closest(".fleet-card-more");
+    if (!more) return;
+    const open = more.getAttribute("aria-expanded") !== "true";
+    expandedFleetId = open ? more.closest("tr").dataset.agentId : null;
+    $$(".fleet-card-more[aria-expanded=true]").forEach(button => button.setAttribute("aria-expanded", "false"));
+    more.setAttribute("aria-expanded", String(open));
+  });
   $("#clearConfigurationRefreshBadgesButton").addEventListener("click", dismissAllConfigurationRefreshes);
   $$(".filter-tab[data-filter]").forEach((button) => button.addEventListener("click", () => {
     state.filter = button.dataset.filter;
-    $$(".filter-tab[data-filter]").forEach((item) => { const active = item === button; item.classList.toggle("active", active); item.setAttribute("aria-pressed", String(active)); });
     renderDevices();
   }));
   $("#backdrop").addEventListener("click", closeDrawer);
@@ -9784,7 +9927,6 @@ function bindEvents() {
 
 async function boot() {
   bindEvents();
-  $$(".filter-tab[data-filter]").forEach((item) => item.setAttribute("aria-pressed", String(item.classList.contains("active"))));
   const refreshVisibleApp = () => {
     if (document.hidden || $("#appView").classList.contains("hidden")) return;
     refreshAll(true);
@@ -9810,3 +9952,705 @@ async function boot() {
 }
 
 document.addEventListener("DOMContentLoaded", boot);
+
+function installConsoleViews() {
+
+// Resource pages keep their existing tables, permissions, event handlers and edit dialogs.
+(() => {
+  const icons = {
+    coin: '<circle cx="10" cy="13" r="7"/><path d="M7 5a7 7 0 0 1 13 6M10 10v6m-2-3h4"/>',
+    miner: '<rect x="5" y="5" width="14" height="14" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/>',
+    wallet: '<path d="M20 9V7a2 2 0 0 0-2-2H6a3 3 0 0 0-3 3v10a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-2"/><path d="M3 8h17m1 3h-5a2.5 2.5 0 0 0 0 5h5z"/>',
+    pool: '<ellipse cx="12" cy="5.5" rx="8" ry="3.5"/><path d="M4 5.5v13c0 4.5 16 4.5 16 0v-13M4 12c0 4.5 16 4.5 16 0"/>',
+    devices: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/>',
+    flight: '<path d="m3 10 18-7-7 18-3-8zM11 13 21 3"/>',
+    edit: '<path d="m15 5 4 4M4 20l4-1L21 6l-4-4L4 15zM12 20h8"/>',
+    remove: '<path d="M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7"/>',
+    search: '<circle cx="10" cy="10" r="6.7"/><path d="m15 15 6 6"/>',
+  };
+  function icon(id) {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    el.setAttribute("viewBox","0 0 24 24");
+    el.setAttribute("aria-hidden","true");
+    el.classList.add("library-vector");
+    el.innerHTML = icons[id];
+    return el;
+  }
+  const make = (tag, cls, text = "") => Object.assign(document.createElement(tag), {className:cls, textContent:text});
+  function decorateFlight(row, sheet) {
+    const count = row.querySelector(".flight-device-count");
+    row.classList.toggle("no-allocation", count?.textContent === "0");
+    const title = row.querySelector(".flight-card-title");
+    const emblem = make("span", "sheet-emblem");
+    emblem.append(icon("flight"));
+    title.prepend(emblem);
+    if (row.classList.contains('has-secondary')) title.append(make("span","sheet-dual","双挖"));
+    for (const kind of ["coin","miner","wallet","pool","devices"]) {
+      const td = row.querySelector(".flight-card-" + kind);
+      const header = make("div","sheet-field");
+      header.append(icon(kind),td.dataset.label);
+      td.prepend(header);
+    }
+    for (const btn of row.querySelectorAll(".flight-card-actions button")) {
+      btn.prepend(icon(btn.hasAttribute("data-edit-flight") ? "edit" : "remove"));
+    }
+    const legs = [sheet, sheet?.secondary];
+    row.querySelectorAll(".flight-card-coin .flight-card-leg-row strong").forEach((coin,i) => {
+      const algo = legs[i]?.algorithm;
+      if (algo && typeof algo === "string" && algo.toLowerCase() !== coin.textContent.toLowerCase()) {
+        const stack = make("div","sheet-currency");
+        coin.replaceWith(stack);
+        stack.append(coin,make("small","sheet-algorithm",algo));
+        stack.title = coin.textContent + " · " + algo;
+      }
+    });
+    row.querySelectorAll(".flight-card-wallet-copy code").forEach(code => {
+      const address = code.textContent.trim();
+      if (address.length < 32) return;
+      code.title = address;
+      code.setAttribute("aria-label",address);
+      code.textContent = address.slice(0,15) + "…" + address.slice(-8);
+    });
+    row.querySelectorAll(".flight-card-miner code").forEach(code => {
+      const parts = code.textContent.match(/^(.+?)\s+(v?\d+(?:\.\d+){1,4}(?:-\w+)?)$/);
+      if (!parts) return;
+      const copy = make("div","sheet-software");
+      copy.title = code.textContent;
+      copy.append(make("strong","",parts[1]),make("small","",parts[2]));
+      code.replaceWith(copy);
+    });
+    row.querySelectorAll(".flight-card-pool code").forEach(code => {
+      const parts = code.textContent.match(/^([a-zA-Z+0-9.-]+:\/\/)(.+)$/);
+      if (!parts) return;
+      const copy = make("div","sheet-endpoint");
+      copy.title = code.textContent;
+      copy.append(make("code","",parts[2]),make("small","",parts[1].slice(0,-3).toUpperCase()));
+      code.replaceWith(copy);
+    });
+  }
+  const tables = [
+    ["wallets", "walletTableBody", "钱包、币种或地址", "个钱包"],
+    ["pools", "poolTableBody", "矿池、币种或地址", "个矿池"],
+    ["miners", "minerPackageTableBody", "软件、平台或版本", "个软件包"],
+    ["flights", "flightTableBody", "飞行表、钱包或矿池", "份飞行表"],
+  ];
+  for (const [kind, bodyId, placeholder, noun] of tables) {
+    const body = document.getElementById(bodyId);
+    const container = body.closest(".resource-panel");
+    const top = container.querySelector(".resource-head");
+    const wrap = body.closest(".table-wrap");
+    const label = make("label", "library-query");
+    const search = make("input","library-search");
+    search.type = "search";
+    search.autocomplete = "off";
+    search.placeholder = "搜索" + placeholder;
+    search.setAttribute("aria-label",search.placeholder);
+    search.setAttribute("aria-controls",bodyId);
+    label.append(icon("search"),search);
+    top.insertBefore(label,top.lastElementChild);
+    const total = make("span","library-size");
+    top.querySelector("h2").append(total);
+    const footer = make("footer","library-stats");
+    const result = make("span","library-result");
+    result.setAttribute("role","status");
+    const scope = make("span","library-scope");
+    footer.append(result,scope);
+    container.append(footer);
+    const missing = make("div","library-no-match hidden");
+    const clear = make("button","text-button","清空搜索");
+    clear.type = "button";
+    missing.append("没有匹配的记录",clear);
+    wrap.append(missing);
+    let items = [];
+    const filter = () => {
+      const query = search.value.trim().toLowerCase();
+      let shown = 0;
+      for (const item of items) {
+        const hide = !!query && !item.text.includes(query);
+        item.row.classList.toggle("hidden",hide);
+        if (!hide) shown++;
+      }
+      const n = items.length;
+      total.textContent = String(n);
+      const noMatch = !!n && shown === 0;
+      missing.classList.toggle("hidden",!noMatch);
+      body.closest("table").classList.toggle("library-no-hits",noMatch);
+      wrap.style.setProperty("--record-count", String(shown));
+      wrap.classList.toggle("library-sparse",shown < 3);
+      result.textContent = query ? "显示 " + shown + " / " + n + " " + noun : "共 " + n + " " + noun;
+      scope.textContent = "";
+      if (!n || query) return;
+      const distinct = new Set();
+      if (kind === "flights") {
+        const used = items.filter(x=>!x.row.classList.contains("no-allocation")).length;
+        scope.textContent = "已使用 " + used + " 份　·　未使用 " + (n-used) + " 份";
+      } else if (kind === "miners") {
+        const packages=state.minerPackages || [];
+        const linux=packages.filter(p=>p.managed_os_family==="linux").length;
+        const windows=packages.filter(p=>p.managed_os_family==="windows").length;
+        if (linux+windows) scope.textContent = "Linux " + linux + "　·　Windows " + windows + (linux+windows<n ? "　·　其他 " + (n-linux-windows) : "");
+      } else {
+        for (const item of items) {
+          const coin = item.row.cells[1]?.textContent.trim().toUpperCase();
+          if (coin && coin !== "—") distinct.add(coin);
+        }
+        if (distinct.size) scope.textContent= "涵盖 " + distinct.size + " 个币种";
+      }
+    };
+    const refresh = () => {
+      items = Array.from(body.rows,(row,i) => {
+        if (kind === "flights" && !row.querySelector(".sheet-emblem")) decorateFlight(row,state.flightSheets[i]);
+        const text = Array.from(row.cells).slice(0,-1).map(c=>c.textContent).concat(
+          Array.from(row.querySelectorAll("[title]"),node=>node.title)).join(" ").toLowerCase();
+        return {row,text};
+      });
+      filter();
+    };
+    search.addEventListener("input",()=>{filter();wrap.scrollTop=0;});
+    clear.addEventListener("click",()=>{search.value=""; filter();search.focus();});
+    new MutationObserver(refresh).observe(body,{childList:true});
+    refresh();
+  }
+})();
+
+
+
+// Dashboard view only. Switch time ranges without fetching or changing the device history.
+;(() => {
+  const dashboard = document.getElementById("dashboardPage");
+  if (!dashboard) return;
+  const panel = dashboard.querySelector(".hashrate-history-panel");
+  const chart = panel.querySelector("#hashrateHistoryChart");
+  const meta = panel.querySelector("#hashrateHistoryMeta");
+  const plot = document.createElement("div");
+  plot.className = "overview-analytics";
+  panel.before(plot);
+  plot.append(panel);
+  panel.querySelector("h2").textContent = "算力趋势";
+  meta.before(Object.assign(document.createElement("div"), { className: "overview-periods" }));
+  const periods = panel.querySelector(".overview-periods");
+  periods.setAttribute("role", "group");
+  periods.setAttribute("aria-label", "算力趋势时间范围");
+  periods.innerHTML = [1, 6, 24].map(hours =>
+    `<button type="button" data-window-hours="${hours}" aria-pressed="${hours === 24}">${hours} 小时</button>`).join("");
+  chart.before(meta);
+  plot.insertAdjacentHTML("beforeend", `<section class="panel overview-compare">
+    <div class="panel-head"><h2>设备对比</h2>
+      <div class="overview-periods" role="group" aria-label="按设备指标排序">
+        <button type="button" data-compare-mode="efficiency" aria-pressed="true">能效</button>
+        <button type="button" data-compare-mode="power" aria-pressed="false">功耗</button>
+      </div>
+    </div>
+    <div class="overview-ranking-note"><span></span><select aria-label="对比币种与算法" hidden></select><small></small></div>
+    <ol class="overview-ranking"></ol>
+    <p class="overview-ranking-empty" hidden></p>
+  </section>`);
+  const rankPanel = plot.querySelector(".overview-compare");
+  const category = rankPanel.querySelector("select");
+  const note = rankPanel.querySelector(".overview-ranking-note span");
+  const count = rankPanel.querySelector(".overview-ranking-note small");
+  const list = rankPanel.querySelector("ol");
+  const empty = rankPanel.querySelector("p");
+  const esc = escapeHtml;
+  let hours = 24;
+  let mode = "efficiency";
+  let groupKey = "";
+
+  function enrichSeries(series) {
+    const samples = series.filter(item => item && typeof item === "object");
+    for (const svg of chart.querySelectorAll("svg[data-series-index]")) {
+      const item = samples[Number(svg.dataset.seriesIndex)];
+      const points = hashrateHistoryPoints(item);
+      if (!points.length) continue;
+      const rates = points.map(p => p.value);
+      const peak = Math.max(...rates), low = Math.min(...rates);
+      const mean = rates.reduce((sum, rate) => sum + rate / rates.length, 0);
+      const unit = item.unit || "H/s";
+      const last = rates[rates.length - 1];
+      const card = svg.closest(".hashrate-series-card");
+      const heading = card.querySelector("header");
+      const value = heading.querySelector("b");
+      const time = new Date(points[points.length - 1].timestamp).toLocaleString("zh-CN", {
+        month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hour12:false
+      });
+      value.title = "最后采样 " + time;
+      value.insertAdjacentHTML("beforebegin", '<span class="overview-last-sample">最后采样</span>');
+      if (rates.length > 1 && mean > 0 && Number.isFinite(mean)) {
+        const delta = (last - mean) * 100 / mean;
+        const rounded = Number(delta.toFixed(1));
+        const diff = (rounded > 0 ? "+" : "") + rounded + "%";
+        value.insertAdjacentHTML("afterend", `<em class="overview-delta ${rounded > 0 ? "up" : rounded < 0 ? "down" : ""}" title="最后采样相对所选时段采样均值的变化">较均值 ${esc(diff)}</em>`);
+        // The existing plot uses 12% headroom. Draw its reference across valid samples only.
+        const axis = svg.viewBox.baseVal.height;
+        const meanY = axis * (1 - mean / (peak * 1.12));
+        for (const line of svg.querySelectorAll("polyline.hashrate-history-line")) {
+          const samples = line.points;
+          if (samples.numberOfItems < 2) continue;
+          const reference = document.createElementNS("http://www.w3.org/2000/svg","line");
+          reference.classList.add("overview-mean-line");
+          reference.setAttribute("x1", samples.getItem(0).x);
+          reference.setAttribute("x2", samples.getItem(samples.numberOfItems - 1).x);
+          reference.setAttribute("y1", meanY);
+          reference.setAttribute("y2", meanY);
+          svg.insertBefore(reference,line);
+        }
+      }
+      card.querySelector(".hashrate-history-axis-label").remove();
+      card.insertAdjacentHTML("beforeend", `<div class="overview-range-stats">${[
+        ["采样均值",mean],["最低",low],["最高",peak],
+      ].map(([name,n]) => `<span>${name}<strong>${esc(formatHashrateAmount(n,unit))}</strong></span>`).join("")}</div>`);
+    }
+  }
+
+  const originalHistory = renderHashrateHistory;
+  renderHashrateHistory = function () {
+    const history = state.hashrateHistory;
+    if (state.hashrateHistoryError || !Array.isArray(history?.series)) {
+      originalHistory();
+      return;
+    }
+    const end = Date.parse(history.to);
+    const start = end - hours * 3600000;
+    const windowed = hours !== 24 && Number.isFinite(end);
+    const series = windowed ? history.series.map(item => ({...item, points:
+      (Array.isArray(item?.points) ? item.points : []).filter(point => {
+        const timestamp = Date.parse(point?.timestamp);
+        return timestamp >= start && timestamp <= end;
+      })
+    })) : history.series;
+    if (windowed) {
+      if (series.some(item => hashrateHistoryPoints(item).length)) {
+        renderHashrateSeries(chart, {...history, hours, from:new Date(start).toISOString(), series});
+      } else {
+        chart.innerHTML = `<div class="hashrate-history-state">近 ${hours} 小时暂无有效算力采样</div>`;
+      }
+    } else {
+      originalHistory();
+    }
+    const seriesCount = chart.querySelectorAll("svg[data-series-index]").length;
+    meta.textContent = seriesCount ? `每 ${Number(history.bucket_minutes) || 5} 分钟采样` : "";
+    plot.classList.toggle("multi-coin", seriesCount > 1);
+    enrichSeries(series);
+  };
+  periods.addEventListener("click", event => {
+    const button = event.target.closest("button[data-window-hours]");
+    if (!button) return;
+    hours = Number(button.dataset.windowHours);
+    for (const item of periods.querySelectorAll("button")) item.setAttribute("aria-pressed", String(item === button));
+    renderHashrateHistory();
+  });
+
+  // Keep the existing per-board verification contract. Group only by an exact
+  // coin and algorithm pair, and never allocate the same board's watts twice.
+  function readGroups() {
+    const groups = new Map(), power = [];
+    for (const agent of state.agents) {
+      if (!overviewFreshOnlineAgent(agent)) continue;
+      const gpus = agent.metrics?.gpus;
+      if (!Array.isArray(gpus) || !gpus.length) continue;
+      const info = overviewGpuTelemetry(agent);
+      const usable = gpu => gpu && gpu.driver_available !== false &&
+        (typeof gpu.power_w === "number" || typeof gpu.power_w === "string" && gpu.power_w.trim() !== "") &&
+        Number.isFinite(Number(gpu.power_w)) && Number(gpu.power_w) >= 0;
+      if (info.total === gpus.length && info.powerCount === info.total && gpus.every(usable)) {
+        power.push({name:agent.name, value:info.powerW, label:overviewFormatPower(info.powerW)});
+      }
+      const details = miningHashrateDetails(miningStatusForAgent(agent));
+      const rows = deviceTableMiningSnapshot(agent).rows;
+      if (rows.length !== details.length || info.total !== gpus.length) continue;
+      const local = new Map();
+      for (const [i,row] of rows.entries()) {
+        const coin = String(row.coin || "").trim().toUpperCase();
+        const algorithm = String(row.algorithm || "").trim().toLowerCase();
+        if (!coin || coin === "—" || coin === "UNKNOWN" || !algorithm || algorithm === "unknown") continue;
+        if (rows.length > 1 && ["aggregate","all","total"].includes(row.sourceRole)) continue;
+        const key = JSON.stringify([coin,algorithm]);
+        if (local.has(key) || !row.efficiency || !Number.isFinite(row.hashrateHps)) {
+          local.set(key,null);
+          continue;
+        }
+        const readings = details[i].gpu_hashrates;
+        if (!Array.isArray(readings) || !readings.length) continue;
+        const boards = readings.map(r => gpus.find(g => gpuMetricIndex(g) === gpuHashrateReadingIndex(r)));
+        if (!boards.every(usable)) continue;
+        const watts = boards.reduce((v,g) => v + Number(g.power_w),0);
+        const hps = readings.reduce((v,r) => v + hashrateToHps(r.hashrate, r.hashrate_unit || details[i].hashrate_unit || miningStatusForAgent(agent)?.hashrate_unit),0);
+        if (!(watts > 0) || !Number.isFinite(hps / watts)) continue;
+        local.set(key,{name:agent.name,value:hps / watts,label:row.efficiency.label,detail:row.efficiency.title});
+      }
+      for (const [key,reading] of local) {
+        if (!reading) continue;
+        if (!groups.has(key)) groups.set(key,[]);
+        groups.get(key).push(reading);
+      }
+    }
+    return {groups,power};
+  }
+
+  function renderComparison() {
+    const {groups,power} = readGroups();
+    const keys = [...groups.keys()].sort();
+    const byPower = mode === "power";
+    if (!groups.has(groupKey)) groupKey = keys[0] || "";
+    const multiple = !byPower && keys.length > 1;
+    category.hidden = !multiple;
+    note.hidden = multiple;
+    const names = keys.map(key => JSON.parse(key).join(" · "));
+    const choices = names.map((name,index) => `<option value="${index}">${esc(name)}</option>`).join("");
+    if (category.dataset.choices !== choices) {
+      category.innerHTML = choices;
+      category.dataset.choices = choices;
+    }
+    category.value = String(keys.indexOf(groupKey));
+    category.onchange = () => { groupKey = keys[category.selectedIndex]; renderComparison(); };
+    note.textContent = byPower ? "GPU 总功耗" : names[0] || "GPU 能效";
+    note.title = note.textContent;
+    const rows = (byPower ? power : groups.get(groupKey) || []).sort((a,b) => b.value - a.value);
+    count.textContent = rows.length > 5 ? `${rows.length} 台中前 5 台` : `共 ${rows.length} 台`;
+    const max = rows[0]?.value || 1;
+    list.innerHTML = rows.slice(0,5).map((row,index) =>
+      `<li title="${esc([row.name,row.detail || row.label].join(" · "))}"><small>${String(index+1).padStart(2,"0")}</small>
+        <span>${esc(row.name)}</span><i aria-hidden="true"><b style="width:${(row.value / max * 100).toFixed(2)}%"></b></i>
+        <strong>${esc(row.label)}</strong></li>`).join("");
+    list.hidden = !rows.length;
+    empty.hidden = !!rows.length;
+    empty.textContent = byPower ? "暂无完整的 GPU 功耗读数" : "暂无匹配的逐卡算力和功耗读数";
+    rankPanel.classList.toggle("by-power",byPower);
+  }
+  rankPanel.querySelector(".overview-periods").addEventListener("click", event => {
+    const button = event.target.closest("[data-compare-mode]");
+    if (!button) return;
+    mode = button.dataset.compareMode;
+    for (const item of rankPanel.querySelectorAll("button")) item.setAttribute("aria-pressed", String(item === button));
+    renderComparison();
+  });
+
+  const originalSummary = renderSummary;
+  renderSummary = function () {
+    originalSummary();
+    const {total,online} = state.summary;
+    const ratio = total > 0 ? clampPercent(100 * (online || 0) / total) : 0;
+    const availability = dashboard.querySelector("#onlineRatio");
+    availability.textContent = total ? `${Math.round(ratio)}% 在线 · ${Math.max(0, total - (online || 0))} 台离线` : "暂无设备";
+    const split = dashboard.querySelector(".summary-total small");
+    const linux = state.agents.filter(a => a.os_family === "linux").length;
+    const win = state.agents.filter(a => a.os_family === "windows").length;
+    split.textContent = linux + win === total && total ? `Linux ${linux} · Windows ${win}` : "已登记设备";
+    const ratioIcon = dashboard.querySelector(".overview-summary-grid .icon-green");
+    ratioIcon.style.setProperty("--online-ratio", ratio + "%");
+    const gpuNote = dashboard.querySelector("#summaryGpuPowerNote");
+    gpuNote.title = gpuNote.textContent;
+    gpuNote.textContent = gpuNote.textContent.replace(" 张在线 GPU 已上报", " 张显卡").replace("；不含 CPU/主机", " · 仅 GPU");
+    renderComparison();
+  };
+})();
+
+
+// Enhance the existing drawer. Keep one set of bound OC controls and the detailed table.
+(() => {
+  const create = (tag, cls, text) => {
+    const node = document.createElement(tag);
+    node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  };
+  let compactCards = true;
+  let showFlight = false;
+
+  function boardEfficiency(agent, gpu, snapshot, watts) {
+    const index = gpuMetricIndex(gpu);
+    if (index == null || !(watts > 0) || snapshot.readings.length !== 1) return null;
+    // Use unrounded per-board readings, with the same power attribution checks as the fleet.
+    const status = snapshot.status;
+    const details = miningHashrateDetails(status);
+    const detail = details.find(d => Array.isArray(d?.gpu_hashrates)
+      && d.gpu_hashrates.some(r => gpuHashrateReadingIndex(r) === index));
+    if (!detail || !deviceHashrateEfficiency(agent, status, detail)) return null;
+    const reading = detail.gpu_hashrates.find(r => gpuHashrateReadingIndex(r) === index);
+    const rate = hashrateToHps(reading.hashrate, reading.hashrate_unit || detail.hashrate_unit || status.hashrate_unit);
+    return rate == null || !Number.isFinite(rate / watts) ? null : formatHashrateEfficiency(rate / watts);
+  }
+
+  function addBoardStats(row, agent, gpu) {
+    const fresh = overviewFreshOnlineAgent(agent) && gpu.driver_available !== false;
+    const number = key => fresh ? gpuNumberValue(gpu[key]) : null;
+    const power = number('power_w');
+    const temp = number('temperature_c');
+    const fan = number('fan_speed_percent');
+    const limit = number('power_limit_w');
+    const snapshot = fresh ? gpuMiningHashrateSnapshot(agent,gpu) : {readings:[]};
+    const strip = create('div', 'board-readings');
+    const cell = (name, cls, label) => {
+      const block = create('div','board-stat '+cls);
+      block.append(create('span','',name));
+      const [value,...unit] = (label || '—').split(' ');
+      const amount = create('b','',value);
+      if (unit.length) amount.append(' ',create('small','',unit.join(' ')));
+      block.append(amount);
+      if (!label) block.classList.add('unavailable');
+      strip.append(block);
+      return block;
+    };
+    if (!snapshot.readings.length) cell('算力','rate');
+    for (const r of snapshot.readings) {
+      const block = cell(snapshot.readings.length > 1 ? r.identity : '算力','rate',r.amount);
+      block.title = r.identity;
+    }
+    const efficiency = boardEfficiency(agent,gpu,snapshot,power);
+    const ratio = cell('能效','efficiency',efficiency);
+    ratio.title = efficiency ? '该卡算力 ÷ 同卡功耗' : '缺少可独立核对的算力和功耗';
+    const temperature = temp != null && temp >= -40 && temp <= 150;
+    cell('温度',temp >= 75 ? 'hot' : 'cool',temperature ? Math.round(temp)+' °C' : '');
+    const usage = create('div','board-power');
+    const validPower = power != null && power >= 0;
+    usage.append(create('span','', '功耗'), create('b','', validPower ? Math.round(power)+' W' : '—'));
+    if (limit > 0) usage.append(create('span','', '/ '+Math.round(limit)+' W'));
+    const track = create('span','board-track');
+    const bar = create('i','');
+    if (validPower && limit > 0) {
+      bar.style.width = Math.min(100,power/limit*100)+'%';
+      track.append(bar);
+      track.title = '功耗占当前功耗上限的比例';
+    } else track.classList.add('unavailable');
+    usage.append(track,create('span','', '风扇'),create('b','',fan != null && fan>=0 && fan<=100 ? Math.round(fan)+'%' : '—'));
+    const summary = create('div','board-quick');
+    summary.append(strip,usage);
+    const hash = row.querySelector('.device-gpu-cell-hashrate');
+    const raw = create('div','board-raw');
+    raw.append(...hash.childNodes);
+    hash.append(raw,summary);
+    const model = row.querySelector('.device-gpu-model-heading');
+    const modelName = gpuTileModelLabel(gpu.name, gpuMetricIndex(gpu));
+    const short = create('span','board-model',/\bRTX\s/i.test(gpu.name || '') && !/^RTX\b/i.test(modelName) ? 'RTX '+modelName : modelName);
+    short.title = gpu.name || '';
+    model.append(short);
+    model.parentElement.append(create('span','board-brand',gpuBoardLabel(gpu)));
+  }
+
+  function enhanceDrawer(content) {
+    const agent = state.selectedAgent;
+    const section = content.querySelector('.device-detail-gpus');
+    if (!section || !agent || String(agent.id) !== content.dataset.agentId || section.querySelector('.board-switch')) return;
+    const rows = [...section.querySelectorAll('.device-gpu-row')];
+    const boards = Array.isArray(agent.metrics?.gpus) ? agent.metrics.gpus.filter(g => g && typeof g === 'object') : [];
+    if (rows.length !== boards.length) return;
+    rows.forEach((row,i)=>addBoardStats(row, agent, boards[i]));
+    const header = section.querySelector('.drawer-section-head');
+    const button = create('button','btn btn-small btn-secondary board-switch');
+    button.type = 'button';
+    const refreshView = () => {
+      section.classList.toggle('board-grid',compactCards);
+      button.textContent = compactCards ? '明细表' : '卡片';
+      button.setAttribute('aria-label',compactCards ? '切换到显卡明细表' : '切换到显卡卡片');
+    };
+    button.addEventListener('click',()=>{ compactCards = !compactCards; refreshView(); });
+    header.querySelector('h4').textContent = '显卡监控';
+    header.insertBefore(button,header.querySelector('[data-device-gpu-oc-batch]'));
+    refreshView();
+    const flight = content.querySelector('.device-flight-summary');
+    if (flight) {
+      const toggle = create('button','board-flight-toggle');
+      toggle.type = 'button';
+      const summaryName = flight.querySelector('strong').textContent;
+      const update = () => {
+        flight.classList.toggle('flight-folded', !showFlight);
+        toggle.setAttribute('aria-expanded',String(showFlight));
+        toggle.textContent = '飞行表  ·  '+summaryName;
+      };
+      toggle.addEventListener('click',()=>{ showFlight=!showFlight; update(); });
+      flight.before(toggle);
+      update();
+    }
+  }
+
+  const fields = {
+    power_limit_w: ['功耗上限', 'W'],
+    core_clock_offset_mhz: ['核心偏移', 'MHz'],
+    core_clock_lock_mhz: ['核心锁频', 'MHz'],
+    memory_clock_offset_mhz: ['显存偏移', 'MHz'],
+    memory_clock_lock_mhz: ['显存锁频', 'MHz'],
+    fan_percent: ['风扇转速', '%'],
+  };
+  function setupComparison(dialog) {
+    const form = dialog.querySelector('form');
+    const grid = form.querySelector('.device-gpu-oc-grid');
+    const labels = [...grid.querySelectorAll('[data-device-gpu-control]')];
+    const head = create('div','oc-compare-head');
+    const origin = create('span','', '载入值');
+    head.append(create('span','','参数'),origin,create('span','','待提交值'));
+    grid.before(head);
+    const summary = create('p','oc-change-list');
+    summary.setAttribute('aria-live','polite');
+    grid.after(summary);
+    form.querySelector('.device-gpu-oc-target span').textContent='目标显卡';
+    form.querySelector('.security-inline strong').textContent='仅调整当前显卡，请使用保守参数';
+    form.querySelector('.security-inline span').textContent='实际可用范围受设备端开关、硬件限制、管理员权限与 NVML 驱动约束。';
+    form.querySelector('#deviceGpuOcCapabilityHint + .field-hint').textContent='至少填写或明确清空一项。仅提交结构化参数。';
+    for (const label of labels) {
+      const key=label.dataset.deviceGpuControl;
+      const [title,unit]=fields[key];
+      const input=label.querySelector('input');
+      input.placeholder='选填';
+      input.setAttribute('aria-label',title+'（'+unit+'）');
+      const caption=create('span','oc-caption',title);
+      caption.append(create('span','oc-unit',unit));
+      label.firstChild.replaceWith(caption);
+      input.before(create('span','oc-prior'));
+      const note=label.querySelector('small');
+      if (key==='core_clock_lock_mhz') note.textContent='实际频率受硬件档位、温度与功耗保护影响。';
+      if (key.endsWith('offset_mhz')) note.textContent='';
+    }
+    const paint = () => {
+      const target = state.deviceGpuOcTarget;
+      if (!dialog.open || !target) return;
+      origin.textContent=target.hasSaved ? '已保存' : '载入值';
+      const changes = [];
+      let invalid = false;
+      for (const label of labels) {
+        const input=label.querySelector('input');
+        const key=label.dataset.deviceGpuControl;
+        if (input.disabled || !target.capabilities.includes(key)) continue;
+        const old=target.initialSetting?.[key] ?? null;
+        const format=value=>value==null?'未设置':(key.endsWith('offset_mhz') && value>0 ? '+' : '')+String(value);
+        const before=format(old);
+        const bad=!input.validity.valid;
+        const next=input.value==='' ? null : Number(input.value);
+        const dirty=bad || (old==null ? next!==null : next===null || Number(old)!==next);
+        const prior=label.querySelector('.oc-prior');
+        prior.textContent=before;
+        label.classList.toggle('oc-changed', dirty);
+        label.classList.toggle('oc-invalid',bad);
+        if(key==='power_limit_w') label.querySelector('small').textContent=input.max ? '可设范围 '+input.min+' – '+input.max+' W' : '以驱动支持的功耗范围为准';
+        if (bad) invalid=true;
+        if (dirty) changes.push(fields[key][0]+'  '+before+' → '+(bad ? '请检查输入' : next==null ? '恢复默认' : format(next)+' '+fields[key][1]));
+      }
+      summary.classList.toggle('oc-invalid',invalid);
+      summary.classList.toggle('oc-has-changes',!!changes.length);
+      summary.textContent=changes.length ? changes.join('  ·  ') : '参数尚未修改';
+    };
+    form.addEventListener('input',paint);
+    new MutationObserver(paint).observe(dialog,{attributes:true,attributeFilter:['open']});
+    paint();
+  }
+  function install() {
+    const content = document.querySelector('#drawerContent');
+    const oc = document.querySelector('#deviceGpuOcDialog');
+    if(content) {
+      new MutationObserver(()=>enhanceDrawer(content)).observe(content,{childList:true});
+      enhanceDrawer(content);
+    }
+    if (oc) setupComparison(oc);
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',install,{once:true});
+  else install();
+})();
+
+
+// Retain the existing forms, bindings and accounting model. Only their presentation changes.
+(() => {
+  const page = document.getElementById("workloadPage");
+  const summary = page?.querySelector("#workloadSummary");
+  if (!summary || page.querySelector("#workloadSettingsToggle")) return;
+  const head = page.querySelector(".workload-page-head");
+  const description = head.querySelector("small");
+  const form = page.querySelector("#workloadRangeForm");
+  const toolbar = document.createElement("div");
+  toolbar.className = "wl-tools";
+  toolbar.append(form.querySelector(".workload-presets"));
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "btn btn-secondary btn-small";
+  toggle.id = "workloadSettingsToggle";
+  toggle.setAttribute("aria-controls", "workloadSettingsBody");
+  toggle.innerHTML = '<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2 6h3m5 0h8M2 14h8m5 0h3"/><circle cx="7.5" cy="6" r="2.5"/><circle cx="12.5" cy="14" r="2.5"/></svg><span>筛选与设置</span>';
+  toolbar.append(toggle);
+  head.append(toolbar);
+  const settings = document.createElement("div");
+  settings.id = "workloadSettingsBody";
+  form.before(settings);
+  settings.append(form, page.querySelector(".workload-coin-settings"),
+    page.querySelector("#workloadOwnersPanel"), page.querySelector("#workloadSettlementNoteForm"));
+  // Keep the explanation accessible even when filter controls are collapsed.
+  const explanation = document.createElement("details");
+  explanation.className = "wl-help";
+  explanation.innerHTML = "<summary>工作量与分配说明</summary>";
+  explanation.append(page.querySelector(".workload-range-note"));
+  summary.after(explanation);
+  function openSettings(open) {
+    settings.hidden = !open;
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.querySelector("span").textContent = open ? "收起设置" : "筛选与设置";
+  }
+  openSettings(false);
+  toggle.addEventListener("click", () => openSettings(settings.hidden));
+  form.addEventListener("invalid", () => openSettings(true), true);
+  page.querySelector("#workloadError").addEventListener("click", () => openSettings(true));
+  let closeAfterQuery = false;
+  form.addEventListener("submit", () => { closeAfterQuery = true; });
+
+  const number = new Intl.NumberFormat("zh-CN", {maximumFractionDigits:0});
+  function metric(label, amount, unit, icon, tone) {
+    return `<div class="wl-metric ${tone}"><div><svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none" aria-hidden="true">${icon}</svg>${label}</div>
+      <strong>${escapeHtml(amount)}${unit ? ` <small>${unit}</small>` : ""}</strong></div>`;
+  }
+  function syncResult() {
+    if (closeAfterQuery && !state.workloadLoading) {
+      closeAfterQuery = false;
+      if (!state.workloadError && settings.contains(document.activeElement)) {
+        openSettings(false);
+        toggle.focus({ preventScroll:true });
+      }
+    }
+    const card = summary.querySelector(".workload-combined-card");
+    const data = state.workload;
+    // Use the returned query interval, never a range the user is still editing.
+    const start = Date.parse(data?.from);
+    const end = Date.parse(data?.to);
+    const stamp = date => localDateTimeInputValue(new Date(date)).replace("T", " ");
+    description.textContent = card && Number.isFinite(start) && Number.isFinite(end)
+      ? stamp(start) + " 至 " + stamp(end)
+      : "按所选币种权重折算，原始积分保持不变";
+    const presetButtons = toolbar.querySelectorAll("[data-workload-preset]");
+    presetButtons.forEach(b => b.setAttribute("aria-pressed", String(b.classList.contains("active"))));
+    if (!card || card.querySelector(".workload-totals")) return;
+    const model = workloadCombinedModel();
+    const count = model.rows.reduce((sum, item) => sum + item.agent_ids.size, 0);
+    const revenue = workloadRevenueTotal();
+    const total = model.ready ? formatWorkloadWeightedAmount(model.total).replace(/ WU$/, "")
+      : model.detailUnavailable ? "明细不完整" : model.overflow ? "超出范围" : "待设置权重";
+    const metrics = document.createElement("div");
+    metrics.className = "workload-totals";
+    metrics.innerHTML =
+      metric("所选币种全矿场工作量", total, model.ready ? "WU" : "",
+        '<path d="M3 20h18M5 16v-5m6 5V4m6 12V8"/>', "wl-total") +
+      metric("结果设备", number.format(count), "台",
+        '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4M8 20h8"/>', "wl-devices") +
+      metric("分配总金额", formatWorkloadRevenue(revenue), "",
+        '<path d="M3 8V6a2 2 0 0 1 2-2h12v4M3 8h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8Zm18 4h-6v4h6"/>', "wl-amount");
+    card.querySelector("header").replaceWith(metrics);
+    const legend = card.querySelector(".workload-coin-legend");
+    legend.insertAdjacentHTML("afterbegin", "<strong>分配明细</strong>");
+    const list = card.querySelector(".workload-device-list");
+    list.insertAdjacentHTML("beforebegin", '<div class="wl-table-head" aria-hidden="true"><span>设备 / 归属人</span><span>原始积分</span><span>折算工作量</span><span>全矿场占比</span><span>分配金额</span></div>');
+    const prompt = card.querySelector(".workload-fold-notice") || summary.querySelector(".workload-state");
+    if (prompt && (model.missing.length || model.overflow)) {
+      const fix = document.createElement("button");
+      fix.type = "button";
+      fix.className = "text-button";
+      fix.textContent = "调整权重";
+      fix.addEventListener("click", () => {
+        openSettings(true);
+        const inputs = Array.from(settings.querySelectorAll("[data-workload-weight]:enabled"));
+        (inputs.find(field => model.missing.includes(field.dataset.workloadWeight)) || inputs[0])?.focus();
+      });
+      prompt.append(fix);
+    }
+  }
+  // The controller replaces the direct child on each successful query or preference edit.
+  new MutationObserver(syncResult).observe(summary, {childList:true});
+  syncResult();
+})();
+
+
+}
+document.addEventListener("DOMContentLoaded", installConsoleViews, {once:true});

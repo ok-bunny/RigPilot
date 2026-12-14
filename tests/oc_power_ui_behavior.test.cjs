@@ -375,6 +375,45 @@ function windowsLockFixture(field = 'memory_clock_lock_mhz') {
   return h;
 }
 
+test('single-card memory lock uses fresh hardware bins and rejects an old unsupported target', async () => {
+  const h = windowsLockFixture();
+  h.gpu.supported_memory_clocks_mhz = [405, 810, 7001];
+  const field = 'memory_clock_lock_mhz';
+  h.context.fillDeviceGpuOcControls(h.node('deviceGpuOcForm'), h.target, h.gpu, {[field]: 806});
+  const hint = h.node('deviceGpuOcForm').fields.find(item => item.name === field).label.small;
+  assert.match(hint.textContent, /405、810、7001/);
+  assert.equal(h.single(field).value, '806');
+  await h.context.applyDeviceGpuOc();
+  assert.equal(h.calls.length, 0);
+  assert.match(h.node('deviceGpuOcError').textContent, /806 MHz/);
+  h.single(field).value = '810';
+  await h.context.applyDeviceGpuOc();
+  assert.equal(h.calls[0].options.body.setting[field], 810);
+});
+
+test('memory lock selection uses the intersection, preserves clear and excludes flight-owned cards', async () => {
+  const h = windowsLockFixture();
+  const field = 'memory_clock_lock_mhz';
+  h.gpu.supported_memory_clocks_mhz = [405, 810];
+  const other = {...h.gpu, index: 1, uuid: 'GPU-synthetic-B', supported_memory_clocks_mhz: [810, 7001]};
+  h.select([h.gpu, other]);
+  h.context.syncDeviceGpuOcBatchSelection();
+  const hint = h.node('deviceGpuOcBatchForm').fields.find(item => item.name === field).label.small;
+  assert.match(hint.textContent, /810 MHz/);
+  assert.doesNotMatch(hint.textContent, /405|7001/);
+  h.batch(field).value = '405';
+  await h.context.applyDeviceGpuOcBatch();
+  assert.equal(h.calls.length, 0);
+  assert.match(h.node('deviceGpuOcBatchError').textContent, /GPU 1.*405 MHz/);
+  h.reset(field).checked = true;
+  await h.context.applyDeviceGpuOcBatch();
+  assert.equal(h.calls[0].options.body.setting[field], null);
+  h.agent.flight_gpu_oc_uuids = [other.uuid];
+  assert.match(h.context.gpuOcButtonMarkup(h.agent, other, true), /disabled.*飞行表管理/);
+  assert.equal(h.context.batchDeviceGpuCandidates(h.agent).length, 1);
+  assert.equal(h.context.batchDeviceGpuCandidates(h.agent)[0].uuid, h.gpu.uuid);
+});
+
 for (const [field, mhz, labelText] of [
   ['memory_clock_lock_mhz', 7001, 'Lock Memory'],
   ['core_clock_lock_mhz', 2490, 'Lock Core'],

@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import os
 import platform
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -53,6 +54,13 @@ _NVML_DEVICE_UUID_BUFFER_SIZE = 96
 _GPU_FAN_SAFE_MIN_PERCENT = 30
 _GPU_FAN_SAFE_MAX_PERCENT = 100
 _NVML_ERROR_NOT_SUPPORTED = 3
+_NVML_ERROR_INSUFFICIENT_SIZE = 7
+_NVML_ERROR_FUNCTION_NOT_FOUND = 13
+_MAX_MEMORY_CLOCKS = 256
+# A requested GPU lock can land between adjacent graphics clock steps.
+_CORE_CLOCK_STEP_MHZ = 15
+_READBACK_INTERVAL_SECONDS = 0.15
+_READBACK_ATTEMPTS = 5
 _NVML_ERROR_GPU_IS_LOST = 15
 _NVML_ERROR_RESET_REQUIRED = 16
 _NVML_HARDWARE_FAULT_CODES = {_NVML_ERROR_GPU_IS_LOST, _NVML_ERROR_RESET_REQUIRED}
@@ -79,6 +87,10 @@ _GPU_OC_FIELDS = (
     "memory_clock_lock_mhz",
     "fan_percent",
 )
+_CLOCK_READINGS = {
+    "core_clock_lock_mhz": "graphics_clock_mhz",
+    "memory_clock_lock_mhz": "memory_clock_mhz",
+}
 
 
 class GpuOcError(RuntimeError):
@@ -109,6 +121,7 @@ class NvmlGpuOcBackend:
     # settings passed to transition().  The binding is never persisted, and is
     # checked on the exact NVML handle used for the subsequent writes.
     supports_uuid_bound_transitions = True
+    supports_incremental_transitions = True
 
     def __init__(self, library: Any | None = None) -> None:
         self.library = library or self._load_library()
@@ -200,6 +213,15 @@ class NvmlGpuOcBackend:
         """Verify identity on an already-open handle in the active NVML session."""
 
         self._validate_expected_uuid(index, expected_uuid)
+        actual_uuid = self._handle_uuid(handle, index)
+        if actual_uuid != expected_uuid:
+            raise GpuOcError(
+                f"GPU {index} identity changed; expected {expected_uuid}, "
+                f"reported {actual_uuid or 'empty UUID'}"
+            )
+        return actual_uuid
+
+    def _handle_uuid(self, handle: ctypes.c_void_p, index: int) -> str:
         get_uuid = self._required_function(
             "nvmlDeviceGetUUID",
             [
@@ -221,11 +243,6 @@ class NvmlGpuOcBackend:
             actual_uuid = buffer.value.decode("ascii", errors="strict")
         except UnicodeDecodeError as exc:
             raise GpuOcError(f"GPU {index} reported an invalid UUID") from exc
-        if actual_uuid != expected_uuid:
-            raise GpuOcError(
-                f"GPU {index} identity changed; expected {expected_uuid}, "
-                f"reported {actual_uuid or 'empty UUID'}"
-            )
         return actual_uuid
 
     def verify_device_uuid(self, index: int, expected_uuid: str) -> str:
@@ -298,8 +315,10 @@ class NvmlGpuOcBackend:
             except Exception:
                 pass
 
-    def enumerate_device_identities(self) -> dict[str, dict[str, Any]]:
-        """Read a complete UUID/index/name snapshot for model-rule coverage."""
+    def enumerate_device_identities(
+        self, *, include_pci: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        """Bind names and, for miner-ID translation, PCI addresses to verified UUIDs."""
         indices = self.enumerate_device_indices()
         self._check(self._init(), "initialize NVML")
         try:
@@ -307,6 +326,15 @@ class NvmlGpuOcBackend:
                 "nvmlDeviceGetName",
                 [ctypes.c_void_p, ctypes.POINTER(ctypes.c_char), ctypes.c_uint],
             )
+            if include_pci:
+                # Public NVML v3 PCI layout, identical on Windows and Linux.
+                from .nvidia_memory_linux import _PciInfo, _bdf
+
+                get_pci = self._required_function(
+                    "nvmlDeviceGetPciInfo_v3",
+                    [ctypes.c_void_p, ctypes.POINTER(_PciInfo)],
+                )
+                seen_pci: set[str] = set()
             result: dict[str, dict[str, Any]] = {}
             for gpu_uuid, index in indices.items():
                 handle = self._device(index)
@@ -325,6 +353,20 @@ class NvmlGpuOcBackend:
                 if not name.strip() or any(ord(c) < 32 or ord(c) == 127 for c in name):
                     raise GpuOcError(f"GPU {index} reported an invalid name")
                 result[gpu_uuid] = {"index": index, "name": name.strip()}
+                if include_pci:
+                    pci = _PciInfo()
+                    self._check(
+                        get_pci(handle, ctypes.byref(pci)),
+                        f"query GPU {index} PCI address",
+                    )
+                    try:
+                        address = _bdf(pci.bus_id.decode("ascii"))
+                    except ValueError as exc:
+                        raise GpuOcError(f"GPU {index} reported an invalid PCI address") from exc
+                    if address in seen_pci:
+                        raise GpuOcError(f"GPU {index} reported an ambiguous PCI address")
+                    seen_pci.add(address)
+                    result[gpu_uuid]["pci_bus_id"] = address
         finally:
             try:
                 self._shutdown()
@@ -468,6 +510,7 @@ class NvmlGpuOcBackend:
                         "api": "clock_offsets_v1",
                         "setter": setter_v1,
                         "clock_type": clock_type,
+                        "current": int(info.clockOffsetMHz),
                         "minimum": int(info.minClockOffsetMHz),
                         "maximum": int(info.maxClockOffsetMHz),
                     }
@@ -595,6 +638,58 @@ class NvmlGpuOcBackend:
         else:
             code = offset_plan["setter"](handle, ctypes.c_int(value))
         self._check(code, operation, write_attempted=True)
+
+    def _memory_clocks(self, handle: ctypes.c_void_p, index: int) -> list[int] | None:
+        """Read the driver's discrete memory bins. Older boards may not expose them."""
+        query = self._optional_function(
+            "nvmlDeviceGetSupportedMemoryClocks",
+            [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)],
+            ctypes.c_int,
+        )
+        if query is None:
+            return None
+        target = {"index": index, "field": "memory_clock_lock_mhz", "operation": "query"}
+        label = f"query GPU {index} supported memory clocks"
+        count = ctypes.c_uint()
+        code = int(query(handle, ctypes.byref(count), None))
+        if code in (_NVML_ERROR_NOT_SUPPORTED, _NVML_ERROR_FUNCTION_NOT_FOUND):
+            return None
+        if code != _NVML_ERROR_INSUFFICIENT_SIZE:
+            self._check(code, label, failure_target=target)
+        # The driver can resize its list between the count and data queries.
+        for attempt in range(2):
+            capacity = count.value
+            if not 0 < capacity <= _MAX_MEMORY_CLOCKS:
+                raise GpuOcError(f"{label} returned an invalid count", failure_target=target)
+            clocks = (ctypes.c_uint * capacity)()
+            code = int(query(handle, ctypes.byref(count), clocks))
+            if code == _NVML_ERROR_INSUFFICIENT_SIZE:
+                if attempt == 0:
+                    continue
+                break
+            self._check(code, label, failure_target=target)
+            if not 0 < count.value <= capacity or not all(clocks[:count.value]):
+                raise GpuOcError(f"{label} returned invalid data", failure_target=target)
+            return sorted(set(clocks[:count.value]))
+        raise GpuOcError(f"{label} changed repeatedly", failure_target=target)
+
+    def validate_memory_locks(self, settings: list[dict[str, Any]]) -> None:
+        """Preflight UUID-bound miner targets before changing a running flight."""
+        if not settings:
+            return
+        self._check(self._init(), "initialize NVML")
+        try:
+            for setting in settings:
+                index = setting["index"]
+                uuid = setting.get("_expected_gpu_uuid")
+                self._validate_expected_uuid(index, uuid)
+                self._preflight({
+                    "index": index,
+                    "_expected_gpu_uuid": uuid,
+                    "memory_clock_lock_mhz": setting["memory_clock_lock_mhz"],
+                })
+        finally:
+            self._shutdown()
 
     def _locked_clock_fields(
         self, handle: ctypes.c_void_p
@@ -812,6 +907,10 @@ class NvmlGpuOcBackend:
 
         return dict(getattr(self, "_last_supported_fan_limits", {}))
 
+    def supported_memory_clocks(self) -> dict[tuple[int, str], list[int]]:
+        """Return only clock lists associated with the exact inventory identity."""
+        return dict(getattr(self, "_last_memory_clocks", {}))
+
     def supported_fields(self, indices: list[int]) -> dict[int, list[str]]:
         """Return controls that can be safely preflighted for each GPU.
 
@@ -830,6 +929,7 @@ class NvmlGpuOcBackend:
         """
 
         self._last_supported_fan_limits: dict[int, tuple[int, int]] = {}
+        self._last_memory_clocks: dict[tuple[int, str], list[int]] = {}
         self._check(self._init(), "initialize NVML")
         try:
             result: dict[int, list[str]] = {}
@@ -892,6 +992,20 @@ class NvmlGpuOcBackend:
                     ) is not None:
                         fields.append(field)
                 fields.extend(self._locked_clock_fields(handle))
+                if "memory_clock_lock_mhz" in fields:
+                    try:
+                        clocks = self._memory_clocks(handle, index)
+                        if clocks:
+                            uuid = self._handle_uuid(handle, index)
+                            self._validate_expected_uuid(index, uuid)
+                            self._last_memory_clocks[index, uuid] = clocks
+                    except GpuOcError as exc:
+                        if exc.hardware_fault:
+                            fields.clear()
+                            continue
+                        # An optional inventory probe must not hide unrelated controls.
+                        # Each mutation independently verifies the table and UUID.
+                        pass
                 fan_plan = self._fan_control_plan(handle)
                 if (
                     fan_plan is not None
@@ -996,6 +1110,17 @@ class NvmlGpuOcBackend:
         for field, setter_name, reset_name, clock_type, label in lock_specs:
             if field in setting:
                 requested = int(setting[field])
+                if field == "memory_clock_lock_mhz":
+                    clocks = self._memory_clocks(handle, index)
+                    if clocks is not None and requested not in clocks:
+                        supported = ", ".join(map(str, clocks[:16]))
+                        if len(clocks) > 16:
+                            supported += ", …"
+                        raise GpuOcError(
+                            f"GPU {index} does not support memory clock lock {requested} MHz "
+                            f"(supported MHz: {supported})",
+                            failure_target={"index": index, "field": field, "operation": "query"},
+                        )
                 if get_max_clock is not None:
                     maximum = ctypes.c_uint()
                     self._check(
@@ -1119,12 +1244,198 @@ class NvmlGpuOcBackend:
             failure_target=getattr(original, "failure_target", None),
         )
 
+    def _read_offset(self, handle: ctypes.c_void_p, index: int, field: str) -> int | None:
+        clock_type, _, _, label = _CLOCK_OFFSET_SPECS[field]
+        query = self._optional_function(
+            "nvmlDeviceGetClockOffsets",
+            [ctypes.c_void_p, ctypes.POINTER(_NvmlClockOffsetV1)], ctypes.c_int,
+        )
+        if query is not None:
+            info = self._clock_offset_info(clock_type)
+            code = int(query(handle, ctypes.byref(info)))
+            if code == 0:
+                return info.clockOffsetMHz
+            if code in _NVML_HARDWARE_FAULT_CODES:
+                self._check(code, f"read GPU {index} {label}")
+        name = "nvmlDeviceGetGpcClkVfOffset" if clock_type == 0 else "nvmlDeviceGetMemClkVfOffset"
+        legacy = self._optional_function(
+            name, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)], ctypes.c_int,
+        )
+        if legacy is None:
+            return None
+        value = ctypes.c_int()
+        code = int(legacy(handle, ctypes.byref(value)))
+        if code in _NVML_HARDWARE_FAULT_CODES:
+            self._check(code, f"read GPU {index} {label}")
+        return value.value if code == 0 else None
+
+    def _read_oc_values(
+        self, handle: ctypes.c_void_p, setting: dict[str, Any], *,
+        plan: dict[str, Any] | None = None,
+    ) -> dict[str, int | float]:
+        """Sample the configured limit and offsets, plus *operating* clocks and watts."""
+        values: dict[str, int | float] = {}
+        index = setting["index"]
+        for field in _CLOCK_OFFSET_SPECS:
+            if field not in setting:
+                continue
+            offset = (plan or {}).get(f"{field}_plan", {}).get("current")
+            if offset is None:
+                offset = self._read_offset(handle, index, field)
+            if offset is not None:
+                values[field] = offset
+
+        def sample(name: str, key: str, clock_type: int | None = None) -> None:
+            argtypes = [ctypes.c_void_p]
+            args = [handle]
+            if clock_type is not None:
+                argtypes.append(ctypes.c_uint)
+                args.append(ctypes.c_uint(clock_type))
+            query = self._optional_function(name, [*argtypes, ctypes.POINTER(ctypes.c_uint)], ctypes.c_int)
+            if query is None:
+                return
+            value = ctypes.c_uint()
+            code = int(query(*args, ctypes.byref(value)))
+            if code in _NVML_HARDWARE_FAULT_CODES:
+                self._check(code, f"read GPU {index} {key}")
+            if code == 0 and value.value:
+                values[key] = value.value if clock_type is not None else value.value / 1000
+
+        if "power_limit_w" in setting:
+            sample("nvmlDeviceGetPowerManagementLimit", "power_limit_w")
+        for field, key in _CLOCK_READINGS.items():
+            if field in setting:
+                sample("nvmlDeviceGetClockInfo", key, 0 if field == "core_clock_lock_mhz" else 2)
+        if plan is None:
+            sample("nvmlDeviceGetPowerUsage", "power_w")
+        return values
+
+    def _manual_fans_match(self, plan: dict[str, Any], requested: int) -> bool:
+        """An auto fan can briefly run at the requested speed. Check policy too."""
+        signature = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]
+        policy = self._optional_function("nvmlDeviceGetFanControlPolicy_v2", signature, ctypes.c_int)
+        target = self._optional_function("nvmlDeviceGetTargetFanSpeed", signature, ctypes.c_int)
+        if policy is None or target is None or not plan.get("fan_count"):
+            return False
+        for fan in range(plan["fan_count"]):
+            for query, expected in ((policy, 1), (target, requested)):
+                value = ctypes.c_uint()
+                code = int(query(plan["handle"], ctypes.c_uint(fan), ctypes.byref(value)))
+                if code in _NVML_HARDWARE_FAULT_CODES:
+                    self._check(code, f"read GPU {plan['index']} fan {fan}")
+                if code != 0 or value.value != expected:
+                    return False
+        return True
+
+    def _verified_fields(self, plan: dict[str, Any], setting: dict[str, Any]) -> set[str]:
+        """Only skip a prior same-UUID setting with supporting live evidence."""
+        if not setting.get("_expected_gpu_uuid") or setting.get("_force_reapply"):
+            return set()
+        values = self._read_oc_values(plan["handle"], setting, plan=plan)
+        verified = set()
+        if "fan_percent" in setting and self._manual_fans_match(plan, setting["fan_percent"]):
+            verified.add("fan_percent")
+        for field in _GPU_OC_FIELDS:
+            reading = values.get(_CLOCK_READINGS.get(field, field))
+            if field not in setting or reading is None:
+                continue
+            if field == "core_clock_lock_mhz":
+                if 0 <= setting[field] - reading < _CORE_CLOCK_STEP_MHZ:
+                    verified.add(field)
+            elif reading == setting[field]:
+                verified.add(field)
+        return verified
+
+    def verify_applied(
+        self, settings: list[dict[str, Any]], *, strict: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Wait for consecutive observations with a bounded number of polls.
+
+        Dynamic clocks can run below a lock at idle or under another power/thermal
+        limit. Report that separately from a persistent wrong setpoint or overshoot.
+        """
+        if not settings:
+            return []
+        self._check(self._init(), "initialize NVML")
+        try:
+            targets = []
+            for setting in settings:
+                index = setting["index"]
+                handle = self._device(index)
+                if "_expected_gpu_uuid" in setting:
+                    self._verify_handle_uuid(handle, index, setting["_expected_gpu_uuid"])
+                targets.append((setting, handle))
+            previous: dict[int, dict[str, str]] = {}
+            for attempt in range(1, _READBACK_ATTEMPTS + 1):
+                time.sleep(_READBACK_INTERVAL_SECONDS)
+                rows = []
+                for setting, handle in targets:
+                    index = setting["index"]
+                    observed = self._read_oc_values(handle, setting)
+                    states = self._compare_readback(setting, observed)
+                    last = previous.get(index, {})
+                    previous[index] = states
+                    settled = states == last
+                    if strict and attempt == _READBACK_ATTEMPTS:
+                        for field, state in states.items():
+                            if state == "mismatch":
+                                actual = observed[_CLOCK_READINGS.get(field, field)]
+                                raise GpuOcError(
+                                    f"GPU {index} {field} readback mismatch: "
+                                    f"requested {setting[field]}, observed {actual}",
+                                    failure_target={"index": index, "field": field, "operation": "query"},
+                                )
+                    if not states or all(v == "unavailable" for v in states.values()):
+                        status = "unavailable"
+                    elif not settled:
+                        status = "unsettled"
+                    elif "mismatch" in states.values():
+                        status = "mismatch"
+                    elif "below_target" in states.values():
+                        status = "below_target"
+                    elif "unavailable" in states.values():
+                        status = "partial"
+                    else:
+                        status = "matched"
+                    rows.append({"index": index, "status": status, "samples": attempt,
+                                 "observed": observed, "fields": states})
+                if all(row["status"] in {"matched", "partial", "unavailable"} for row in rows):
+                    break
+            return rows
+        except Exception as exc:
+            raise self._target_error(exc, setting, "query") from exc
+        finally:
+            self._shutdown()
+
+    @staticmethod
+    def _compare_readback(
+        setting: dict[str, Any], observed: dict[str, int | float],
+    ) -> dict[str, str]:
+        states = {}
+        for field in _GPU_OC_FIELDS:
+            if field not in setting or field == "fan_percent":
+                continue
+            reading = observed.get(_CLOCK_READINGS.get(field, field))
+            if reading is None:
+                states[field] = "unavailable"
+                continue
+            tolerance = _CORE_CLOCK_STEP_MHZ - 1 if field == "core_clock_lock_mhz" else 0
+            delta = reading - setting[field]
+            if abs(delta) <= tolerance:
+                states[field] = "matched"
+            elif field in _CLOCK_READINGS and delta < 0:
+                states[field] = "below_target"
+            else:
+                states[field] = "mismatch"
+        return states
+
     def apply(self, settings: list[dict[str, Any]]) -> dict[str, Any]:
         self._check(self._init(), "initialize NVML")
         journal: list[dict[str, Any]] = []
         confirmed: list[dict[str, Any]] = []
         rollback_errors: list[Exception] = []
         fan_attempted = False
+        incomplete_fan_reset = False
         active_setting: dict[str, Any] | None = None
         try:
             # Validate capabilities and hardware limits for every GPU first.
@@ -1145,20 +1456,6 @@ class NvmlGpuOcBackend:
                     )
                     applied.append("power_limit_w")
                 for field in (
-                    "core_clock_offset_mhz",
-                    "memory_clock_offset_mhz",
-                ):
-                    if field in plan:
-                        active_setting = self._field_setting(setting, field)
-                        journal.append(active_setting)
-                        self._set_clock_offset(
-                            handle,
-                            plan[f"{field}_plan"],
-                            plan[field],
-                            f"set GPU {index} {field}",
-                        )
-                        applied.append(field)
-                for field in (
                     "core_clock_lock_mhz",
                     "memory_clock_lock_mhz",
                 ):
@@ -1170,6 +1467,17 @@ class NvmlGpuOcBackend:
                             plan[f"set_{field}"](handle, requested, requested),
                             f"set GPU {index} {field}",
                             write_attempted=True,
+                        )
+                        applied.append(field)
+                for field in _CLOCK_OFFSET_SPECS:
+                    if field in plan:
+                        active_setting = self._field_setting(setting, field)
+                        journal.append(active_setting)
+                        self._set_clock_offset(
+                            handle,
+                            plan[f"{field}_plan"],
+                            plan[field],
+                            f"set GPU {index} {field}",
                         )
                         applied.append(field)
                 if "fan_count" in plan:
@@ -1205,6 +1513,8 @@ class NvmlGpuOcBackend:
                                 rollback_errors.append(rollback_exc)
                         if len(reset_fans) == plan["fan_count"]:
                             confirmed.append(self._field_setting(setting, "fan_percent"))
+                        else:
+                            incomplete_fan_reset = True
                         raise
                     journal.append(self._field_setting(setting, "fan_percent"))
                     applied.append("fan_percent")
@@ -1226,7 +1536,7 @@ class NvmlGpuOcBackend:
                     rollback_errors.append(rollback_exc)
             status = (
                 "partial" if confirmed else "failed"
-            ) if rollback_errors else "defaults_restored"
+            ) if rollback_errors or incomplete_fan_reset else "defaults_restored"
             raise self._recovery_error(exc, confirmed, rollback_errors, status) from exc
         finally:
             try:
@@ -1424,33 +1734,51 @@ class NvmlGpuOcBackend:
             except Exception:
                 pass
 
+    @staticmethod
+    def _transition_fields(
+        previous: dict[str, Any], current: dict[str, Any], verified: set[str]
+    ) -> list[str]:
+        """Order one card's changes without unlocking it for a replacement."""
+
+        offsets = ("core_clock_offset_mhz", "memory_clock_offset_mhz")
+        locks = ("core_clock_lock_mhz", "memory_clock_lock_mhz")
+        lower_first = {
+            field for field in offsets
+            if field in previous and (
+                field not in current
+                or (field in verified and current[field] < previous[field])
+            )
+        }
+        power = "power_limit_w"
+        relax_power = power in previous and (
+            power not in current or current[power] > previous[power]
+        )
+        # Reduce a known existing offset before relaxing its clock lock. On a
+        # fresh or reset device install the limits before any positive offset.
+        order = [] if relax_power else [power]
+        order.extend(field for field in offsets if field in lower_first)
+        order.extend(field for field in locks if field in current)
+        order.extend(field for field in offsets if field not in lower_first)
+        order.extend(field for field in locks if field not in current)
+        if relax_power:
+            order.append(power)
+        order.append("fan_percent")
+        return [field for field in order if field in previous or field in current]
+
     def transition(
         self,
         previous: list[dict[str, Any]],
         current: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Replace RigPilot-owned fields without touching an unmodified field.
-
-        Each one-field write carries the ephemeral UUID binding through the
-        exact NVML session that opens the handle and performs the mutation.
-        Successful writes are journalled individually, so a later failure never
-        resets all fields from ``current`` (which could erase unrelated OC).
-        """
-
-        def field_settings(
-            settings: list[dict[str, Any]],
-        ) -> list[dict[str, Any]]:
-            result: list[dict[str, Any]] = []
-            for setting in settings:
-                for field in _GPU_OC_FIELDS:
-                    if field in setting:
-                        result.append(self._field_setting(setting, field))
-            return result
+        """Transition UUID-owned controls, retaining verified live settings."""
 
         reset_operations: dict[int, list[str]] = {}
-        apply_operations: dict[int, list[str]] = {}
-        # (inverse operation, exact one-field setting)
-        journal: list[tuple[str, dict[str, Any]]] = []
+        verified: dict[int, set[str]] = {}
+        unchanged: list[dict[str, Any]] = []
+        verification: list[dict[str, Any]] = []
+        # (old value to restore, applied value to clear if restoration is unsafe).
+        # Never compensate unrelated fields or cards on a partial failure.
+        journal: list[tuple[dict[str, Any] | None, dict[str, Any] | None]] = []
         confirmed: dict[tuple[int, str | None, str], dict[str, Any]] = {}
 
         def remember(setting: dict[str, Any], *, remove: bool = False) -> None:
@@ -1478,7 +1806,12 @@ class NvmlGpuOcBackend:
 
         phase = "preflight"
         failed_setting: dict[str, Any] | None = None
+        incomplete_compensation = False
         try:
+            old_by_index = {int(row["index"]): row for row in previous}
+            new_by_index = {int(row["index"]): row for row in current}
+            if len(old_by_index) != len(previous) or len(new_by_index) != len(current):
+                raise GpuOcError("duplicate GPU index in OC transition")
             if current:
                 # Reject invalid requests and an already-faulted card before
                 # resetting any previous field.  Each actual apply still
@@ -1487,91 +1820,179 @@ class NvmlGpuOcBackend:
                 try:
                     for setting in current:
                         failed_setting = setting
-                        self._preflight(setting)
+                        plan = self._preflight(setting)
+                        index = int(setting["index"])
+                        old = old_by_index.get(index)
+                        if old is None:
+                            continue
+                        uuid = setting.get("_expected_gpu_uuid")
+                        if uuid != old.get("_expected_gpu_uuid"):
+                            raise GpuOcError(f"GPU {index} OC ownership changed")
+                        if uuid and not setting.get("_force_reapply"):
+                            common = {
+                                key: value for key, value in old.items() if key in setting
+                            }
+                            verified[index] = self._verified_fields(plan, common)
                 finally:
                     try:
                         self._shutdown()
                     except Exception:
                         pass
-            phase = "reset"
-            for setting in field_settings(previous):
-                failed_setting = setting
-                result = self.reset([setting])
-                index = int(setting["index"])
-                reset_operations.setdefault(index, []).extend(
-                    result["operations"][0]["reset"]
-                )
-                journal.append(("apply", setting))
-                remember(setting)
-            phase = "apply"
-            for setting in field_settings(current):
-                failed_setting = setting
-                try:
-                    result = self.apply([setting])
-                except Exception as exc:
-                    if getattr(exc, "recovery", None) is not None:
-                        if exc.recovery["errors"]:
-                            remember(setting, remove=True)
+            for index in dict.fromkeys([*new_by_index, *old_by_index]):
+                old = old_by_index.get(index, {})
+                new = new_by_index.get(index, {})
+                live = verified.get(index, set())
+                skipped = []
+                pending_locks: dict[str, Any] = {}
+                lowered_offsets: dict[str, dict[str, Any]] = {}
+                for field in self._transition_fields(old, new, live):
+                    prior = self._field_setting(old, field) if field in old else None
+                    if field in _CLOCK_READINGS and prior and (
+                        field not in new or new[field] > old[field]
+                    ):
+                        offset = field.replace("_lock_", "_offset_")
+                        if offset in lowered_offsets:
+                            phase = "query"
+                            failed_setting = lowered_offsets[offset]
+                            self.verify_applied([failed_setting])
+                    if field not in new:
+                        phase = "reset"
+                        failed_setting = prior
+                        self.reset([prior])
+                        reset_operations.setdefault(index, []).append(field)
+                        journal.append((prior, None))
+                        remember(prior)
+                        if field in _CLOCK_OFFSET_SPECS and old[field] > 0:
+                            lowered_offsets[field] = {**prior, field: 0}
+                        continue
+                    if field in live and old[field] == new[field]:
+                        skipped.append(field)
+                        if field in _CLOCK_READINGS:
+                            pending_locks.update(prior)
+                        continue
+                    if pending_locks and field in _CLOCK_OFFSET_SPECS and new[field] > 0:
+                        # A successful setter can precede the hardware change.
+                        # Do not push a positive offset through an unsettled lock.
+                        phase = "query"
+                        failed_setting = pending_locks
+                        self.verify_applied([pending_locks])
+                        pending_locks = {}
+                    phase = "apply"
+                    requested = self._field_setting(new, field)
+                    failed_setting = requested
+                    try:
+                        self.apply([requested])
+                    except GpuOcError as exc:
+                        # apply() already compensated the failed setter. A
+                        # different prior value can still be recovered unless
+                        # the driver reported a fault on this card.
                         remember_recovery(exc)
-                    raise
-                remember(setting, remove=True)
-                index = int(setting["index"])
-                apply_operations.setdefault(index, []).extend(
-                    result["operations"][0]["applied"]
-                )
-                journal.append(("reset", setting))
+                        if exc.write_attempted and prior and prior != requested:
+                            journal.append((prior, None))
+                        elif exc.write_attempted:
+                            # A partial per-fan reset cannot be upgraded to a
+                            # full rollback by undoing another successful field.
+                            incomplete_compensation = (exc.recovery or {}).get(
+                                "status"
+                            ) not in {"rolled_back", "defaults_restored"}
+                        raise
+                    journal.append((prior, requested))
+                    if field in _CLOCK_READINGS:
+                        pending_locks.update(requested)
+                    elif field in _CLOCK_OFFSET_SPECS and prior and new[field] < old[field]:
+                        lowered_offsets[field] = requested
+                if skipped:
+                    unchanged.append({"index": index, "fields": skipped})
+                if new:
+                    phase = "query"
+                    failed_setting = new
+                    verification.extend(self.verify_applied([new]))
         except Exception as exc:
             if failed_setting is not None and getattr(exc, "failure_target", None) is None:
                 exc = self._target_error(exc, failed_setting, "query" if phase == "preflight" else phase)
             rollback_errors: list[Exception] = []
             blocked_indices: set[int] = set()
-            if getattr(exc, "hardware_fault", False) and failed_setting is not None:
-                blocked_indices.add(int(failed_setting["index"]))
+            failure_target = getattr(exc, "failure_target", None) or {}
+            if failed_setting is not None:
+                index = int(failed_setting["index"])
+                field = failure_target.get("field")
+                # If the lock itself failed to clear, or reapplying an old
+                # lock failed, we cannot safely restore an earlier high offset.
+                old_lock_failed = field in _CLOCK_READINGS and (
+                    (phase == "reset" and getattr(exc, "write_attempted", False))
+                    or (
+                        phase in {"apply", "query"} and field in failed_setting
+                        and old_by_index.get(index, {}).get(field) == failed_setting[field]
+                    )
+                )
+                if getattr(exc, "hardware_fault", False) or old_lock_failed:
+                    blocked_indices.add(index)
             write_attempted = bool(journal) or getattr(exc, "write_attempted", False)
-            for operation, setting in reversed(journal):
+            undo = list(reversed(journal))
+            if blocked_indices:
+                # Compensate high offsets before releasing any locks, even if
+                # an earlier offset reduction was the first write on the card.
+                def offset_first(pair):
+                    requested = pair[1]
+                    return not (
+                        requested and int(requested["index"]) in blocked_indices
+                        and _CLOCK_OFFSET_SPECS.keys() & requested.keys()
+                    )
+
+                undo.sort(key=offset_first)
+            for prior, requested in undo:
+                setting = prior or requested
+                index = int(setting["index"])
                 try:
-                    if operation == "apply":
-                        index = int(setting["index"])
-                        same_failed_value = (
-                            phase == "apply"
-                            and failed_setting is not None
-                            and index == int(failed_setting["index"])
-                            and any(
-                                field in setting and field in failed_setting
-                                and setting[field] == failed_setting[field]
-                                for field in _GPU_OC_FIELDS
-                            )
-                        )
-                        if index in blocked_indices or same_failed_value:
-                            continue
+                    if prior and index not in blocked_indices and prior != requested:
+                        # Restoring a previous lock can also be asynchronous.
+                        # Confirm it before the inverse raises a positive offset.
+                        old = old_by_index[index]
+                        for offset in _CLOCK_OFFSET_SPECS:
+                            lock = offset.replace("_offset_", "_lock_")
+                            if lock in old and prior.get(offset, 0) > max(
+                                0, (requested or {}).get(offset, 0)
+                            ):
+                                self.verify_applied([self._field_setting(old, lock)])
                         write_attempted = True
                         try:
-                            self.apply([setting])
+                            self.apply([prior])
                         except Exception as restore_exc:
                             if getattr(restore_exc, "recovery", None) is not None:
                                 if restore_exc.recovery["errors"]:
-                                    remember(setting, remove=True)
+                                    remember(prior, remove=True)
                                 remember_recovery(restore_exc)
                             raise
-                        remember(setting, remove=True)
-                    else:
+                        remember(prior, remove=True)
+                    elif requested and (
+                        not prior or index in blocked_indices or (
+                            phase == "query" and failure_target.get("index") == index
+                            and failure_target.get("field") in requested
+                        )
+                    ):
                         write_attempted = True
-                        self.reset([setting])
-                        remember(setting)
+                        self.reset([requested])
+                        remember(requested)
                 except Exception as rollback_exc:
                     rollback_errors.append(rollback_exc)
-                    if getattr(rollback_exc, "hardware_fault", False):
-                        blocked_indices.add(int(setting["index"]))
-            status = (
-                "partial" if confirmed else "failed"
-            ) if rollback_errors else (
-                "defaults_restored" if confirmed else "rolled_back" if journal else "failed"
-            )
+                    rollback_target = getattr(rollback_exc, "failure_target", None) or {}
+                    if (getattr(rollback_exc, "hardware_fault", False)
+                            or _CLOCK_READINGS.keys() & setting.keys()
+                            or rollback_target.get("field") in _CLOCK_READINGS):
+                        blocked_indices.add(index)
+            if rollback_errors or blocked_indices or incomplete_compensation or (
+                phase == "reset" and getattr(exc, "write_attempted", False)
+            ):
+                status = "partial" if confirmed else "failed"
+            elif confirmed:
+                status = "defaults_restored"
+            else:
+                status = "rolled_back" if journal else "failed"
             raise self._recovery_error(
                 exc, list(confirmed.values()), rollback_errors, status,
                 write_attempted=write_attempted,
             ) from exc
-        return {
+        result = {
             "vendor": "nvidia",
             "write_attempted": bool(journal),
             "reset": [
@@ -1579,7 +2000,14 @@ class NvmlGpuOcBackend:
                 for index in reset_operations
             ],
             "operations": [
-                {"index": index, "applied": apply_operations[index]}
-                for index in apply_operations
+                {"index": index, "applied": [field for field in _GPU_OC_FIELDS if field in row]}
+                for index, row in new_by_index.items()
             ],
         }
+        # Older controllers require operations[].applied to cover the full
+        # target, including fields already verified at their requested value.
+        if unchanged:
+            result["unchanged"] = unchanged
+        if verification:
+            result["verification"] = verification
+        return result

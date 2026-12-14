@@ -39,6 +39,9 @@ class MinerRuntimePreparation:
     argv: list[str]
     gpu_mapping: list[dict[str, Any]]
     config_path: Path | None = None
+    # Only the rules matched to this exact SRBMiner discovery and launch.
+    # None means no CLI OC. An empty list means that no model rule matched.
+    srb_oc_settings: list[dict[str, Any]] | None = None
 
 
 MinerRuntimePrepareHandler = Callable[

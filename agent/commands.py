@@ -40,10 +40,12 @@ from .managed_miners import (
     MINING_RESIDUE_SCAN_ACTION,
     leg_effective_resource,
     _document_uses_srb_gpu_oc,
+    _srb_model_rules,
     _srb_gpu_oc_reset_satisfied,
     ManagedMinerError,
     ManagedMinerManager,
     ManagedMinerTransitionError,
+    SrbOcHandoff,
     cancel_deferred_secondary_start,
 )
 from .miner_logs import collect_managed_miner_logs
@@ -702,6 +704,7 @@ def _transition_gpu_oc(
     expected_gpu_uuids: Mapping[int, str] | None = None,
     *,
     config: AgentConfig | None = None,
+    force_reapply: bool = False,
 ) -> dict[str, Any]:
     if expected_gpu_uuids and getattr(
         backend, "supports_uuid_bound_transitions", False
@@ -722,6 +725,11 @@ def _transition_gpu_oc(
 
         previous = bind(previous)
         current = bind(current)
+        if force_reapply and getattr(backend, "supports_incremental_transitions", False):
+            # A controller replay or CLI handoff can follow a driver reset.
+            # This marker belongs only to the ephemeral, UUID-bound request.
+            for setting in current:
+                setting["_force_reapply"] = True
     try:
         transition = getattr(backend, "transition", None)
         if callable(transition):
@@ -803,7 +811,10 @@ def _persist_gpu_oc_transition(
         applied = fields(completed.get("operations"), "applied")
         current_fields = {int(row["index"]): set(row) & _GPU_OC_RECOVERY_FIELDS for row in current}
         known = all(
-            set(row) & _GPU_OC_RECOVERY_FIELDS <= reset.get(int(row["index"]), set())
+            set(row) & _GPU_OC_RECOVERY_FIELDS <= (
+                reset.get(int(row["index"]), set())
+                | (applied.get(int(row["index"]), set()) & current_fields.get(int(row["index"]), set()))
+            )
             for row in previous
         ) and all(
             set(row) & _GPU_OC_RECOVERY_FIELDS <= applied.get(int(row["index"]), set())
@@ -1879,12 +1890,13 @@ class CommandExecutor:
                 reset_plan: _GpuOcResetPlan | None = None
                 reset_uuid_by_index: dict[int, str] = {}
                 standalone_gpu_reset_performed = False
+                before_switch: SrbOcHandoff | None = None
                 standalone_gpu_reapply_result: dict[str, Any] | None = None
                 standalone_gpu_reapply_deferred: list[str] = []
                 nvml_handoff_devices: dict[str, dict[str, Any]] = {}
                 nvml_handoff_result: dict[str, Any] | None = None
                 runtime_document = dict(document)
-                if reset_srb_gpu_oc:
+                if reset_srb_gpu_oc and (previous_srb_gpu_oc or not _srb_model_rules(document)):
                     runtime_document["_reset_srb_gpu_oc"] = True
                 try:
                     if (platform.system() in {"Linux", "Windows"} and srb_gpu_flight
@@ -1908,9 +1920,47 @@ class CommandExecutor:
                             reset_srb_gpu_oc = False
                             gpu_transitioned = False
                             runtime_document.pop("_reset_srb_gpu_oc", None)
-                    # Flight-scoped OC is applied by SRBMiner's documented
-                    # --gpu-*0/1 arguments. NVML is used here only to clear a
-                    # previously RigPilot-owned profile before the miner starts.
+                    if flight_gpu_settings:
+                        managed_manager = self.managed_miner_factory(self.config)
+                        if isinstance(managed_manager, ManagedMinerManager):
+                            managed_manager.gpu_backend_factory = self.gpu_backend_factory
+
+                    def reset_standalone_profile(targets: set[str] | None = None) -> None:
+                        nonlocal reset_plan, reset_uuid_by_index, reset_result, standalone_gpu_reset_performed
+                        assert reset_plan is not None and gpu_backend is not None
+                        if targets is not None:
+                            # A model row does not transfer ownership of the
+                            # other cards on a mixed rig. Keep their journals
+                            # through both commit and rollback.
+                            selected = {
+                                uid: row for uid, row in reset_plan.resolved_devices.items()
+                                if uid in targets
+                            }
+                            reset_plan = replace(
+                                reset_plan, resolved=list(selected.values()), resolved_devices=selected,
+                            )
+                        if not reset_plan.resolved:
+                            return
+                        reset_uuid_by_index = {
+                            int(row["index"]): uid for uid, row in reset_plan.resolved_devices.items()
+                        }
+                        reset_result = _transition_gpu_oc(
+                            gpu_backend,
+                            reset_plan.resolved,
+                            [],
+                            reset_uuid_by_index,
+                            config=self.config,
+                        )
+                        standalone_gpu_reset_performed = True
+                        retained = {
+                            uid: row for uid, row in previous_gpu_devices.items()
+                            if uid not in reset_plan.resolved_devices
+                        }
+                        _persist_gpu_oc_transition(
+                            self.config, list(retained.values()), retained,
+                            reset_plan.resolved, [], reset_uuid_by_index, reset_result,
+                        )
+
                     if gpu_transitioned:
                         gpu_backend = self.gpu_backend_factory()
                         reset_plan = _plan_gpu_oc_state_reset(
@@ -1918,23 +1968,14 @@ class CommandExecutor:
                             previous_gpu_settings,
                             previous_gpu_devices,
                         )
-                        reset_uuid_by_index = {
-                            int(setting["index"]): gpu_uuid
-                            for gpu_uuid, setting in reset_plan.resolved_devices.items()
-                        }
                         if reset_plan.resolved:
-                            reset_result = _transition_gpu_oc(
-                                gpu_backend,
-                                reset_plan.resolved,
-                                [],
-                                reset_uuid_by_index,
-                                config=self.config,
-                            )
-                            standalone_gpu_reset_performed = True
-                            _persist_gpu_oc_transition(
-                                self.config, reset_plan.deferred, reset_plan.deferred_devices,
-                                reset_plan.resolved, [], reset_uuid_by_index, reset_result,
-                            )
+                            if flight_gpu_settings and isinstance(managed_manager, ManagedMinerManager):
+                                # Only the prepared CLI plan knows the actual
+                                # selected miner IDs. Validate their UUIDs and
+                                # memory clocks before releasing the old locks.
+                                before_switch = reset_standalone_profile
+                            else:
+                                reset_standalone_profile()
                     needs_srb_transition_reset = bool(
                         previous_srb_gpu_oc and not srb_gpu_flight
                     )
@@ -1942,7 +1983,8 @@ class CommandExecutor:
                         document["primary"].get("miner_type") is not None
                         or needs_srb_transition_reset
                     ):
-                        managed_manager = self.managed_miner_factory(self.config)
+                        if managed_manager is None:
+                            managed_manager = self.managed_miner_factory(self.config)
                         snapshotter = getattr(
                             managed_manager,
                             "snapshot_independent_metadata",
@@ -2010,8 +2052,9 @@ class CommandExecutor:
                             )
                     if document["primary"].get("miner_type") is not None:
                         assert managed_manager is not None
+                        options = {"before_switch": before_switch} if before_switch is not None else {}
                         managed_result = dict(
-                            managed_manager.apply(runtime_document)
+                            managed_manager.apply(runtime_document, **options)
                         )
                         previous_managed_was_running = bool(
                             previous_managed_was_running
@@ -2031,7 +2074,7 @@ class CommandExecutor:
                         }
                         nvml_handoff_result = _transition_gpu_oc(
                             gpu_backend, affected, affected, bindings,
-                            config=self.config,
+                            config=self.config, force_reapply=True,
                         )
                         updated_devices = {**previous_gpu_devices, **nvml_handoff_devices}
                         _persist_gpu_oc_transition(
@@ -2080,12 +2123,14 @@ class CommandExecutor:
                                 reapply_plan.resolved,
                                 reapply_uuid_by_index,
                                 config=self.config,
+                                force_reapply=True,
                             )
                         standalone_gpu_reapply_deferred = sorted(
                             reapply_plan.deferred_devices
                         )
                     if flight_gpu_settings:
                         gpu_oc_result = {
+                            **managed_result.pop("gpu_oc", {}),
                             "vendor": "nvidia",
                             "source": "srbminer_cli",
                             "settings_count": len(flight_gpu_settings),
@@ -2316,7 +2361,7 @@ class CommandExecutor:
                                 config=self.config,
                             )
                             restored_devices = {
-                                **reset_plan.deferred_devices,
+                                **previous_gpu_devices,
                                 **reset_plan.resolved_devices,
                             }
                             restored_settings = [
@@ -2531,6 +2576,9 @@ class CommandExecutor:
                     transition_current,
                     transition_uuid_by_index,
                     config=self.config,
+                    force_reapply=str(command.payload["gpu_profile_id"]).startswith(
+                        "device-oc-reapply-"
+                    ),
                 )
                 _persist_gpu_oc_transition(
                     self.config, persisted_settings, persisted_devices,
@@ -2553,6 +2601,8 @@ class CommandExecutor:
                         command, miner_result, srb_reset=srb_reset, srb_error=srb_error
                     )
                 elif command.action == "restart_mining":
+                    if isinstance(manager, ManagedMinerManager):
+                        manager.gpu_backend_factory = self.gpu_backend_factory
                     method = manager.restart
                 else:
                     miner_result, srb_reset, srb_error, srb_metadata_error = (

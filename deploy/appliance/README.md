@@ -1,6 +1,6 @@
 # RigPilotOS image recipe
 
-This directory contains the Linux disk builder, its Ubuntu 24.04 amd64 filesystem overlay, first-boot enrollment, the NVIDIA runtime checks, and the console and memory verification tools. The image recipe identifies itself as 0.2.12. Build inputs are supplied separately.
+This directory contains the Linux disk builder, its Ubuntu 24.04 amd64 filesystem overlay, first-boot enrollment, the NVIDIA runtime checks, and the console and memory verification tools. The current recipe is **RigPilotOS 0.2.15**. Supply your own Linux Agent full archive and the build inputs below. This repository contains the recipe only.
 
 ## Inputs and build
 
@@ -27,7 +27,7 @@ Generate a one-time enrollment token on your controller. On the separate provisi
 
 ## 中文说明
 
-这里提供 Ubuntu 24.04 amd64 镜像的 Linux 构建配方、首次接入服务、NVIDIA 守护配置和验收工具。镜像、NVIDIA 安装程序、Ubuntu 安装包和部署身份需由构建者自行准备。
+这里提供 RigPilotOS 0.2.15（Ubuntu 24.04 amd64）镜像的 Linux 构建配方、首次接入服务、NVIDIA 守护配置和验收工具。镜像、NVIDIA 安装程序、Ubuntu 安装包和部署身份需由构建者自行准备。
 
 构建前在仓库根目录运行 `sh scripts/prepare-unix-modes.sh`，恢复构建器和镜像启动脚本的执行权限。
 

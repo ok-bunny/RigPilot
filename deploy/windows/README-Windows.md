@@ -1,10 +1,17 @@
-# RigPilot Agent Windows 便携版
+# RigPilot Agent Windows 版
 
-当前正式 Windows x64 发布物只有
-`RigPilotAgent-X.Y.Z-Windows-x64-Portable.zip`。旧 Inno Setup 图形安装器已经停用，
-项目不再包含其 `.iss` 或构建脚本。
+Windows x64 支持两种接入方式。想用中文窗口完成首次注册，可以从已验收的全量 ZIP 构建注册应用。需要安装脚本或控制端在线更新时，使用 `RigPilotAgent-X.Y.Z-Windows-x64-Portable.zip`。仓库提供源码及构建工具，未附带预编译的安装包。
 
-## 新设备接入
+## 使用注册应用接入
+
+1. 在自己的控制端生成一次性注册码。若要让新机器接替已有设备，改为在原设备上生成继承码。
+2. 在目标电脑上打开自行构建并核验过的 `RigPilotAgent-X.Y.Z-Windows-x64-Setup.exe`，确认管理员权限提示。
+3. 输入自己的 HTTPS 控制端地址和设备名称，选择「注册新设备」或「继承已有设备」，粘贴相应的一次性码，确认后安装。公开版没有预填的控制端地址。
+4. 在控制端检查设备的名称、在线状态及最近心跳。安装会启用开机自启。继承会轮换原设备凭据，请重新核对飞行表、驱动和设备参数。
+
+若已完成注册但安装中断，在同一机器重新打开原注册应用，选择「继续安装」。保留本机安装目录和已保存的身份信息。
+
+## 使用便携 ZIP 接入
 
 1. 在控制端准备接入码：新设备用一次性注册码；全新目标机器继承已有设备身份时，
    为原设备生成一次性设备继承码。
@@ -68,6 +75,19 @@ ZIP 内全部文件、校验 manifest，并在项目 `outputs` 写出 ZIP 与 `.
 此入口只处理 Windows 本地产物，无需 WSL；Linux 全量/在线包在 Ubuntu 构建环境中执行
 `bash deploy/build-all-releases.sh` 生成。两个入口默认只构建和校验，不部署到控制端或设备。
 
+### 从全量 ZIP 构建注册应用
+
+在装有 .NET Framework 4.8 和 Windows PowerShell 5.1 的 Windows x64 构建机上，从仓库根目录执行。将版本改为全量包的实际版本，并输入构建时独立记录的 ZIP SHA-256。
+
+```powershell
+$version = '0.8.65'
+$full = ".\outputs\RigPilotAgent-$version-Windows-x64-Portable.zip"
+$pin = Read-Host 'SHA-256 of the verified full ZIP'
+.\deploy\windows\build-registration-app.ps1 -Package $full -ExpectedSha256 $pin -OutputDirectory .\outputs -Python (Get-Command python.exe).Source
+```
+
+构建器先检查 ZIP 的哈希和内容，再编译 x64 WinForms 应用，读回并验证其中的完整 ZIP。成功后会在输出目录写入 EXE 和相应的 `.sha256` 文件。脚本不会对 EXE 进行代码签名。上传到控制端的 Windows 在线更新文件仍为完整 ZIP。
+
 ## 经典源码或独立 EXE 计划任务
 
 `deploy\install-agent-task.ps1` 和 `deploy\uninstall-agent-task.ps1` 是独立的经典
@@ -117,7 +137,7 @@ HiveOS 移除一并删除）；Linux 类由 Linux
 测试通过后还必须校验冻结 EXE 的新设备注册与设备继承、本地再次心跳、AMD64
 PE 类型及版本，再回读 ZIP 清单与逐文件 SHA-256 并写出外层 `.sha256`。
 `-SkipTests`、`-SkipSmokeTest` 仅供本地诊断；使用它们的结果不能作为发布验收。
-本轮目标仅是 Windows Agent 便携 ZIP，不以 Windows 控制端或全仓测试结果替代上述门禁。
+注册应用复用上述完整 ZIP。发布注册应用前，在隔离的 Windows 设备上验证新注册、继承、安装中断后的继续安装和开机后的心跳。
 
 Windows ARM64 主机需使用 **x64 Python** 和 .NET 8 SDK；构建器检查 `win-amd64`
 解释器目标及最终 EXE 的 AMD64 PE 机器类型。64 位 ARM Python 不满足 x64 打包要求。
