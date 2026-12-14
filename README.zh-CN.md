@@ -1,27 +1,68 @@
-# RigPilot
+<p align="center"><img src="server/static/favicon.svg" width="68" height="68" alt=""></p>
 
-[English](README.md) · [入门教程](docs/getting-started.zh-CN.md)
+<h1 align="center">RigPilot</h1>
 
-RigPilot 是面向 Windows 和 Ubuntu 矿机的自托管管理平台。每台设备上的 Agent 主动连接你自己的控制端，将设备状态和算力汇总到同一个看板。第一次使用时，可以只接入一台机器，确认心跳和硬件信息，再决定是否配置挖矿软件。
+<p align="center"><strong>面向 Windows 和 Ubuntu 矿机的自托管监控与管理平台</strong></p>
+<p align="center">
+  <a href="README.md">English</a> ·
+  <a href="docs/getting-started.zh-CN.md">中文入门教程</a> ·
+  <a href="docs/getting-started.md">Quick start</a> ·
+  <a href="agent/README.md">Agent 使用说明</a>
+</p>
 
-| 在控制台中 | 可以做什么 |
+全场算力下降时，可以先从总览确定时间段，再打开单台设备，逐张核对显卡的算力、功耗和温度。RigPilot 的控制端由你自己部署，每台矿机上的 Agent 主动连接控制端。用电脑或手机打开同一个控制台，就能看出哪些设备在线、哪些正在挖矿，以及最近一次心跳的时间。
+
+![设备总览，展示 24 小时算力趋势、能效排行和逐卡温度](docs/overview.png)
+
+*截图来自公开版界面，使用模拟设备和示例数据。图中读数仅用于说明功能，不能作为性能基准或超频建议。*
+
+## 从第一台设备开始
+
+可以在同一台电脑上运行控制端和 Agent，先验证心跳。准备 Git、Docker Compose v2 和 Python 3.12 即可。这个过程无需独立显卡、矿工软件、矿池或钱包。
+
+1. 克隆项目并进入目录。
+
+   ```sh
+   git clone https://github.com/ok-bunny/RigPilot.git
+   cd RigPilot
+   ```
+
+2. 将 [`.env.example`](.env.example) 复制为新的 `.env`，首次启动前设置独立的管理员密码 `RIGPILOT_ADMIN_PASSWORD`。
+3. 执行 `docker compose up -d --build`，打开[本机控制台](http://127.0.0.1:8080/)。登录后点击 **接入设备**。
+
+**[继续阅读 Ubuntu 和 Windows 接入教程 →](docs/getting-started.zh-CN.md)** 教程提供 Bash 和 PowerShell 命令，覆盖 Agent 配置、一次性注册码、首次心跳和跨设备 HTTPS 接入。示例使用试运行模式，仍会在自己的控制端创建真实设备身份。
+
+## 从全场趋势看单卡表现
+
+在 **总览** 切换 1、6 或 24 小时区间，对照最近采样、均值、最低值和最高值。比较设备能效时，先选定相同的币种和算法。GPU 功耗只统计已上报的显卡，不包含主机其他部件。
+
+| 设备列表 | 单机详情 | 单卡 OC 设置 |
+| :---: | :---: | :---: |
+| [![按挖矿状态筛选的手机设备卡片](docs/mobile-fleet.png)](docs/mobile-fleet.png) | [![设备算力图在显卡监控上方](docs/mobile-rig.png)](docs/mobile-rig.png) | [![已保存参数、待提交值和高亮的修改项](docs/mobile-oc.png)](docs/mobile-oc.png) |
+| 按挖矿状态筛选，也可切换完整表格。 | 先看 24 小时曲线，再逐张检查显卡。 | 对照已保存值和待提交值，核对变化后再决定是否应用。 |
+
+打开 **设备 → 显卡**，在[桌面详情页](docs/rig-details.png)同时查看逐卡算力、能效、温度、功耗和风扇转速。缺少有效读数时会显示缺报状态。单卡调节能力取决于 NVIDIA 硬件、驱动、Agent 本地配置和账号权限。
+
+## 管理飞行表与工作量
+
+一份 **飞行表** 把币种、算法、矿工软件版本、公开收款地址和矿池组合起来。应用前可以逐项核对，并查看已有多少台设备使用。修改矿池库里的记录不会自动改写现有飞行表。编辑正在使用的飞行表时，运行参数可能同步到关联设备。
+
+![三份飞行表，分别列出矿工软件、钱包、矿池和使用设备数](docs/flight-sheets.png)
+
+<details>
+<summary><strong>展开查看按设备或归属人统计工作量</strong></summary>
+
+在 **工作量** 里选择时段和币种权重，查看原始积分、折算占比及分配金额。系统根据已上报的采样和手动填写的金额进行估算，实际结算以矿池为准。
+
+![工作量汇总、设备占比和分配明细](docs/workload.png)
+</details>
+
+## 组件与部署
+
+| 组件 | 用途与文档 |
 | --- | --- |
-| 设备 | 看设备最后何时在线，检查 CPU 和内存，并查看硬件和驱动能够上报的 GPU 指标。 |
-| 挖矿配置 | 查看上报的算力和工作量。把矿工软件、版本、矿池和公开收款地址组合成一份飞行表，应用到选定设备。 |
-| 接入与权限 | 使用短时有效的一次性注册码接入设备，按查看者、操作员或管理员分配权限，并查看活动记录。 |
+| [控制端 0.8.62](server/__init__.py) | FastAPI、SQLite 和浏览器界面。[Compose 配置](docker-compose.yml)默认仅监听本机回环地址，状态保存在命名数据卷中。 |
+| [Agent 0.8.65](agent/version.py) | 主动注册、采集硬件信息并上报心跳。可[从源码运行](agent/README.md)，也可查看 [Windows 注册应用及便携包](deploy/windows/README-Windows.md) 和 [Ubuntu 打包指南](deploy/linux/README.md)。 |
+| [RigPilotOS 0.2.15](deploy/appliance/README.md) | 可选的 Ubuntu 24.04 amd64 有线镜像配方。构建指南列出了所需材料和目标磁盘注意事项。 |
 
-## 从一台设备开始
-
-在自己管理的主机上用 Docker Compose 启动控制端，再在同一台主机运行源码版 Agent。也可以让另一台设备通过 HTTPS 接入。教程提供 Ubuntu Bash 和 Windows PowerShell 命令，以及每一步应当看到的结果。
-
-[阅读入门教程](docs/getting-started.zh-CN.md)
-
-## 源码目录
-
-| 目录 | 内容 |
-| --- | --- |
-| [`server/`](server/) | FastAPI 控制端、SQLite 存储、浏览器界面和共用的矿工软件定义。 |
-| [`agent/`](agent/) | 适用于 Windows 和 Ubuntu 的 Python Agent、硬件采集与心跳客户端。 |
-| [`docs/`](docs/) | [中文教程](docs/getting-started.zh-CN.md)和[英文教程](docs/getting-started.md)。 |
-
-当前源码版本见[控制端](server/__init__.py)和 [Agent](agent/version.py) 的版本文件。
+本仓库提供源码和构建说明。请自行配置控制端地址、注册码和矿工软件包。设备身份文件、密码、私钥与助记词应保存在自己的受控环境中。日常巡检可使用只读账号，按实际职责授予运维或管理员权限。
