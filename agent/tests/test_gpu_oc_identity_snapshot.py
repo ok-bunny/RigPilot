@@ -125,6 +125,32 @@ def assert_readonly_and_closed(library):
     ]
 
 
+@pytest.mark.parametrize("addresses", [
+    [b"00000000:01:00.0", b"0000:02:00.0", b"00000001:01:00.0"],
+    [b"00000000:01:00.0", b"0000:01:00.0", b"0000:02:00.0"],
+    [b"00000000:01:00.0", b"02:00.0", b"0000:03:00.0"],
+])
+def test_identity_snapshot_translates_only_complete_unique_pci_addresses(addresses):
+    library = TypedNameLibrary()
+
+    def read_pci(handle, pointer):
+        assert ctypes.sizeof(pointer._obj) == 68
+        pointer._obj.bus_id = addresses[handle.value - 0x1000]
+        return 0
+
+    library.nvmlDeviceGetPciInfo_v3 = FakeFunction(read_pci)
+    backend = NvmlGpuOcBackend(library)
+    if addresses[1] == b"0000:02:00.0":
+        snapshot = backend.enumerate_device_identities(include_pci=True)
+        assert [row["pci_bus_id"] for row in snapshot.values()] == [
+            "0000:01:00.0", "0000:02:00.0", "0001:01:00.0",
+        ]
+    else:
+        with pytest.raises(GpuOcError, match="PCI address"):
+            backend.enumerate_device_identities(include_pci=True)
+    assert_readonly_and_closed(library)
+
+
 def test_identity_snapshot_get_name_uses_official_pointer_binding_and_complete_reads():
     library = TypedNameLibrary()
     backend = NvmlGpuOcBackend(library)

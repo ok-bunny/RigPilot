@@ -201,8 +201,10 @@ def test_recovery_state_write_failure_never_replays_hardware(tmp_path, monkeypat
     assert len(backend.calls) == 1
 
 
-@pytest.mark.parametrize("stop", [False, True])
-def test_successful_hardware_then_persistence_failure_has_no_inverse_write(tmp_path, monkeypatch, stop):
+@pytest.mark.parametrize("stop,incremental", [(False, False), (False, True), (True, False)])
+def test_successful_hardware_then_persistence_failure_has_no_inverse_write(
+    tmp_path, monkeypatch, stop, incremental,
+):
     cfg = config(tmp_path)
     save_owned(cfg, {TARGET: {"index": 0, CORE: 300}})
     before = gpu_oc_state_path(cfg).read_bytes()
@@ -212,7 +214,10 @@ def test_successful_hardware_then_persistence_failure_has_no_inverse_write(tmp_p
             self.calls.append(copy.deepcopy((previous, current)))
             return {
                 "vendor": "nvidia", "write_attempted": True,
-                "reset": [{"index": row["index"], "reset": list(set(row) & commands._GPU_OC_RECOVERY_FIELDS)} for row in previous],
+                "reset": [] if incremental else [
+                    {"index": row["index"], "reset": list(set(row) & commands._GPU_OC_RECOVERY_FIELDS)}
+                    for row in previous
+                ],
                 "operations": [{"index": row["index"], "applied": list(set(row) & commands._GPU_OC_RECOVERY_FIELDS)} for row in current],
             }
 
@@ -465,7 +470,7 @@ def test_real_backend_reset_required_receipt_crosses_command_state_boundary(tmp_
         assert library.writes == [] and gpu_oc_state_path(cfg).read_bytes() == before
     else:
         assert recovery["write_attempted"] is True
-        assert library.writes == [(0, CORE, 0), (0, CORE, 500), (0, CORE, 0)]
+        assert library.writes == [(0, CORE, 500), (0, CORE, 0)]
         assert library.hardware[0][CORE] == 0
         assert owned(cfg) == {OTHER: {"index": 2, CORE: 100}}
 

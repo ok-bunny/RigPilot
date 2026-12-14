@@ -621,7 +621,7 @@ def test_stale_rollback_receipt_is_consumed_when_controller_already_succeeded(
 def test_rollback_report_is_never_blocked_by_miner_resume_failure(
     tmp_path: Path,
 ):
-    # suzong-class failure: the device rolled back and is online, but a
+    # Failed update scenario: the device rolled back and is online, but a
     # permanently failing miner resume used to stop the rolled_back result
     # from ever reaching the controller, wedging the job for the full
     # activation-timeout window.  Reporting is now decoupled; the retained

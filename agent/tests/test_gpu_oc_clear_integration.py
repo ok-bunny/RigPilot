@@ -182,7 +182,7 @@ def test_numeric_zero_remains_owned_value_and_is_reapplied(rig, field):
     assert rig.state()["GPU-stable-0"][field] == 0
     rig.library.writes.clear()
     execute(rig, 0, rig.state()["GPU-stable-0"])
-    assert rig.library.writes.count((0, field, 0)) == 2  # owned reset + explicit apply
+    assert rig.library.writes.count((0, field, 0)) == 1  # explicit apply, no redundant reset
     assert rig.library.hardware[0] == target
 
 
