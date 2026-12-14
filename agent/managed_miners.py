@@ -51,6 +51,8 @@ from .fsutil import is_link_or_reparse as _link_or_reparse
 from .fsutil import normalized_path as _normalized_path
 from .state import _fsync_directory
 from .external_process import external_process_environment
+from .gpu_oc import GpuOcError, NvmlGpuOcBackend
+from .linux_gpu_telemetry import canonical_pci_id
 from .miner_runtime_handlers import (
     MinerRuntimePreparation,
     MinerRuntimePrepareContext,
@@ -172,6 +174,7 @@ MINING_CONFIG_FINGERPRINT_CAPABILITY = (
     "managed_mining.config_fingerprint.v1"
 )
 FLIGHT_RUNTIME_FINGERPRINT_FIELD = "runtime_fingerprint"
+SrbOcHandoff = Callable[[set[str]], None]
 
 
 def managed_package_id_matches_miner(package_id: object, miner_type: str) -> bool:
@@ -283,6 +286,14 @@ def _document_uses_srb_gpu_oc(
     if not (has_recorded_oc or policy_reset):
         return False
     return bool(_document_srb_gpu_roles(document))
+
+
+def _srb_model_rules(document: Mapping[str, Any]) -> bool:
+    oc = document.get("gpu_oc")
+    rules = oc.get("settings") if isinstance(oc, Mapping) else None
+    return isinstance(rules, list) and any(
+        isinstance(rule, Mapping) and "model_match" in rule for rule in rules
+    )
 
 
 def _srb_gpu_oc_reset_satisfied(result: Any) -> bool:
@@ -1796,8 +1807,8 @@ def _append_srb_gpu_oc(
             "managed SRBMiner GPU OC contains a GPU outside --gpu-id"
         )
     if not by_index:
-        # Model rules may all be for models absent from this rig.  The caller
-        # still emits --gpu-reset-oc, leaving every selected card at defaults.
+        # A model rule may match no GPU on this rig. Only a separate,
+        # explicit cleanup of the previous CLI profile may reset it.
         return gpu_indices
     control_sets = {frozenset(setting) - {"index"} for setting in by_index.values()}
     if len(control_sets) != 1:
@@ -1911,7 +1922,8 @@ def build_srbminer_argv(
     reset_srb_gpu_oc = document.get("_reset_srb_gpu_oc", False)
     if not isinstance(reset_srb_gpu_oc, bool):
         raise ManagedMinerError("managed SRBMiner reset flag is invalid")
-    if document.get("gpu_oc") is not None or reset_srb_gpu_oc:
+    oc = document.get("gpu_oc")
+    if reset_srb_gpu_oc or (isinstance(oc, Mapping) and oc.get("settings")):
         argv.append("--gpu-reset-oc")
     gpu_indices = _append_srb_gpu_oc(
         argv, document, gpu_indices, gpu_algorithm_slots
@@ -2201,7 +2213,43 @@ def _prepare_srbminer_runtime(
     return MinerRuntimePreparation(
         argv=argv,
         gpu_mapping=gpu_mapping,
+        srb_oc_settings=(runtime_document.get("gpu_oc") or {}).get("settings"),
     )
+
+
+def _bind_srb_oc_targets(
+    settings: list[dict[str, Any]],
+    mapping: list[dict[str, Any]],
+    identities: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Translate miner IDs by a unique PCI function, never by index equality."""
+    by_pci: dict[str, tuple[str, int]] = {}
+    for gpu_uuid, gpu in identities.items():
+        address = canonical_pci_id(gpu.get("pci_bus_id"))
+        if address is None or address in by_pci:
+            raise ManagedMinerError("NVML GPU OC requires unique PCI addresses")
+        by_pci[address] = gpu_uuid, gpu["index"]
+    pci_by_miner: dict[int, str] = {}
+    for item in mapping:
+        if item.get("vendor") != "nvidia":
+            continue
+        address = canonical_pci_id(item.get("pci_bus_id"))
+        if address is None:
+            continue
+        if address in pci_by_miner.values() or item["miner_id"] in pci_by_miner:
+            raise ManagedMinerError("SRBMiner GPU OC discovery has ambiguous PCI identities")
+        pci_by_miner[item["miner_id"]] = address
+    result = []
+    for setting in settings:
+        miner_id = setting["index"]
+        address = pci_by_miner.get(miner_id)
+        if address is None or address not in by_pci:
+            raise ManagedMinerError(
+                f"SRBMiner GPU{miner_id} OC cannot be bound to an NVIDIA GPU by PCI address"
+            )
+        gpu_uuid, index = by_pci[address]
+        result.append({**setting, "index": index, "_expected_gpu_uuid": gpu_uuid})
+    return result
 
 
 def _prepare_pearlminer_runtime(
@@ -2602,6 +2650,7 @@ class ManagedMinerManager:
         cuda_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
         privilege_checker: Callable[[str], bool] = has_elevated_miner_privileges,
         enforce_startup_readiness: bool | None = None,
+        gpu_backend_factory: Callable[[], Any] = NvmlGpuOcBackend,
     ) -> None:
         self.config = config
         self._native_srb_base_config = config
@@ -2615,6 +2664,7 @@ class ManagedMinerManager:
         self.device_runner = device_runner
         self.cuda_runner = cuda_runner
         self.privilege_checker = privilege_checker
+        self.gpu_backend_factory = gpu_backend_factory
         self.enforce_startup_readiness = (
             popen_factory is subprocess.Popen
             and process_factory is psutil.Process
@@ -2694,6 +2744,7 @@ class ManagedMinerManager:
             cuda_runner=self.cuda_runner,
             privilege_checker=self.privilege_checker,
             enforce_startup_readiness=self.enforce_startup_readiness,
+            gpu_backend_factory=self.gpu_backend_factory,
         )
         manager._native_srb_base_config = self._native_srb_base_config
         manager._native_srb_role = role
@@ -5173,14 +5224,13 @@ class ManagedMinerManager:
 
         source = self._read_active_flight_sheet()
         runtime_document = copy.deepcopy(source)
-        if _document_uses_srb_gpu_oc(
+        if not _srb_model_rules(source) and _document_uses_srb_gpu_oc(
             source,
             local_oc_enabled=self.config.allow_gpu_oc,
             system_name=self.system_name,
         ):
-            # The private runtime flag is deliberately not written back to the
-            # saved flight.  Every start/restart is nevertheless idempotent:
-            # restore defaults first, then apply any declared SRBMiner OC.
+            # A model rule only needs a reset once discovery confirms a match.
+            # A restarted zero-match flight must leave device-owned OC alone.
             runtime_document["_reset_srb_gpu_oc"] = True
         result = dict(self.apply(runtime_document))
         result["restarted"] = True
@@ -6083,6 +6133,7 @@ class ManagedMinerManager:
         )
         argv = runtime_plan.argv
         gpu_mapping = runtime_plan.gpu_mapping
+        srb_targets = self._preflight_srb_oc(runtime_plan)
         config_path = runtime_plan.config_path
         process_executable = executable
         wsl_token: str | None = None
@@ -6110,6 +6161,7 @@ class ManagedMinerManager:
             "miner_type": miner_type,
             "api_port": api_port,
             "gpu_mapping": gpu_mapping,
+            "srb_oc_targets": srb_targets,
             "argv": argv,
             "executable": executable,
             "process_executable": process_executable,
@@ -6121,6 +6173,56 @@ class ManagedMinerManager:
             "config_path": config_path,
             **({"_native_srb_lease": native_srb_lease} if native_srb_lease is not None else {}),
         }
+
+    def _preflight_srb_oc(
+        self, plan: MinerRuntimePreparation,
+    ) -> list[dict[str, Any]] | None:
+        """Validate only the rows SRBMiner will receive, before any OC reset."""
+        settings = plan.srb_oc_settings
+        if not settings:
+            return settings
+        has_memory_lock = any("memory_clock_lock_mhz" in row for row in settings)
+        try:
+            backend = self.gpu_backend_factory()
+            identities = backend.enumerate_device_identities(include_pci=True)
+            targets = _bind_srb_oc_targets(settings, plan.gpu_mapping, identities)
+            if has_memory_lock:
+                backend.validate_memory_locks([
+                    row for row in targets if "memory_clock_lock_mhz" in row
+                ])
+            return targets
+        except (GpuOcError, OSError) as exc:
+            # Older CLI-only setups can lack NVML identity queries. Never
+            # claim an empty selection or silently bypass a requested lock.
+            if has_memory_lock or getattr(exc, "hardware_fault", False):
+                raise ManagedMinerError(f"SRBMiner OC preflight failed: {exc}") from exc
+            return None
+        except ManagedMinerError as exc:
+            raise ManagedMinerError(f"SRBMiner OC preflight failed: {exc}") from exc
+
+    def _report_srb_oc(self, result: dict[str, Any], plan: Mapping[str, Any]) -> None:
+        targets = plan.get("srb_oc_targets")
+        if targets is None:
+            return
+        report = {
+            "source": "srbminer_cli",
+            "resolved_gpu_uuids": [row["_expected_gpu_uuid"] for row in targets],
+        }
+        result["gpu_oc"] = report
+        if not targets:
+            return
+        try:
+            report["verification"] = self.gpu_backend_factory().verify_applied(
+                targets, strict=False,
+            )
+        except (OSError, RuntimeError) as exc:
+            # The process is already running. Keep its ownership receipt and
+            # report the failed observation without restarting or replaying OC.
+            report["verification_error"] = str(exc)[:256]
+            if isinstance(exc, GpuOcError):
+                report["hardware_fault"] = exc.hardware_fault
+                report["hardware_reset_required"] = exc.reset_required
+                report["nvml_codes"] = list(exc.nvml_codes)
 
     def _stop_newly_launched(
         self,
@@ -7091,7 +7193,17 @@ class ManagedMinerManager:
             return {"recovered": True, "reason": reason}
         return {"recovered": True, "reason": "secondary_rescheduled"}
 
-    def _apply_independent(self, document: Mapping[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _handoff_srb_oc(plan: Mapping[str, Any], before_switch: SrbOcHandoff | None) -> None:
+        if before_switch is not None:
+            targets = plan.get("srb_oc_targets")
+            if targets is None:
+                raise ManagedMinerError("cannot transfer device OC without confirmed GPU identities")
+            before_switch({row["_expected_gpu_uuid"] for row in targets})
+
+    def _apply_independent(
+        self, document: Mapping[str, Any], *, before_switch: SrbOcHandoff | None = None,
+    ) -> dict[str, Any]:
         runtime = self._runtime()
         primary_document = self._role_document(document, "primary")
         secondary_document = self._role_document(document, "secondary")
@@ -7108,10 +7220,14 @@ class ManagedMinerManager:
                 secondary_document,
                 disallowed_api_ports={int(primary_plan["api_port"])},
             )
-            return self._apply_independent_plans(
+            self._handoff_srb_oc(primary_plan, before_switch)
+            result = self._apply_independent_plans(
                 document, runtime, primary_document, secondary_document,
                 primary_manager, secondary_manager, primary_plan, secondary_plan,
             )
+            # Independent flights permit CLI OC on the primary GPU leg only.
+            self._report_srb_oc(result, primary_plan)
+            return result
         finally:
             primary_manager._release_native_srb_plan(primary_plan)
             secondary_manager._release_native_srb_plan(secondary_plan)
@@ -7312,26 +7428,35 @@ class ManagedMinerManager:
         return result
 
     @explicit_mining_intent
-    def apply(self, document: Mapping[str, Any]) -> dict[str, Any]:
+    def apply(
+        self, document: Mapping[str, Any], *, before_switch: SrbOcHandoff | None = None,
+    ) -> dict[str, Any]:
         """Keep package selection and launch atomic against old-cache cleanup."""
         # A new flight switch supersedes any pending delayed secondary start.
         cancel_deferred_secondary_start("apply", self._runtime())
+        options = {"before_switch": before_switch} if before_switch is not None else {}
         if self.config.miner_packages_dir is None:
-            return self._apply_unlocked(document)
+            return self._apply_unlocked(document, **options)
         from .miner_cache_cleanup import cache_operation_lock, MinerCacheCleanupError
         try:
             with cache_operation_lock(self.config.miner_packages_dir, wait_seconds=30.0):
-                return self._apply_unlocked(document)
+                return self._apply_unlocked(document, **options)
         except MinerCacheCleanupError as exc:
             raise ManagedMinerError("miner package cache is busy or unsafe") from exc
 
-    def _apply_unlocked(self, document: Mapping[str, Any]) -> dict[str, Any]:
+    def _apply_unlocked(
+        self, document: Mapping[str, Any], *, before_switch: SrbOcHandoff | None = None,
+    ) -> dict[str, Any]:
         if self._independent(document):
-            return self._apply_independent(document)
+            options = {"before_switch": before_switch} if before_switch is not None else {}
+            return self._apply_independent(document, **options)
 
         prepared = self._prepare_single(document)
         try:
-            return self._apply_prepared_unlocked(document, prepared)
+            self._handoff_srb_oc(prepared, before_switch)
+            result = self._apply_prepared_unlocked(document, prepared)
+            self._report_srb_oc(result, prepared)
+            return result
         finally:
             self._release_native_srb_plan(prepared)
 
