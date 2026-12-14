@@ -1050,6 +1050,186 @@ def _gpu_oc_replay_is_blocked(entry: dict[str, Any]) -> bool:
     )
 
 
+def _gpu_oc_retries(
+    agent: sqlite3.Row, desired: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Retain backoff only for the current UUID and desired generation."""
+    raw = _json(agent["gpu_oc_retry_json"], {})
+    if not isinstance(raw, dict):
+        return {}
+    retries = {}
+    for entry in desired:
+        uid = entry["gpu_uuid"]
+        retry = raw.get(uid)
+        if (
+            isinstance(retry, dict)
+            and retry.get("intent") == _gpu_oc_intent_marker(entry)
+            and type(retry.get("failures")) is int and 0 < retry["failures"] <= 7
+            and isinstance(retry.get("not_before"), str)
+            and _parse_time(retry["not_before"]) is not None
+        ):
+            retries[uid] = retry
+    return retries
+
+
+def _record_gpu_oc_retry(
+    retries: dict[str, dict[str, Any]], entry: dict[str, Any], finished_at: str,
+) -> None:
+    # Give an isolated transient failure one immediate retry. Further heartbeats,
+    # new mining launches and update recovery all honor the same durable deadline.
+    uid = entry["gpu_uuid"]
+    failures = min(7, retries.get(uid, {}).get("failures", 0) + 1)
+    delay = (0, 30, 60, 120, 240, 480, 900)[failures - 1]
+    retries[uid] = {
+        "intent": _gpu_oc_intent_marker(entry),
+        "failures": failures,
+        "not_before": (datetime.fromisoformat(finished_at) + timedelta(seconds=delay)).isoformat(),
+    }
+
+
+def _flight_oc_scope(rules: Any) -> dict[str, Any]:
+    """Summarize prior Agent rules without treating SRB IDs as NVML indices."""
+    if not isinstance(rules, list) or not rules:
+        return {}
+    if all(isinstance(rule, dict) and type(rule.get("index")) is int for rule in rules):
+        return {"miner_ids": [rule["index"] for rule in rules]}
+    return {"models": [
+        re.sub(r"[^a-z0-9]+", "", rule["model_match"].casefold())
+        for rule in rules if isinstance(rule, dict) and isinstance(rule.get("model_match"), str)
+    ]}
+
+
+def _legacy_srb_oc_uuids(
+    agent: sqlite3.Row, miner_ids: list[int], result: dict[str, Any],
+) -> list[str] | None:
+    """Older SRB receipts expose PCI addresses but no resolved UUIDs."""
+    managed = result.get("managed_miner", result)
+    if isinstance(managed, dict) and isinstance(managed.get("roles"), dict):
+        managed = managed["roles"].get("primary")
+    mapping = managed.get("gpu_mapping") if isinstance(managed, dict) else None
+    metrics = _json(agent["metrics_json"], {})
+    gpus = metrics.get("gpus") if isinstance(metrics, dict) else None
+    if not isinstance(mapping, list) or not isinstance(gpus, list):
+        return None
+
+    def pci_key(row: dict[str, Any]) -> str | None:
+        address = str(row.get("pci_bus_id") or "").strip().lower()
+        # NVML pads the PCI domain to eight digits, SRB uses four.
+        if re.fullmatch(r"[0-9a-f]{4,8}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]", address):
+            return address.lstrip("0")
+        return None
+
+    targets = []
+    for miner_id in miner_ids:
+        matches = [row for row in mapping if isinstance(row, dict) and
+                   type(row.get("miner_id")) is int and row["miner_id"] == miner_id]
+        if len(matches) != 1 or matches[0].get("vendor") != "nvidia":
+            return None
+        address = pci_key(matches[0])
+        cards = [g for g in gpus if isinstance(g, dict) and pci_key(g) == address]
+        if not address or len(cards) != 1 or cards[0].get("vendor") != "nvidia":
+            return None
+        uid = cards[0].get("uuid")
+        if not isinstance(uid, str) or not uid.startswith("GPU-") or uid in targets:
+            return None
+        targets.append(uid)
+    return targets
+
+
+def _current_flight_oc_scope(agent: sqlite3.Row) -> dict[str, Any]:
+    # Use the acknowledged launch, never a flight-sheet edit still waiting
+    # for dispatch. A fresh result can precede the next mining observation.
+    stored = _json(_optional_row_value(agent, "flight_gpu_oc_scope_json"), None)
+    if isinstance(stored, dict):
+        return stored
+    for key in ("inventory_json", "metrics_json"):
+        report = _json(_optional_row_value(agent, key), {})
+        mining = report.get("mining_status") if isinstance(report, dict) else None
+        if not isinstance(mining, dict):
+            continue
+        profiles = mining.get("gpu_oc_profiles")
+        if isinstance(profiles, list):
+            for profile in profiles:
+                if isinstance(profile, dict) and profile.get("source") == "srbminer_cli":
+                    scope = _flight_oc_scope(profile.get("settings"))
+                    if mining.get("state") == "stopped":
+                        scope["stopped"] = True
+                    return scope
+            return {}
+    return {}
+
+
+def _flight_oc_owned_uuids(agent: sqlite3.Row, *, automatic: bool = False) -> set[str]:
+    scope = _current_flight_oc_scope(agent)
+    if not scope or scope.get("stopped"):
+        return set()
+    if "uuids" in scope:
+        # An empty resolved list positively proves no match.
+        return set(scope["uuids"])
+    metrics = _json(_optional_row_value(agent, "metrics_json"), {})
+    gpus = metrics.get("gpus") if isinstance(metrics, dict) else None
+    if not isinstance(gpus, list):
+        return set()
+    # Unresolved legacy SRB IDs are not NVML indices. Suppress autonomous
+    # replay without falsely labelling every card as a verified CLI target.
+    unresolved = bool(scope.get("miner_ids"))
+    owned = set()
+    for gpu in gpus[:32]:
+        if not isinstance(gpu, dict) or not isinstance(gpu.get("uuid"), str):
+            continue
+        name = re.sub(r"[^a-z0-9]+", "", str(gpu.get("name") or "").casefold())
+        if (automatic and (unresolved or not name)) or any(
+            model in name for model in scope.get("models", [])
+        ):
+            owned.add(gpu["uuid"])
+    return owned
+
+
+def _require_device_oc_ownership(agent: sqlite3.Row, uuids: set[str]) -> None:
+    if uuids.intersection(_flight_oc_owned_uuids(agent)):
+        raise HTTPException(
+            409, "当前飞行表正在管理所选显卡的 OC，请先移除对应飞行表 OC 规则并重新应用",
+        )
+
+
+def _record_flight_oc_scope(
+    db: sqlite3.Connection, agent_id: str, action: str, payload: dict[str, Any],
+    result: dict[str, Any],
+) -> None:
+    agent = db.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
+    if action == "apply_flight_sheet":
+        profile = payload.get("gpu_oc")
+        scope = _flight_oc_scope(profile.get("settings") if isinstance(profile, dict) else None)
+    elif action == "remove_flight_sheet":
+        scope = {}
+    else:
+        scope = _current_flight_oc_scope(agent)
+        if action == "restart_mining":
+            scope.pop("stopped", None)
+            if "models" in scope or "miner_ids" in scope:
+                scope.pop("uuids", None)
+        else:
+            scope["stopped"] = True
+    if action in {"apply_flight_sheet", "restart_mining"}:
+        oc = result.get("gpu_oc")
+        if isinstance(oc, dict) and oc.get("source") == "srbminer_cli":
+            resolved = oc.get("resolved_gpu_uuids")
+            if (
+                isinstance(resolved, list) and len(resolved) <= 32
+                and all(isinstance(uid, str) and uid.startswith("GPU-") and
+                        4 < len(uid) <= 128 and uid.isprintable() and not any(c.isspace() for c in uid)
+                        for uid in resolved)
+                and len(set(resolved)) == len(resolved)
+            ):
+                scope["uuids"] = resolved
+        if "uuids" not in scope and scope.get("miner_ids"):
+            mapped = _legacy_srb_oc_uuids(agent, scope["miner_ids"], result)
+            if mapped is not None:
+                scope["uuids"] = mapped
+    db.execute("UPDATE agents SET flight_gpu_oc_scope_json=? WHERE id=?",
+               (json.dumps(scope, separators=(",", ":")), agent_id))
+
+
 def _gpu_oc_command_matches_intent(payload: Any, entry: dict[str, Any]) -> bool:
     if (
         not isinstance(payload, dict) or payload.get("vendor") != "nvidia"
@@ -1766,6 +1946,47 @@ def _dispatchable_miner_commands(rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
     # that record, but never resend an unsupported apply payload to an Agent.
     return [row for row in rows if row["action"] != "apply_flight_sheet"
             or not _flight_payload_has_unsupported_miner(_json(row["payload_json"], {}))]
+
+
+def _dispatchable_gpu_oc_commands(
+    db: sqlite3.Connection, agent: sqlite3.Row, rows: list[sqlite3.Row],
+) -> list[sqlite3.Row]:
+    """Recheck ownership for pre-upgrade queue entries and redeliveries."""
+    if not any(row["action"] == "apply_gpu_profile" for row in rows):
+        return rows
+    owned = _flight_oc_owned_uuids(agent)
+    withheld = _flight_oc_owned_uuids(agent, automatic=True)
+    desired = _desired_gpu_oc_entries(agent["desired_gpu_oc_json"])
+    by_uuid = {entry["gpu_uuid"]: entry for entry in desired}
+    permitted = []
+    for row in rows:
+        if row["action"] != "apply_gpu_profile":
+            permitted.append(row)
+            continue
+        payload = _json(row["payload_json"], {})
+        uid = payload.get("expected_gpu_uuid") if isinstance(payload, dict) else None
+        if not isinstance(uid, str):
+            # An old unbound profile can reset fields even on cards it omits.
+            conflict = bool(withheld)
+        elif str(payload.get("gpu_profile_id", "")).startswith("device-oc-reapply-"):
+            entry = by_uuid.get(uid)
+            conflict = (
+                uid in withheld or entry is None or _gpu_oc_replay_is_blocked(entry)
+                or not _gpu_oc_command_matches_intent(payload, entry)
+            )
+        else:
+            conflict = uid in owned
+        if not conflict:
+            permitted.append(row)
+            continue
+        # A previously dispatched action may be running. Do not resend it or
+        # discard its eventual receipt by pretending it could still be revoked.
+        db.execute(
+            """UPDATE commands SET status='cancelled', finished_at=?, error=?
+               WHERE id=? AND status='queued'""",
+            (utcnow(), "GPU OC ownership or saved intent changed before dispatch", row["id"]),
+        )
+    return permitted
 
 
 def _redact_command_secrets(value: Any, *, key: str | None = None) -> Any:
@@ -3615,6 +3836,7 @@ def _serialize_agent(row: sqlite3.Row, settings: Settings) -> dict[str, Any]:
         "desired_gpu_oc": _desired_gpu_oc_entries(
             _optional_row_value(row, "desired_gpu_oc_json", "[]")
         ),
+        "flight_gpu_oc_uuids": sorted(_flight_oc_owned_uuids(row)),
         "mining_autostart_enabled": bool(
             _optional_row_value(row, "mining_autostart_enabled", 0)
         ),
@@ -7040,6 +7262,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 entry["intent_id"] = _gpu_oc_intent_marker(entry)["intent_id"]
                 changed = True
         blocked = {entry["gpu_uuid"] for entry in desired if _gpu_oc_replay_is_blocked(entry)}
+        if desired:
+            blocked.update(_flight_oc_owned_uuids(agent, automatic=True))
         pending_before = set(_desired_gpu_oc_pending_uuids(agent["desired_gpu_oc_pending_json"]))
         pending = pending_before - blocked
         if changed or pending != pending_before:
@@ -7073,9 +7297,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         A flight-sheet apply and a managed-miner restart both start the miner
         themselves.  Waiting for their successful result ensures a failed
-        launch never leaves an unrelated OC command behind, while making the
-        controller-owned per-card values the final settings when a flight also
-        declares SRBMiner CLI OC.
+        launch never leaves an unrelated OC command behind. Flight-owned
+        cards keep their saved device profiles for the next handoff.
         """
 
         agent = reconcile_gpu_oc_replay_blocks(db, agent_id=agent_id)
@@ -7087,6 +7310,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not desired or not _agent_version_at_least(agent["agent_version"], (0, 6, 16)):
             return []
         desired_uuids = {entry["gpu_uuid"] for entry in desired if not _gpu_oc_replay_is_blocked(entry)}
+        desired_uuids -= _flight_oc_owned_uuids(agent, automatic=True)
         target_uuids = (
             desired_uuids
             if only_gpu_uuids is None
@@ -7146,8 +7370,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         skipped: list[dict[str, Any]] = []
         used_current_indices: set[int] = set()
         synchronized_desired: list[dict[str, Any]] = []
+        retries = _gpu_oc_retries(agent, desired)
+        now = datetime.now(timezone.utc)
         for entry in desired:
             targeted = entry["gpu_uuid"] in target_uuids
+            retry = retries.get(entry["gpu_uuid"])
+            if retry and _parse_time(retry["not_before"]) > now:
+                # Preserve the pending flag even when only some cards are due.
+                targeted = False
             matches = reported_by_uuid.get(str(entry["gpu_uuid"]), [])
             if len(matches) != 1:
                 if targeted:
@@ -7431,6 +7661,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     and _active_agent_flight_sheet_id(agent, settings) == context["flight_sheet_id"]
                 ):
                     targets = owned_uuids if context["state"] == "pending" else {entry["gpu_uuid"] for entry in desired}
+                    targets -= _flight_oc_owned_uuids(agent, automatic=True)
                     if context["state"] == "waiting":
                         context["state"] = "pending"
                         context["gpu_uuids"] = sorted(targets)
@@ -9674,7 +9905,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                agent_version=?, inventory_json='{}', metrics_json='{}',
                                capabilities_json='[]', last_ip=NULL, public_ip=NULL,
                                local_ip_addresses_json='[]', last_seen=NULL,
-                               mining_autostart_last_boot_time=NULL
+                               mining_autostart_last_boot_time=NULL,
+                               flight_gpu_oc_scope_json=NULL, gpu_oc_retry_json='{}'
                            WHERE id=? AND disabled_at IS NULL""",
                         (
                             proposed_secret_hash,
@@ -10337,6 +10569,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "SELECT * FROM agents WHERE id=?", (agent["id"],)
             ).fetchone()
             commands = unsupported_restart_filter(db, current_dispatch_agent, _dispatchable_miner_commands(commands))
+            commands = _dispatchable_gpu_oc_commands(db, current_dispatch_agent, commands)
             if commands:
                 ids = [row["id"] for row in commands]
                 placeholders = ",".join("?" for _ in ids)
@@ -10981,11 +11214,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ).fetchone() is not None
                 applied_gpu_uuid = command_payload["expected_gpu_uuid"]
                 latest_agent = db.execute(
-                    "SELECT desired_gpu_oc_json, desired_gpu_oc_pending_json FROM agents WHERE id=?",
+                    "SELECT desired_gpu_oc_json, desired_gpu_oc_pending_json, gpu_oc_retry_json FROM agents WHERE id=?",
                     (agent["id"],),
                 ).fetchone()
                 desired = _desired_gpu_oc_entries(latest_agent["desired_gpu_oc_json"] if latest_agent else "[]")
                 desired_by_uuid = {entry["gpu_uuid"]: entry for entry in desired}
+                retries = _gpu_oc_retries(latest_agent, desired)
                 current_entry = desired_by_uuid.get(applied_gpu_uuid)
                 pending_uuids = set(_desired_gpu_oc_pending_uuids(
                     latest_agent["desired_gpu_oc_pending_json"] if latest_agent else "[]"
@@ -11010,12 +11244,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         if stored_status == "failed" and not _gpu_oc_replay_is_blocked(current_entry):
                             if command_payload["mode"] == "replace_one":
                                 pending_uuids.add(applied_gpu_uuid)
+                                _record_gpu_oc_retry(retries, current_entry, finished_at)
                         else:
                             pending_uuids.discard(applied_gpu_uuid)
+                            retries.pop(applied_gpu_uuid, None)
                 pending_uuids -= {entry["gpu_uuid"] for entry in desired if _gpu_oc_replay_is_blocked(entry)}
                 db.execute(
-                    "UPDATE agents SET desired_gpu_oc_json=?, desired_gpu_oc_pending_json=? WHERE id=?",
-                    (json.dumps(desired, separators=(",", ":"), ensure_ascii=False), json.dumps(sorted(pending_uuids)), agent["id"]),
+                    "UPDATE agents SET desired_gpu_oc_json=?, desired_gpu_oc_pending_json=?, gpu_oc_retry_json=? WHERE id=?",
+                    (json.dumps(desired, separators=(",", ":"), ensure_ascii=False),
+                     json.dumps(sorted(pending_uuids)), json.dumps(retries, separators=(",", ":")), agent["id"]),
                 )
             if command["action"] == "apply_flight_sheet":
                 refresh_error = (
@@ -11124,6 +11361,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     },
                 )
             desired_gpu_oc_commands: list[dict[str, Any]] = []
+            if stored_status == "succeeded" and command["action"] in {
+                "apply_flight_sheet", "restart_mining", "stop_mining",
+                "remove_flight_sheet", "reboot", "shutdown",
+            }:
+                _record_flight_oc_scope(db, agent["id"], command["action"], command_payload, body.result)
             if stored_status == "succeeded" and command["action"] in {
                 "stop_mining",
                 "remove_flight_sheet",
@@ -15206,6 +15448,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "The selected GPU did not confirm NVML support for: "
                 + ", ".join(unsupported_fields),
             )
+        memory_lock = setting.get("memory_clock_lock_mhz")
+        clocks = matched_gpu.get("supported_memory_clocks_mhz")
+        if (
+            memory_lock is not None and isinstance(clocks, list) and 0 < len(clocks) <= 256
+            and all(type(value) is int and 100 <= value <= 20000 for value in clocks)
+            and len(set(clocks)) == len(clocks) and memory_lock not in clocks
+        ):
+            raise HTTPException(
+                409, f"GPU {matched_gpu['index']} 不支持显存锁频 {memory_lock} MHz，请选择该卡上报的档位",
+            )
         if "power_limit_w" in requested_fields and setting["power_limit_w"] is not None:
             minimum = matched_gpu.get("power_min_limit_w")
             maximum = matched_gpu.get("power_max_limit_w")
@@ -15347,6 +15599,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if str(candidate.get("uuid") or "").strip()
         }
         selected_uuids = {gpu_uuid for gpu_uuid, _, _ in targets}
+        _require_device_oc_ownership(agent, selected_uuids)
         apply_now = (_active_agent_flight_sheet_id(agent, settings) is not None
                      or any(value is None for _, _, requested in targets for key, value in requested.items() if key != "index"))
         reset_uuids: set[str] = set()
@@ -15436,13 +15689,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         db.execute(
             """UPDATE agents
-               SET desired_gpu_oc_json=?, desired_gpu_oc_pending_json=?
+               SET desired_gpu_oc_json=?, desired_gpu_oc_pending_json=?, gpu_oc_retry_json=?
                WHERE id=?""",
             (
                 json.dumps(
                     updated_desired, separators=(",", ":"), ensure_ascii=False
                 ),
                 json.dumps(sorted(pending_after), separators=(",", ":")),
+                json.dumps(_gpu_oc_retries(agent, updated_desired), separators=(",", ":")),
                 agent["id"],
             ),
         )
@@ -15577,6 +15831,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 targets.append((gpu_uuid, matched_gpu, selected))
             # Keep desired state until each Agent-confirmed reset succeeds.
             _ensure_agent_gpu_oc_idle(db, agent_id)
+            _require_device_oc_ownership(agent, set(body.gpu_uuids))
             commands: list[dict[str, Any]] = []
             for gpu_uuid, matched_gpu, selected in targets:
                 gpu_index = int(matched_gpu["index"])
@@ -15702,6 +15957,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # A single-card reset supersedes its own queued profile. Queued
             # resets for other cards may coexist until the next heartbeat.
             _ensure_agent_gpu_oc_idle(db, agent_id, allow_queued_gpu_profiles=True)
+            if not forget_without_reset:
+                _require_device_oc_ownership(agent, {gpu_uuid})
             cancel_queued_gpu_oc_commands(
                 db,
                 agent_id=agent_id,

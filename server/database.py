@@ -108,6 +108,8 @@ CREATE TABLE IF NOT EXISTS agents (
     capabilities_json TEXT NOT NULL DEFAULT '[]',
     desired_gpu_oc_json TEXT NOT NULL DEFAULT '[]',
     desired_gpu_oc_pending_json TEXT NOT NULL DEFAULT '[]',
+    gpu_oc_retry_json TEXT NOT NULL DEFAULT '{}',
+    flight_gpu_oc_scope_json TEXT,
     gpu_oc_migration_marker_json TEXT NOT NULL DEFAULT '{}',
     mining_autostart_enabled INTEGER NOT NULL DEFAULT 0
         CHECK(mining_autostart_enabled IN (0,1)),
@@ -680,6 +682,12 @@ class Database:
                 "ALTER TABLE agents ADD COLUMN desired_gpu_oc_pending_json "
                 "TEXT NOT NULL DEFAULT '[]'"
             )
+        if "gpu_oc_retry_json" not in columns:
+            db.execute("ALTER TABLE agents ADD COLUMN gpu_oc_retry_json TEXT NOT NULL DEFAULT '{}'")
+        if "flight_gpu_oc_scope_json" not in columns:
+            # NULL means no launch receipt since migration. Use the Agent's
+            # declared active flight rules until a successful launch binds them.
+            db.execute("ALTER TABLE agents ADD COLUMN flight_gpu_oc_scope_json TEXT")
         if "gpu_oc_migration_marker_json" not in columns:
             # A successful legacy-state adoption is a permanent tombstone:
             # deleting the controller-owned desired OC later must never make
