@@ -79,6 +79,10 @@ The version command should print `RigPilot Agent` and a version number. Paste th
 
 ## 3. Enroll and send one heartbeat
 
+<p align="center"><img src="enroll.png" width="280" alt="Enrollment dialog with new-device mode, a display name and code lifetime"></p>
+
+The screenshot shows the default name. Replace it with `demo-rig` before generating the code.
+
 1. On the dashboard, select **接入设备** (Enroll device). In the first-login wizard you can also select **设备接入 → 打开设备接入**.
 2. Select **接入新设备** (New device), enter `demo-rig` as the display name, select the validity period and click **生成注册码** (Generate code). Copy the code while the dialog is open. It is shown once.
 3. In the Agent terminal, use the commands for your OS. Paste the code at the hidden prompt and press Enter. Registration creates a device identity even in dry-run mode.
@@ -119,6 +123,14 @@ Run the Agent again, without the code or the `--once` flag. It stays in the fore
 
 Watch **状态/最后在线时间** (Status / last seen) in the device list across successive heartbeats. CPU and memory readings appear as the Agent collects them. Hashrate requires a running miner that reports statistics. Press Ctrl+C to stop the Agent. To stop the controller, run `docker compose down` on its host. The named data volume keeps the database and controller secret for the next `docker compose up -d`.
 
+### Read the first reports
+
+Open **设备** (Devices). First check the last heartbeat. The mining filter answers a separate question. A device can be online and idle, which is normal during this walkthrough.
+
+- **全部 / 挖矿 / 不挖矿** show all rigs, mining rigs or rigs without confirmed mining. Check the status on each row to distinguish an offline rig from an idle one.
+- On a phone, **表格** switches to the full table and **卡片** switches back. Tap a rig's name to open its details.
+- For a rig reporting GPUs, open **显卡**. The [24-hour chart and GPU monitor](rig-details.png) show the selected rig's data. A newly enrolled rig may have no samples yet. GPU power excludes the rest of the host.
+
 ## Optional first flight sheet
 
 Once the heartbeat is stable, you can prepare mining settings in the dashboard. Creating a **new** flight sheet lets you review its choices before assigning any devices.
@@ -126,6 +138,8 @@ Once the heartbeat is stable, you can prepare mining settings in the dashboard. 
 1. In **钱包 → 添加钱包** (Wallets → Add wallet), choose a coin and enter its public payout address. Keep signing keys and recovery phrases in your wallet.
 2. In **矿池 → 添加矿池** (Pools → Add pool), enter your pool's published endpoint, port and any required connection parameters for that coin.
 3. In **飞行表 → 新建飞行表** (Flight sheets → New), give the sheet a name. Pick a miner and compatible version, select the wallet and saved pool, review the algorithm, and click **保存飞行表** (Save). Verify the new entry in the list. The pool details are copied into the sheet at selection time.
+
+![A saved flight sheet lists the coin, miner, public address, pool and assigned rig count](flight-sheets.png)
 
 This completes the configuration exercise. Applying the sheet is a separate device action that requires a suitably configured Agent. Later edits to an assigned sheet's runtime settings can synchronize to rigs already using it.
 
