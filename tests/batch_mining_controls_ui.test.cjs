@@ -7,6 +7,42 @@ const source = readStatic();
 const html = readStatic('index.html');
 const fn = functionLoader(source);
 
+test('device filters separate running miners from unconfirmed devices and combine with search', () => {
+  assert.deepEqual([...html.matchAll(/data-filter="([^"]+)"[^>]*>([^<]+)</g)].map(m => m.slice(1)),
+    [['all', '全部'], ['mining', '挖矿'], ['not-mining', '不挖矿']]);
+  const now = new Date().toISOString();
+  const running = {configured: true, state: 'running', checked_at: now, process_verified: true};
+  const rig = (name, status, extra = {}) => ({
+    name, status: 'online', last_seen: now, inventory: {mining_status: status}, ...extra,
+  });
+  const agents = [
+    rig('Rig A', {...running, stats_state: 'waiting'}),
+    rig('Rig B', {...running, state: 'stopped'}),
+    rig('Rig C', running, {status: 'offline'}),
+    rig('Rig D', {...running, checked_at: new Date(Date.now() - 600000).toISOString()}),
+    rig('Rig E', {...running, process_verified: false, degraded: true, running_roles: ['primary'], stats_updated_at: now}),
+    rig('Rig F', null),
+    rig('Rig G', {...running, configured: false}),
+  ];
+  const state = {agents, filter: 'all'};
+  const search = {value: ''};
+  const context = vm.createContext({state, $: () => search});
+  vm.runInContext(['filteredAgents', 'deviceIsMining', 'miningStatusForAgent', 'miningDisplayState',
+    'miningProcessIsConfirmed'].map(fn).join('\n'), context);
+  const names = () => Array.from(context.filteredAgents(), agent => agent.name);
+  assert.equal(names().length, 7);
+  state.filter = 'mining';
+  assert.deepEqual(names(), ['Rig A', 'Rig E']);
+  state.filter = 'not-mining';
+  assert.deepEqual(names(), ['Rig B', 'Rig C', 'Rig D', 'Rig F', 'Rig G']);
+  search.value = 'rig b';
+  assert.deepEqual(names(), ['Rig B']);
+  agents[1].inventory.mining_status = running;
+  assert.deepEqual(names(), []);
+  state.filter = 'mining';
+  assert.deepEqual(names(), ['Rig B']);
+});
+
 test('batch mining control toolbar keeps explicit operator-only entries beside batch flight apply', () => {
   const toolbar = html.match(/<div class="device-toolbar-actions">[\s\S]*?<\/div>/)[0];
   assert.match(toolbar, /id="openFlightBatchApplyButton"/);

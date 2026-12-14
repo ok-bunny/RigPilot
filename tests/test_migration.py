@@ -433,6 +433,8 @@ def test_legacy_agents_and_packages_gain_management_columns(tmp_path: Path):
     assert "public_ip" in agent_columns
     assert "local_ip_addresses_json" in agent_columns
     assert "desired_gpu_oc_json" in agent_columns
+    assert agent_column_info["gpu_oc_retry_json"][4] == "'{}'"
+    assert agent_column_info["flight_gpu_oc_scope_json"][4] is None
     assert "gpu_oc_migration_marker_json" in agent_columns
     assert "mining_autostart_enabled" in agent_columns
     assert "mining_autostart_last_boot_time" in agent_columns
