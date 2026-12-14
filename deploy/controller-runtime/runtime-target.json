@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "controller_version": "0.8.55",
+  "controller_version": "0.8.62",
   "platform": {
     "system": "Linux",
     "machine": "x86_64",
