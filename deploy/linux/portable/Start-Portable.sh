@@ -19,7 +19,7 @@ if [[ ${RIGPILOT_REPLACEMENT_TOKEN+x} ]]; then
 fi
 unset RIGPILOT_ENROLLMENT_TOKEN RIGPILOT_REPLACEMENT_TOKEN
 
-readonly CONTROLLER_DEFAULT="https://controller.example.invalid"
+readonly CONTROLLER_DEFAULT="auto"
 
 fail() {
     printf 'RigPilot Agent portable start failed: %s\n' "$*" >&2
@@ -62,7 +62,7 @@ from urllib.parse import urlsplit
 
 path = Path(sys.argv[1])
 pending = sys.argv[2] == "1"
-url_supplied = "RIGPILOT_CONTROLLER_URL" in os.environ
+url_supplied = "RIGPILOT_CONTROLLER_URL" in os.environ and os.environ["RIGPILOT_CONTROLLER_URL"] != "auto"
 name_supplied = "RIGPILOT_DEVICE_NAME" in os.environ
 url = os.environ.get("RIGPILOT_CONTROLLER_URL", "")
 name = os.environ.get("RIGPILOT_DEVICE_NAME", "")
@@ -272,24 +272,30 @@ prepare_existing_identity_config
 
 if [[ ! -e "${CONFIG}" ]]; then
     command -v python3 >/dev/null 2>&1 || fail "python3 is required for first-run configuration"
-    # A pre-supplied code selects unattended first registration. Require its
-    # Controller and visible device name explicitly, so a media/bootstrap typo
-    # cannot silently claim a device against the default production endpoint.
+    # Only new registrations can select from operator-configured origins.
+    # A saved identity or incomplete exchange keeps its original address.
     if [[ "${PORTABLE_ENROLLMENT_TOKEN_SET}" -eq 1 || "${PORTABLE_REPLACEMENT_TOKEN_SET}" -eq 1 ]]; then
-        [[ -n "${RIGPILOT_CONTROLLER_URL:-}" && -n "${RIGPILOT_DEVICE_NAME:-}" ]] ||
-            fail "unattended registration requires RIGPILOT_CONTROLLER_URL and RIGPILOT_DEVICE_NAME"
-        CONTROLLER="${RIGPILOT_CONTROLLER_URL}"
+        [[ -n "${RIGPILOT_CONTROLLER_URL-auto}" && -n "${RIGPILOT_DEVICE_NAME:-}" ]] ||
+            fail "unattended registration requires RIGPILOT_DEVICE_NAME and a valid Controller URL or auto"
+        CONTROLLER="${RIGPILOT_CONTROLLER_URL-${CONTROLLER_DEFAULT}}"
         DEVICE_NAME="${RIGPILOT_DEVICE_NAME}"
         [[ "${DEVICE_NAME}" =~ [^[:space:]] ]] ||
             fail "RIGPILOT_DEVICE_NAME must contain a visible character"
     elif [[ -t 0 ]]; then
-        printf 'Controller URL [example: %s]: ' "${CONTROLLER_DEFAULT}"
+        printf 'Controller URL [%s for preconfigured builds]: ' "${CONTROLLER_DEFAULT}"
         IFS= read -r CONTROLLER
-        [[ -n "${CONTROLLER}" && "${CONTROLLER}" != "${CONTROLLER_DEFAULT}" ]] || fail "Enter your Controller HTTPS URL"
+        CONTROLLER="${CONTROLLER:-${CONTROLLER_DEFAULT}}"
         printf 'Device remark/name (optional): '
         IFS= read -r DEVICE_NAME
     else
-        fail "first portable start needs an interactive terminal or one enrollment/inheritance code with explicit Controller URL and device name"
+        fail "first portable start needs an interactive terminal or one enrollment/inheritance code with a device name"
+    fi
+    if [[ "${CONTROLLER}" == auto ]]; then
+        printf 'Checking trusted HTTPS nodes for the lowest latency...\n' >&2
+        CONTROLLER="$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 "${ROOT}/RigPilotAgent" --select-controller-node)" ||
+            fail "no trusted node available. Enter your HTTPS URL or configure trusted origins before building."
+        [[ "${CONTROLLER}" =~ ^https://[a-z0-9.-]+$ ]] || fail "unexpected controller selection"
+        printf 'Selected controller: %s\n' "${CONTROLLER}" >&2
     fi
     [[ "${CONTROLLER}" =~ ^https://[^[:space:]/]+(:[0-9]+)?(/[^[:space:]]*)?$ ]] || \
         fail "Controller URL must be an HTTPS URL without credentials"
