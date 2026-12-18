@@ -7,14 +7,21 @@
   <a href="README.md">English</a> ·
   <a href="docs/getting-started.zh-CN.md">中文入门教程</a> ·
   <a href="docs/getting-started.md">Quick start</a> ·
+  <a href="CHANGELOG.md#中文">更新记录</a> ·
   <a href="agent/README.md">Agent 使用说明</a>
 </p>
 
 全场算力下降时，可以先从总览确定时间段，再打开单台设备，逐张核对显卡的算力、功耗和温度。RigPilot 的控制端由你自己部署，每台矿机上的 Agent 主动连接控制端。用电脑或手机打开同一个控制台，就能看出哪些设备在线、哪些正在挖矿，以及最近一次心跳的时间。
 
-![设备总览，展示 24 小时算力趋势、能效排行和逐卡温度](docs/overview.png)
+![总览，展示设备汇总、现货行情与算力趋势](docs/overview.png)
 
-*截图来自公开版界面，使用模拟设备和示例数据。图中读数仅用于说明功能，不能作为性能基准或超频建议。*
+*截图使用模拟数据，部分界面来自早期版本。图中读数仅用于说明功能，不能作为性能基准或超频建议。*
+
+## 12 月更新
+
+SRBMiner 自行重启后，Agent 会核对新进程的身份，确认匹配后继续上报算力。总览新增 Gate 现货行情和按工作量归属人计算的 PEARL 收益估算。电脑和手机上的设备列表、详情页都可以用顶部的小眼睛统一显示或隐藏地址。
+
+[查看本次更新](CHANGELOG.md#中文) · [配置备用连接](docs/getting-started.zh-CN.md#可选连接设置)
 
 ## 从第一台设备开始
 
@@ -61,8 +68,8 @@
 
 | 组件 | 用途与文档 |
 | --- | --- |
-| [控制端 0.8.62](server/__init__.py) | FastAPI、SQLite 和浏览器界面。[Compose 配置](docker-compose.yml)默认仅监听本机回环地址，状态保存在命名数据卷中。 |
-| [Agent 0.8.65](agent/version.py) | 主动注册、采集硬件信息并上报心跳。可[从源码运行](agent/README.md)，也可查看 [Windows 注册应用及便携包](deploy/windows/README-Windows.md) 和 [Ubuntu 打包指南](deploy/linux/README.md)。 |
-| [RigPilotOS 0.2.15](deploy/appliance/README.md) | 可选的 Ubuntu 24.04 amd64 有线镜像配方。构建指南列出了所需材料和目标磁盘注意事项。 |
+| [控制端 0.8.80](server/__init__.py) | FastAPI、SQLite 和浏览器界面。[Compose 配置](docker-compose.yml)默认仅监听本机回环地址，状态保存在命名数据卷中。 |
+| [Agent 0.8.70](agent/version.py) | 主动注册、采集硬件信息并上报心跳。可[从源码运行](agent/README.md)，也可查看 [Windows 注册应用及便携包](deploy/windows/README-Windows.md) 和 [Ubuntu 打包指南](deploy/linux/README.md)。 |
+| [RigPilotOS 0.2.16](deploy/appliance/README.md) | 可选的 Ubuntu 24.04 amd64 有线镜像配方。构建指南列出了所需材料和目标磁盘注意事项。 |
 
 本仓库提供源码和构建说明。请自行配置控制端地址、注册码和矿工软件包。设备身份文件、密码、私钥与助记词应保存在自己的受控环境中。日常巡检可使用只读账号，按实际职责授予运维或管理员权限。
