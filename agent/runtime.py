@@ -892,6 +892,15 @@ class AgentRuntime:
             self._fast_activation_window = False
         return self._fast_activation_window
 
+    def _adopt_controller_node(self) -> None:
+        # The executor resolves authenticated miner package URLs against its
+        # config. Never give it an unconfirmed candidate, even for one cycle.
+        selected = getattr(self.client, "config", None)
+        if isinstance(selected, AgentConfig) and selected.server_url != self.config.server_url:
+            self.config = selected
+            self.executor.config = selected
+            self.update_manager.config = selected
+
     def heartbeat_once(self, state: AgentState) -> int:
         watchdog, watchdog_token = self._arm_heartbeat_watchdog()
         try:
@@ -919,6 +928,7 @@ class AgentRuntime:
             )
             self._merge_heartbeat_maintenance_hints(raw_hints)
             commands = self.client.heartbeat(state, host)
+            self._adopt_controller_node()
             workload_acks = getattr(self.client, "workload_counter_acks", None)
             workload_ack_supported = getattr(self.client, "workload_ack_supported", None)
             if isinstance(workload_ack_supported, bool):
@@ -1307,6 +1317,10 @@ class AgentRuntime:
                     ONCE_HOST_DATA_PREWARM_TIMEOUT_SECONDS
                 )
             state = self.ensure_enrolled(cli_token, cli_replacement_token)
+            restore_node = getattr(self.client, "restore_controller_node", None)
+            if callable(restore_node):
+                restore_node(state)
+                self._adopt_controller_node()
             self._mark_main_loop_progress()
             if not once:
                 self._mark_main_loop_progress(300.0)

@@ -435,7 +435,7 @@ def clear_pending_enrollment(state_path: Path) -> None:
     _clear_pending(enrollment_pending_path(state_path), "enrollment")
 
 
-def _verify_main_state_file_identity(path: Path) -> None:
+def _verify_main_state_file_identity(path: Path, *, repair_mode: bool = True) -> None:
     """Align the main state file with the pending-journal privacy standard.
 
     The enrolled credentials include ``agent_secret``; a swapped or
@@ -458,6 +458,8 @@ def _verify_main_state_file_identity(path: Path) -> None:
     if info.st_uid != os.geteuid():
         raise StateError("state file is owned by another user")
     if stat.S_IMODE(info.st_mode) != 0o600:
+        if not repair_mode:
+            raise StateError("state file permissions are unsafe")
         try:
             os.chmod(path, 0o600)
         except OSError as exc:
@@ -470,11 +472,11 @@ def _verify_main_state_file_identity(path: Path) -> None:
         )
 
 
-def load_state(path: Path) -> AgentState | None:
+def load_state(path: Path, *, repair_mode: bool = True) -> AgentState | None:
     if not path.exists():
         return None
     try:
-        _verify_main_state_file_identity(path)
+        _verify_main_state_file_identity(path, repair_mode=repair_mode)
     except OSError as exc:
         raise StateError(f"could not read state file {path}: {exc}") from exc
     try:

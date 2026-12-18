@@ -12,6 +12,7 @@ import queue
 import threading
 import time
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -21,12 +22,14 @@ from urllib.parse import quote, urlparse
 import requests
 
 from .config import AgentConfig
+from .controller_nodes import (
+    ENROLLMENT_PROTOCOL, LATENCY_RESULT_KEY, NODE_CAPABILITIES, RESULT_KEY, ControllerNodes,
+)
 from .state import AgentState, StateError, _enrollment_metadata
 from .version import __version__
 
 
 LOGGER = logging.getLogger(__name__)
-ENROLLMENT_PROTOCOL = "rigpilot.enrollment.v2"
 ENROLLMENT_NOT_CREATED_EXIT_CODE = 10
 MAX_HEARTBEAT_REQUEST_TIMEOUT_SECONDS = 10.0
 _HEARTBEAT_CAPABILITIES_KEY = "_heartbeat_capabilities"
@@ -74,8 +77,7 @@ def _frozen_environment_transport(
     unnecessary and, on a degraded USB/root filesystem, capable of stalling the
     heartbeat thread.
 
-    The controller origin is fixed for the lifetime of this client.  Resolve
-    its environment/system proxy once at startup and keep that snapshot on the
+    Resolve the environment/system proxy once at startup and keep that snapshot on the
     Session before disabling ``trust_env``.  Explicit ``Session.proxies`` take
     precedence when the snapshot is merged by the caller.
     """
@@ -140,6 +142,7 @@ class ControllerRequestError(requests.RequestException):
 class RigPilotClient:
     def __init__(self, config: AgentConfig, session: requests.Session | None = None):
         self.config = config
+        self.nodes = ControllerNodes(config)
         self._update_transport = threading.Lock()
         self.session = session or requests.Session()
         self.workload_counter_acks: list[dict[str, Any]] | None = None
@@ -170,15 +173,15 @@ class RigPilotClient:
     def _url(self, path: str) -> str:
         return f"{self.config.server_url}{path}"
 
-    def _controller_endpoint(self) -> tuple[str, int]:
-        parsed = urlparse(self.config.server_url)
+    def _controller_endpoint(self, origin: str | None = None) -> tuple[str, int]:
+        parsed = urlparse(origin or self.config.server_url)
         port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
         return (parsed.hostname or "controller", port)
 
     def _network_error(
-        self, exc: requests.RequestException
+        self, exc: requests.RequestException, origin: str | None = None,
     ) -> ControllerRequestError:
-        host, port = self._controller_endpoint()
+        host, port = self._controller_endpoint(origin)
         target = f"{host}:{port}"
         raw = str(exc).lower()
 
@@ -303,7 +306,10 @@ class RigPilotClient:
         state: AgentState | None = None,
         body: dict[str, Any] | None = None,
         timeout: float | tuple[float, float] | None = None,
+        heartbeat_origin: str | None = None,
     ) -> requests.Response:
+        if heartbeat_origin is not None and (method != "POST" or path != "/api/agent/heartbeat"):
+            raise ProtocolError("a node trial is allowed only for a heartbeat")
         headers: dict[str, str] = {}
         if state is not None:
             headers = {
@@ -313,7 +319,7 @@ class RigPilotClient:
         try:
             response = self.session.request(
                 method,
-                self._url(path),
+                self._url(path) if heartbeat_origin is None else heartbeat_origin + path,
                 json=body,
                 headers=headers,
                 timeout=(self.config.request_timeout if timeout is None else timeout),
@@ -321,7 +327,7 @@ class RigPilotClient:
                 allow_redirects=False,
             )
         except requests.RequestException as exc:
-            raise self._network_error(exc) from exc
+            raise self._network_error(exc, heartbeat_origin) from exc
         if not 200 <= response.status_code < 300:
             raise self._http_error(method, path, response)
         return response
@@ -439,15 +445,22 @@ class RigPilotClient:
             float(interval) if interval is not None else None,
         )
 
+    def restore_controller_node(self, state: AgentState) -> None:
+        """Check the saved override once per enrolled identity, before normal traffic."""
+        self.nodes.bind(state)
+        if self.nodes.active != self.config.server_url:
+            self.config = replace(self.config, server_url=self.nodes.active)
+
     def heartbeat(self, state: AgentState, host: dict[str, Any]) -> list[Any]:
         # A failed request or a legacy/empty response cannot reuse an earlier ACK.
         self.workload_counter_acks = None
         self.workload_ack_supported = None
+        self.restore_controller_node(state)
         reported_inventory = host.get("inventory")
         inventory = (
             dict(reported_inventory)
             if isinstance(reported_inventory, dict)
-            else reported_inventory
+            else {}
         )
         capabilities: list[str] = []
         update_readiness: dict[str, Any] | None = None
@@ -461,12 +474,19 @@ class RigPilotClient:
             # Runtime consumes this private worker hint.  It is neither a
             # controller capability nor public inventory metadata.
             inventory.pop(_HEARTBEAT_MAINTENANCE_KEY, None)
+            inventory.pop(RESULT_KEY, None)
+            inventory.pop("node_switch", None)
+            inventory.pop("node_switch_ack", None)
+            inventory.pop(LATENCY_RESULT_KEY, None)
+            inventory.pop("node_latency", None)
+            inventory.pop("node_latency_ack", None)
             if isinstance(raw_capabilities, list):
                 for capability in raw_capabilities[:64]:
                     if (
                         isinstance(capability, str)
                         and 1 <= len(capability) <= 128
                         and capability.isascii()
+                        and capability not in NODE_CAPABILITIES
                         and all(
                             character.isalnum() or character in "._-"
                             for character in capability
@@ -490,6 +510,11 @@ class RigPilotClient:
                     and capability not in capabilities
                 ):
                     capabilities.append(capability)
+        if self.nodes.base:
+            capabilities = capabilities[:64 - len(NODE_CAPABILITIES)]
+            capabilities.extend(NODE_CAPABILITIES)
+        else:
+            capabilities = capabilities[:64]
         raw_workload_counters = host.get("workload_counters", [])
         try:
             workload_counters = json.loads(
@@ -550,28 +575,48 @@ class RigPilotClient:
                 ),
                 "workload_counters": workload_counters,
             }
-        response = self._request(
-            "POST",
-            "/api/agent/heartbeat",
-            state=state,
-            body=body,
-            timeout=min(
-                float(self.config.request_timeout),
-                MAX_HEARTBEAT_REQUEST_TIMEOUT_SECONDS,
-            ),
-        )
-        if not response.content:
-            return []
-        data = self._json_object(response)
-        commands = data.get("commands", [])
-        if not isinstance(commands, list):
-            raise ProtocolError("heartbeat commands must be an array")
-        if "commands" not in data:
+        origin, result = self.nodes.prepare()
+        if result:
+            body["inventory"][RESULT_KEY] = dict(result)
+        latency = self.nodes.latency_result()
+        if latency:
+            body["inventory"][LATENCY_RESULT_KEY] = latency
+        try:
+            response = self._request(
+                "POST", "/api/agent/heartbeat", state=state, body=body,
+                heartbeat_origin=origin,
+                timeout=min(float(self.config.request_timeout), MAX_HEARTBEAT_REQUEST_TIMEOUT_SECONDS),
+            )
+            data = self._json_object(response) if response.content else {}
+            commands = data.get("commands", [])
+            if not isinstance(commands, list):
+                raise ProtocolError("heartbeat commands must be an array")
+        except ControllerRequestError as exc:
+            # An authentication failure, rate limit or other business rejection
+            # must never fan out the credential to another origin.
+            if (exc.http_status in (502, 503, 504)
+                    or (not exc.response_received and isinstance(
+                        exc.__cause__, (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError)
+                    ))):
+                self.nodes.unavailable(origin, verify=self._tls_verify)
+            else:
+                self.nodes.abort_trial()
+            raise
+        except Exception:
+            self.nodes.abort_trial()
+            raise
+        if "commands" not in data or data.get("stale_heartbeat", False) is not False:
+            self.nodes.abort_trial()
             return commands
-        if data.get("stale_heartbeat") is True:
-            # This reply explicitly says the heartbeat lost acceptance. Even
-            # a matching ACK included accidentally cannot confirm its work.
-            return commands
+        if response.status_code == 200:
+            self.nodes.received(
+                data, verify=self._tls_verify, proxies=self.session.proxies,
+                timeout=float(self.config.request_timeout),
+            )
+            if self.nodes.active != self.config.server_url:
+                self.config = replace(self.config, server_url=self.nodes.active)
+        else:
+            self.nodes.abort_trial()
         acknowledgements = data.get("workload_counter_acks")
         if isinstance(acknowledgements, list):
             self.workload_ack_supported = True

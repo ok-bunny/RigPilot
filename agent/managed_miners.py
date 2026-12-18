@@ -890,6 +890,15 @@ def _resolve_srbminer_gpu_selection(
         runner=runner,
         system_name=system_name,
     )
+    return _map_srb_gpu_selection(resolved, gpu_keys, devices)
+
+
+def _map_srb_gpu_selection(
+    resolved: dict[str, Any],
+    gpu_keys: tuple[str, ...],
+    devices: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Expand GPU IDs and OC rules in a private copy of the flight sheet."""
     eligible = [device for device in devices if device["discrete"]]
     if not eligible:
         raise ManagedMinerError(
@@ -2016,6 +2025,147 @@ def _snapshot_private_json(path: Path, label: str) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         raise ManagedMinerError(f"{label} is invalid")
     return value
+
+
+def _srb_restart_argv_matches(
+    argv: list[str], record: Mapping[str, Any], sheet: dict[str, Any],
+    status: Mapping[str, Any], runtime: Path,
+) -> bool:
+    """Recreate the original invocation without probing or changing any GPU."""
+    for role in ("primary", "secondary"):
+        leg = sheet.get(role)
+        if role == "secondary" and leg is None:
+            continue
+        if not isinstance(leg, dict) or leg.get("miner_type") != "srbminer":
+            return False
+    # The saved sheet can retain an automatic selection or model rules.
+    # Expand those with the launch-time mapping, never today's device order.
+    gpu_keys = _gpu_leg_keys(sheet)
+    mapping = status.get("gpu_mapping")
+    if gpu_keys and mapping:
+        if not isinstance(mapping, list) or len(mapping) > 64:
+            return False
+        devices = []
+        for index, item in enumerate(mapping):
+            if (
+                not isinstance(item, dict)
+                or type(item.get("logical_index")) is not int
+                or item["logical_index"] != index
+                or type(item.get("miner_id")) is not int
+                or not 0 <= item["miner_id"] < 64
+            ):
+                return False
+            devices.append({**item, "discrete": True, "index": item["miner_id"]})
+        if len({device["index"] for device in devices}) != len(devices):
+            return False
+        sheet, _ = _map_srb_gpu_selection(copy.deepcopy(sheet), gpu_keys, devices)
+
+    executable = Path(record["executable"])
+    expected = build_srbminer_argv(
+        sheet, executable=executable, api_port=record["api_port"],
+        log_path=runtime.resolve(strict=True) / "srbminer.log",
+    )
+    if expected.count("--log-file-mode") != 1 or managed_argv_fingerprint(expected) != record["argv_sha256"]:
+        return False
+    # A native execv may place the first algorithm option at argv[0].
+    # All Agent-generated arguments (including devices, credentials, OC,
+    # API port and log paths) must still be byte-for-byte identical.
+    live = argv if argv[0] in ("--algorithm", "--algorithm-cpu") else argv[1:]
+    expected = expected[1:]
+    end = expected.index("--log-file-mode") + 2
+    if live[:end] != expected[:end]:
+        return False
+    live = live[end:]
+    extra = expected[end:]
+    # Only a standalone switch may disappear, never a value, a per-GPU
+    # selector, a duplicated switch or a user-supplied unrelated option.
+    matched = 0
+    for index, flag in enumerate(extra):
+        if matched < len(live) and live[matched] == flag:
+            matched += 1
+        elif (
+            flag not in {"--pearl-k1", "--gpu-power-tuner"}
+            or extra.count(flag) != 1
+            or (index + 1 < len(extra) and not extra[index + 1].startswith("--"))
+        ):
+            return False
+    return matched == len(live)
+
+
+def _owns_srb_listener(process: Any, port: int) -> bool:
+    return any(
+        sock.status == psutil.CONN_LISTEN and sock.laddr
+        and sock.laddr.port == port and sock.laddr.ip in {"127.0.0.1", "0.0.0.0"}
+        for sock in process.net_connections(kind="tcp")
+    )
+
+
+def observe_miner_replacement(
+    *, config: AgentConfig, state_path: Path, record: Mapping[str, Any],
+    recorded_path: Path, process_iter_factory: Callable[[], Any],
+    create_time_tolerance: float,
+) -> dict[str, Any] | None:
+    """Return an observation for inventory/logs only. Never grant control from a variant."""
+    scan = scan_managed_process_replacement(
+        state_path=state_path, record=record, recorded_path=recorded_path,
+        process_iter_factory=process_iter_factory, create_time_tolerance=create_time_tolerance,
+    )
+    if scan.status == "rebound" and scan.rebound is not None:
+        return scan.rebound[0]
+    candidate = scan.explicit_candidate
+    if (
+        record.get("version") != 2 or record.get("miner_type") != "srbminer"
+        or candidate is None or len(candidate.members) != 1
+        or candidate.argv_sha256 == record["argv_sha256"]
+        or config.flight_sheet_file is None
+    ):
+        return None
+    age_delta = candidate.create_time - record["create_time"]
+    if age_delta < -create_time_tolerance or (
+        candidate.pid == record["pid"] and age_delta > create_time_tolerance
+    ):
+        return None
+    status_path = config.miner_status_file or state_path.with_name("miner-status.json")
+    try:
+        sheet = _snapshot_private_json(config.flight_sheet_file, "flight sheet")
+        status = _snapshot_private_json(status_path, "miner status")
+    except (ManagedMinerError, ValueError, RecursionError):
+        return None
+    if (
+        not sheet or not status or not record["flight_sheet_id"]
+        or sheet.get("flight_sheet_id") != record["flight_sheet_id"]
+        or status.get("flight_sheet_id") != record["flight_sheet_id"]
+        or status.get("miner_type") != "srbminer" or status.get("state") != "running"
+        or type(status.get("version")) is not int or status["version"] != 1
+        or status.get("api_host") != "127.0.0.1"
+        or type(status.get("api_port")) is not int
+        or status.get("api_port") != record["api_port"]
+    ):
+        return None
+    try:
+        argv = candidate.process.cmdline()
+        if (
+            not isinstance(argv, list)
+            or managed_argv_fingerprint(argv, executable=recorded_path) != candidate.argv_sha256
+            or not _srb_restart_argv_matches(argv, record, sheet, status, state_path.parent)
+            or not _owns_srb_listener(candidate.process, record["api_port"])
+            or not managed_process_candidate_is_current(
+                candidate, recorded_path=recorded_path, create_time_tolerance=create_time_tolerance
+            )
+            or _snapshot_private_json(state_path, "process record") != record
+        ):
+            return None
+    except (
+        ManagedMinerError, psutil.Error, OSError, ValueError, TypeError,
+        KeyError, IndexError, AttributeError, OverflowError, RecursionError,
+    ):
+        return None
+    # A separate, in-memory session prevents credit across the restart. The
+    # disk record remains the immutable authority for stop/restart/cleanup.
+    return {
+        **record, "pid": candidate.pid, "create_time": candidate.create_time,
+        "argv_sha256": candidate.argv_sha256, "_srb_observed": True,
+    }
 
 
 def _restore_private_json(path: Path, value: Mapping[str, Any] | None) -> None:

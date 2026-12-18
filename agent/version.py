@@ -1,3 +1,3 @@
 """Agent version information."""
 
-__version__ = "0.8.65"
+__version__ = "0.8.70"
