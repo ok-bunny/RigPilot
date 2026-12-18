@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#191c21">
+  <title>登录控制台 · RigPilot</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link id="signInStyle" rel="stylesheet" href="/static/login.css?v=0.8.80-public-20261218">
+  <script src="/static/login.js?v=0.8.80-public-20261218" defer></script>
+</head>
+<body>
+  <main class="entry" aria-labelledby="entryHeading">
+    <div class="entry-group">
+      <div class="wordmark"><img src="/static/favicon.svg" width="40" height="40" alt="">RigPilot</div>
+      <section class="entry-card">
+        <header>
+          <h1 id="entryHeading">登录控制台</h1>
+          <p>使用管理员分配的账号登录。</p>
+        </header>
+        <form id="loginForm" method="post" action="/" autocomplete="on">
+          <label for="username">用户名</label>
+          <div class="field">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7.5" r="3.7"/><path d="M4.8 20v-1.2a6.1 6.1 0 0 1 6.1-6.1h2.2a6.1 6.1 0 0 1 6.1 6.1V20"/></svg>
+            <input id="username" name="username" autocomplete="section-rigpilot-controller username" placeholder="请输入用户名" autocapitalize="none" spellcheck="false" aria-describedby="loginError" required>
+          </div>
+          <label for="password">密码</label>
+          <div class="field">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="10" width="15" height="11" rx="2.7"/><path d="M7.6 10V7a4.4 4.4 0 1 1 8.8 0v3M12 14.3v2.5"/></svg>
+            <input id="password" name="password" type="password" autocomplete="section-rigpilot-controller current-password" placeholder="请输入密码" aria-describedby="loginError capsHint" required>
+            <button id="passwordToggle" type="button" aria-label="显示密码" aria-controls="password" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.7-7 10-7 10 7 10 7-3.7 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="slash" d="M3.5 3.5l17 17"/></svg>
+            </button>
+          </div>
+          <small id="capsHint" hidden>大写锁定已开启</small>
+          <button class="primary" type="submit" disabled>
+            <span id="submitText">登录</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg>
+          </button>
+          <p id="loginError" role="alert"></p>
+          <p id="loginNotice" role="status"></p>
+          <noscript>请启用 JavaScript 后重新加载页面。</noscript>
+        </form>
+      </section>
+      <div class="entry-footer">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5 4.2 5.8v5.6c0 4.3 2.6 7.5 7.8 10.1 5.2-2.6 7.8-5.8 7.8-10.1V5.8L12 2.5Z"/><path d="m9 11.8 2 2 4-4"/></svg>
+        仅限授权用户访问
+      </div>
+    </div>
+  </main>
+  <section id="sessionPanel" aria-labelledby="sessionHeading" hidden>
+    <h1 id="sessionHeading">控制台暂时无法加载</h1>
+    <p role="status" id="sessionMessage">已保留登录状态。请检查网络连接后重试。</p>
+    <button id="retryConsole" type="button" class="btn btn-primary">重试</button>
+    <button id="exitConsole" type="button" class="btn btn-secondary">退出</button>
+  </section>
+</body>
+</html>
