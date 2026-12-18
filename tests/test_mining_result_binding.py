@@ -267,6 +267,122 @@ def test_runtime_fingerprint_binds_both_independent_mining_slots():
     )
 
 
+def _restart_heartbeat(client, agent_id, secret, mining=None, *, metrics=False):
+    # A liveness-only heartbeat can lose both the snapshot and its capabilities.
+    snapshot = {"mining_status": mining} if mining is not None else {}
+    reply = client.post(
+        "/api/agent/heartbeat", headers=agent_auth(agent_id, secret),
+        json={
+            "hostname": "device.example.test", "os_family": "linux", "platform": "linux",
+            "agent_version": "0.8.69", "ip_addresses": [],
+            "inventory": {} if metrics else snapshot, "metrics": snapshot if metrics else {},
+            "capabilities": [MINING_RESULT_BINDING_CAPABILITY] if snapshot else [],
+        },
+    )
+    assert reply.status_code == 200, reply.text
+    return reply.json()["commands"]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_restart_after_liveness_only_heartbeat_binds_on_first_dispatch(client, batch):
+    token = login(client)
+    aid, secret = enroll(client, token, "snapshot-gap")
+    def beat(mining=None):
+        return _restart_heartbeat(client, aid, secret, mining, metrics=batch)
+
+    assert not beat({"configured": True, "flight_sheet_id": "previous", "state": "running"})
+    assert not beat()
+    if batch:
+        response = client.post("/api/agents/commands/batch", headers=auth(token),
+                               json={"action": "restart_mining", "agent_ids": [aid]})
+        command = response.json()["accepted"][0]
+    else:
+        response = client.post(f"/api/agents/{aid}/commands", headers=auth(token),
+                               json={"action": "restart_mining", "payload": {}})
+        command = response.json()
+    assert response.status_code == 201 and command["payload"] == {}
+    cid = command["id"]
+    if batch:
+        assert not beat()
+        assert not beat({"state": "stale", "configured": True})
+        with client.app.state.db.connection() as db:
+            row = db.execute("SELECT status, dispatched_at FROM commands WHERE id=?", (cid,)).fetchone()
+            assert tuple(row) == ("queued", None)
+    live = {"configured": True, "flight_sheet_id": "actual", "state": "stale"}
+    wire = [{"id": cid, "action": "restart_mining", "payload": {}}]
+    assert beat(live) == wire
+    assert beat({**live, "flight_sheet_id": "different"}) == wire
+    with client.app.state.db.connection() as db:
+        payload = db.execute("SELECT payload_json FROM commands WHERE id=?", (cid,)).fetchone()[0]
+        assert json.loads(payload)[CONTROLLER_MINING_RESULT_BINDING_MARKER] == "actual"
+    path = f"/api/agent/commands/{cid}/result"
+    for sheet, expected in [("different", 409), (None, 409), ("actual", 200), ("actual", 200)]:
+        result = {"managed": True, "flight_sheet_id": sheet, "restarted": True}
+        reply = client.post(path, headers=agent_auth(aid, secret),
+                            json={"status": "succeeded", "result": result})
+        assert reply.status_code == expected, reply.text
+    assert not beat(live)
+    with client.app.state.db.connection() as db:
+        assert db.execute("SELECT COUNT(*) FROM audit_logs WHERE action='command_succeeded' AND target_id=?",
+                          (cid,)).fetchone()[0] == 1
+
+
+def test_missing_snapshot_does_not_renew_restart_queue_or_dispatch_after_expiry(client):
+    token = login(client)
+    aid, secret = enroll(client, token, "restart-queue-expiry")
+    _restart_heartbeat(client, aid, secret)
+    queued = client.post(f"/api/agents/{aid}/commands", headers=auth(token),
+                         json={"action": "restart_mining", "payload": {}}).json()
+    assert not _restart_heartbeat(client, aid, secret)
+    with client.app.state.db.connection() as db:
+        row = db.execute("SELECT expires_at FROM commands WHERE id=?", (queued["id"],)).fetchone()
+        assert row["expires_at"] == queued["expires_at"]
+        db.execute("UPDATE commands SET expires_at='2001-01-01T00:00:00+00:00' WHERE id=?",
+                   (queued["id"],))
+    assert not _restart_heartbeat(client, aid, secret, {"configured": True, "flight_sheet_id": "actual"})
+    detail = client.get("/api/commands/" + queued["id"], headers=auth(token)).json()
+    assert detail["status"] == "expired" and detail["dispatched_at"] is None
+
+
+def test_dispatched_restart_with_missing_target_cannot_be_rebound_from_a_later_report(client):
+    token = login(client)
+    aid, secret = enroll(client, token, "already-dispatched")
+    _restart_heartbeat(client, aid, secret)
+    queued = client.post(f"/api/agents/{aid}/commands", headers=auth(token),
+                         json={"action": "restart_mining", "payload": {}})
+    cid = queued.json()["id"]
+    # Simulate a pre-fix command that has already reached the device.
+    with client.app.state.db.connection() as db:
+        db.execute("UPDATE commands SET status='running', dispatched_at=created_at WHERE id=?", (cid,))
+    _restart_heartbeat(client, aid, secret, {"configured": True, "flight_sheet_id": "actual"})
+    for sheet in (None, "actual"):
+        result = {"managed": True, "flight_sheet_id": sheet, "restarted": True}
+        reply = client.post(f"/api/agent/commands/{cid}/result", headers=agent_auth(aid, secret),
+                            json={"status": "succeeded", "result": result})
+        assert reply.status_code == 409
+    with client.app.state.db.connection() as db:
+        row = db.execute("SELECT status, payload_json FROM commands WHERE id=?", (cid,)).fetchone()
+        assert row["status"] == "running"
+        assert json.loads(row["payload_json"])[CONTROLLER_MINING_RESULT_BINDING_MARKER] is None
+
+
+@pytest.mark.parametrize("latest", [
+    {"configured": True, "flight_sheet_id": "sheet-2", "state": "stopped"},
+    {"configured": False, "state": "not_configured"},
+])
+def test_queued_restart_cannot_follow_changed_or_removed_sheet(client, latest):
+    token = login(client)
+    aid, secret = enroll(client, token, "sheet-changed")
+    heartbeat(client, aid, secret, capabilities=[MINING_RESULT_BINDING_CAPABILITY])
+    queued = client.post(f"/api/agents/{aid}/commands", headers=auth(token),
+                         json={"action": "restart_mining", "payload": {}})
+    assert queued.status_code == 201
+    assert not _restart_heartbeat(client, aid, secret, latest)
+    detail = client.get("/api/commands/" + queued.json()["id"], headers=auth(token)).json()
+    assert detail["status"] == "failed" and detail["dispatched_at"] is None
+    assert detail["error"] and detail["payload"] == {}
+
+
 def test_new_agent_rejects_unbound_restart_without_advancing_command(
     client: TestClient,
 ):

@@ -8,16 +8,19 @@ const load = (ctx, names) => vm.runInContext(names.map(fn).join('\n'), ctx);
 
 function drawer() {
   const agent = {id: 'a', name: 'Server name'};
-  const state = {user: {role: 'admin'}, authEpoch: 1, selectedAgent: agent, agents: [agent],
+  const state = {user: {role: 'admin'}, authEpoch: 1, selectedAgent: agent, drawerNetworkAgentId: null, agents: [agent],
     deviceDetailTab: 'overview', selectedAgentTelemetryId: agent.id, selectedAgentTelemetry: ['old A']};
   const content = {dataset: {agentId: agent.id}, contains: () => false, scrollTop: 0};
   const button = {disabled: false}, graph = {getClientRects: () => [1]};
   const field = {id: 'agentDisplayName', value: 'Draft', dataset: {dirty:'true'}};
   const frames = [], draws = [], response = deferred();
-  const nodes = {'#drawerContent':content, '#agentDisplayName':field, '#telemetryChart':graph,
+  const eye = {setAttribute(k,v) { this[k]=v; }}, network = {innerHTML:'masked'};
+  const nodes = {'#drawerNetworkVisibility':eye, '#drawerNetwork':network, '#drawerContent':content, '#agentDisplayName':field, '#telemetryChart':graph,
     '#deviceDrawer': {classList:{contains: () => true}}};
   const ctx = vm.createContext({state, document: {activeElement:null}, window:{requestAnimationFrame: cb => frames.push(cb)},
     $: key => nodes[key] || button, $$: () => [], toast() {}, api: () => response.promise, renderDevices() {},
+    deviceNetworkMarkup: agent => state.drawerNetworkAgentId === agent.id ? "visible" : "masked",
+    loadDeviceHashrateHistory() {}, loadDeviceActivity() {},
     renderDrawer(agent, preserve = true) {
       const saved = preserve ? ctx.captureDrawerState() : null;
       field.value = agent.name; field.dataset = {};
@@ -26,8 +29,8 @@ function drawer() {
     },
     drawTelemetry: points => draws.push(...points)});
   load(ctx, ['captureDrawerState','restoreDrawerState','refreshSelectedAgentDrawer',
-             'switchDeviceDetailTab','refreshAgentStatus','saveAgentDetails']);
-  return {ctx,state,response,field,frames,draws};
+             'setDrawerNetworkVisibility','switchDeviceDetailTab','refreshAgentStatus','saveAgentDetails']);
+  return {ctx,state,response,field,frames,draws,eye,network};
 }
 
 test('manual device status refresh keeps a drafted display name', async () => {
@@ -114,3 +117,54 @@ for (const op of ['applyDeviceGpuOc','deleteDeviceGpuOc','applyDeviceGpuOcBatch'
     });
   }
 }
+
+test('overview meters preserve zero and never represent missing, out-of-range or offline readings as live data', () => {
+  const ctx = vm.createContext({});
+  load(ctx, ['gpuNumberValue', 'resourceMeterMarkup']);
+  const online = {status:'online'};
+  for (const value of [0, '15.5', 100]) {
+    assert.ok(ctx.resourceMeterMarkup(online, value).includes('--usage: '+value+'%'));
+  }
+  for (const value of [undefined, null, true, [], '', ' ', NaN, Infinity, -0.01, 101, '7%" onload="']) {
+    assert.equal(ctx.resourceMeterMarkup(online, value), '');
+  }
+  assert.equal(ctx.resourceMeterMarkup({status:'offline'}, 55), '');
+});
+
+test('disk space in the overview uses free and total bytes from the same system volume', () => {
+  const ctx = vm.createContext({});
+  load(ctx, ['agentDiskSnapshot','deviceDiskMarkup','formatBytes','metric','escapeHtml','resourceMeterMarkup','gpuNumberValue']);
+  const disk = {mountpoint:'/', free_bytes:128, total_bytes:512};
+  const agent = {status:'online',metrics:{disks:[{mountpoint:'/data',free_bytes:64,total_bytes:128},disk]}};
+  assert.match(ctx.deviceDiskMarkup(agent), /可用 25%/);
+  assert.match(ctx.deviceDiskMarkup(agent), /--usage: 25%/);
+  for (const total of [undefined, 0, 90, Infinity, true]) {
+    disk.total_bytes=total;
+    const html = ctx.deviceDiskMarkup(agent);
+    assert.match(html, /128 B/);
+    assert.doesNotMatch(html, /resource-meter/);
+  }
+});
+
+
+test('drawer eye follows only the open overview and resets when switching tabs', () => {
+  for (const next of ['logs','gpus']) {
+    const {ctx,state,eye,network}=drawer();
+    ctx.switchDeviceDetailTab('overview');
+    assert.equal(eye.hidden,false);
+    assert.equal(eye['aria-pressed'],'false');
+    ctx.setDrawerNetworkVisibility(true);
+    assert.equal(network.innerHTML,'visible');
+    ctx.switchDeviceDetailTab('overview');
+    assert.equal(eye['aria-pressed'],'true');
+    ctx.switchDeviceDetailTab(next);
+    assert(eye.hidden);
+    assert.equal(network.innerHTML,'masked');
+    assert.equal(state.drawerNetworkAgentId,null);
+    ctx.switchDeviceDetailTab('overview');
+    assert.equal(eye['aria-pressed'],'false');
+    state.selectedAgent={id:'b'};
+    ctx.setDrawerNetworkVisibility(true);
+    assert.equal(state.drawerNetworkAgentId,null);
+  }
+});

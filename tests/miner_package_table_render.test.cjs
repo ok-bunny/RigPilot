@@ -57,12 +57,17 @@ function renderHarness({role = 'admin', packages = [], adapters = []} = {}) {
     closest: selector => selector === 'table' ? table : null,
     querySelectorAll: selector => selector.includes('data-disclosure-key') ? queryRendered(rendered, 'disclosure-key') : [],
   };
-  const clickHandlers = [];
+  const clickHandlers = [], repairs = [];
   const context = vm.createContext({
     state,
     $: selector => selector === '#minerPackageTableBody' ? body : selector === '#minerPackageEmpty' ? empty : null,
     $$: (selector, root) => {
       if (root !== body) return [];
+      if (selector === '[data-repair-miner-package]') {
+        const buttons = queryRendered(rendered, 'repair-miner-package');
+        repairs.push(...buttons);
+        return buttons;
+      }
       assert.match(selector, /\[data-delete-miner-package\]/);
       const buttons = queryRendered(rendered, 'delete-miner-package');
       for (const button of buttons) {
@@ -81,7 +86,7 @@ function renderHarness({role = 'admin', packages = [], adapters = []} = {}) {
     'setTableVisible', 'availableMinerAdapters', 'minerAdapterDefinition', 'minerPackageTypeLabel',
     'renderMinerPackages'].map(functionSource).join('\n');
   vm.runInContext(`${constants}\n${functions}`, context);
-  return {state, body, table, wrap, empty, deletes, clickHandlers, rendered: () => rendered,
+  return {state, body, table, wrap, empty, deletes, clickHandlers, repairs, context, rendered: () => rendered,
     render() { context.renderMinerPackages(); }};
 }
 
@@ -330,7 +335,7 @@ test('app.js makes no bare call to an identifier defined nowhere (login outage c
 });
 
 test('non-browser globals reached via globalThis/window exist in a provider script', () => {
-  const providers = ['theme-init.js', 'pci-identity-data.js'].map(name => ({name, text: readStatic(name)}));
+  const providers = ['login.js', 'theme-init.js', 'pci-identity-data.js'].map(name => ({name, text: readStatic(name)}));
   const used = new Set([...source.matchAll(/(?:globalThis|window)\.([A-Za-z_$][\w$]*)/g)].map(match => match[1]));
   for (const name of used) {
     if (BROWSER_GLOBAL_MEMBERS.has(name)) continue;
@@ -343,4 +348,68 @@ test('index.html serves app.js with the current cache stamp', () => {
   const stamps = [...html.matchAll(/\?v=([0-9.]+-[0-9a-z-]+)\b/g)].map(match => match[1]);
   assert.ok(stamps.length >= 4, `expected the static assets to share one stamp, got ${stamps.join(', ')}`);
   assert.equal(new Set(stamps).size, 1, `all static assets must share one stamp, got ${stamps.join(', ')}`);
+});
+
+test('repair requires an administrator and a missing locally stored original', () => {
+  for (const role of ['admin', 'operator', 'viewer']) {
+    const h = renderHarness({role, packages: [CLASSIFIED_PACKAGE, {...EXTERNAL_PACKAGE, storage_missing: true},
+      {...CLASSIFIED_PACKAGE, id:'missing', storage_missing:true}]});
+    h.render();
+    assert.equal((h.rendered().match(/文件缺失/g)||[]).length, 1);
+    assert.deepEqual(h.repairs.map(button=>button.dataset.repairMinerPackage), role === 'admin' ? ['missing'] : []);
+  }
+});
+
+test('repair posts only the chosen original file, honors digest confirmation and ignores stale sessions', async () => {
+  for (const outcome of ['success', 'size', 'digest', 'replaced', 'cancel']) {
+    const sha256 = 'a'.repeat(64);
+    const item = {...CLASSIFIED_PACKAGE, id: 'test/one', storage_missing:true, sha256};
+    const h = renderHarness({packages:[item]});
+    const file = {size: outcome === 'size' ? 1 : item.file_size};
+    const calls = [], messages = [];
+    const input = {files:[file], click(){}, addEventListener(type, fn){ this[type] = fn; }};
+    h.state.token = 'session';
+    Object.assign(h.context, {
+      document:{createElement: () => input}, window:{confirm:() => outcome !== 'cancel'},
+      LARGE_UPLOAD_TIMEOUT_MS:60000, toast: (...args) => messages.push(args),
+      refreshAll: async () => true,
+      api: async (path, options) => {
+        calls.push({path, options});
+        if (outcome === 'replaced') h.state.authEpoch++;
+        return {status:'repaired', id:item.id, file_size:file.size, sha256:outcome==='digest' ? 'b'.repeat(64) : sha256};
+      },
+    });
+    vm.runInContext(functionSource('repairMinerPackage'), h.context);
+    h.render();
+    h.repairs[0].handlers.click();
+    await input.change();
+    if (outcome==='size' || outcome==='cancel') {
+      assert.equal(calls.length,0);
+      if (outcome==='size') assert.match(messages[0][0],/大小/);
+    } else {
+      assert.equal(calls.length,1);
+      assert.equal(calls[0].path,'/api/miner-packages/test%2Fone/repair');
+      assert.equal(calls[0].options.method,'POST');
+      assert.equal(calls[0].options.body,file);
+      assert.equal(calls[0].options.headers['Content-Type'],'application/octet-stream');
+      if (outcome==='success') assert.match(messages[0][0],/原包已补回/);
+      else if (outcome==='digest') assert.match(messages[0][0],/未确认/);
+      else assert.equal(messages.length,0);
+    }
+    assert.equal(item.storage_missing,outcome!=='success');
+  }
+});
+
+test('deferred cleanup is distinguished from successful disk removal and refreshes the package list', async () => {
+  const h = renderHarness(), messages = [];
+  let refreshes = 0;
+  Object.assign(h.context,{
+    window:{confirm:()=>true},
+    api:async () => ({status:'cleanup_pending', detail:'磁盘文件尚未清理'}),
+    toast:(...args) => messages.push(args), refreshAll:async () => { refreshes++; },
+  });
+  vm.runInContext(functionSource('deleteResource'),h.context);
+  await h.context.deleteResource('minerPackage','pkg');
+  assert.deepEqual(messages,[['磁盘文件尚未清理','error']]);
+  assert.equal(refreshes,1);
 });

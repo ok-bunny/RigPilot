@@ -27,7 +27,7 @@ function passwordChangeHarness(respond = async () => ({changed: true, reauthenti
   const context = vm.createContext({state, $: node,
     $$: selector => selector === 'input, button' ? controls : selector === 'dialog[open]' && node('#passwordChangeDialog').open ? [node('#passwordChangeDialog')] : [],
     sessionStorage: {removeItem: key => session.delete(key)}, stopLiveMinerLogs() {}, stopNvidiaDriverLogs() {},
-    setWorkloadPreset() {}, closeDrawer() {}, setMobileSidebarOpen() {}, renderAll() {}, loginView: show => views.push(show),
+    setWorkloadPreset() {}, closeDrawer() {}, setMobileSidebarOpen() {}, renderAll() {}, loginView: (show, code) => views.push([show, code]),
     toast: text => notices.push(text),
     api: async (path, options) => { calls.push({path, options}); return respond(path, options); },
   });
@@ -77,10 +77,9 @@ test('password submission preserves whitespace and Unicode characters, then clea
     assert.equal(h.calls[0].options.body.current_password, current);
     assert.equal(h.calls[0].options.body.new_password, next); assert.equal(h.calls[0].options.body.confirm_password, next);
     assert.equal(h.state.token, ''); assert.equal(h.state.user, null); assert.equal(h.session.size, 0);
-    assert.equal(h.node('#passwordChangeDialog').open, false); assert.equal(h.node('#username').value, 'synthetic-admin');
-    assert.match(h.node('#loginError').textContent, /新密码重新登录/);
+    assert.equal(h.node('#passwordChangeDialog').open, false);
     for (const field of h.fields) assert.equal(h.node(field).value, '');
-    assert.deepEqual(h.notices, []); assert.deepEqual(h.views, [true]);
+    assert.deepEqual(h.notices, []); assert.deepEqual(h.views, [[true, 'changed']]);
   }
 });
 
@@ -139,15 +138,14 @@ test('a background 401 during password commit clears the old session and gives a
     await assert.rejects(h.context.api('/api/summary'), error => error.status === 401);
     assert.equal(h.state.token, ''); assert.equal(h.session.size, 0);
     assert.equal(h.node('#passwordChangeDialog').open, false); for (const field of h.fields) assert.equal(h.node(field).value, '');
-    assert.equal(h.node('#loginError').textContent, '登录已失效；若刚修改密码，请使用新密码登录。');
+    assert.deepEqual(h.views, [[true, 'pending']]);
     if (newLogin) {
       h.state.authEpoch++; h.state.token = 'replacement-session'; h.state.user = {username: 'replacement-admin', role: 'admin'};
-      h.node('#loginError').textContent = 'replacement login notice';
     }
     response.resolve({ok: true, status: 200, headers: {get: () => 'application/json'}, json: async () => ({changed: true, reauthenticate: true})});
     await changing;
     assert.equal(h.state.token, newLogin ? 'replacement-session' : '');
-    assert.equal(h.node('#loginError').textContent, newLogin ? 'replacement login notice' : '登录已失效；若刚修改密码，请使用新密码登录。');
+    assert.deepEqual(h.views, [[true, 'pending']]);
     if (newLogin) assert.equal(h.state.user.username, 'replacement-admin');
   }
 });

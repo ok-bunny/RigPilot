@@ -45,6 +45,7 @@ $DifferentToken = "rpe_" + ("N" * 43)
 $OriginalReplacement = "rpr_" + ("R" * 43)
 $DifferentReplacement = "rpr_" + ("D" * 43)
 $script:AgentCalls = @()
+$script:SelectionCount = 0
 $script:AclLockCalls = 0
 $script:AclPrivateChecks = 0
 $script:AclHelperCodePresence = @()
@@ -52,7 +53,9 @@ $script:Prompts = @()
 $Errors = @()
 [void][IO.Directory]::CreateDirectory($DataDir)
 if ($Scenario -notin @("inherit-explicit-unattended", "inherit-explicit-unattended-missing-url",
-    "inherit-explicit-unattended-bad-url", "fresh-explicit-unattended")) {
+    "inherit-explicit-unattended-bad-url", "fresh-explicit-unattended", "fresh-auto",
+    "fresh-auto-failed", "fresh-interactive-auto", "inherit-interactive-auto", "fresh-manual",
+    "fresh-auto-lost", "fresh-auto-no-name")) {
     [IO.File]::WriteAllText($ConfigPath, '{}')
 }
 $InitialPending = $Scenario -in @("recover", "retry-original", "retry-different", "leave-blank",
@@ -96,7 +99,22 @@ function Protect-PortableFirstContactData {
 }
 function Assert-PortableFirstContactDataPrivate { $script:AclPrivateChecks += 1 }
 function Update-PortableConfig { }
+function Get-PortableControllerNode([string]$Mode) {
+    if ($Mode -ne "Select" -or $script:AclLockCalls -lt 1 -or [IO.File]::Exists($ConfigPath) -or
+        $env:RIGPILOT_ENROLLMENT_TOKEN -or $env:RIGPILOT_REPLACEMENT_TOKEN) {
+        throw "Selection must follow ACL protection, without config or codes."
+    }
+    $script:SelectionCount += 1
+    if ($Scenario -eq "fresh-auto-failed") { throw "Synthetic timeout" }
+    return "https://192.0.2.70"
+}
+function Write-Host { }
 function Read-Host([string]$Prompt) {
+    if ($Prompt -like "Controller URL*") {
+        if ($Scenario -eq "fresh-manual") { return "http://127.0.0.1:20301" }
+        return ""
+    }
+    if ($Prompt -like "Device name*") { return "interactive-device" }
     if ($Scenario -like "inherit-*") { return "2" }
     return "1"
 }
@@ -160,17 +178,18 @@ function Invoke-FakeAgent {
     if ($HadPending) {
         if ($Scenario -in @("fail-scheduled", "leave-blank", "corrupt", "directory")) { return }
         if ($Scenario -in @("retry-original", "retry-different") -and $Kind -ne "original") { return }
-        if ($Scenario -notin @("recover", "retry-original", "new-lost")) { return }
+        if ($Scenario -notin @("recover", "retry-original", "new-lost", "fresh-auto-lost")) { return }
         Finish-FakeEnrollment
         return
     }
     if ($Scenario -notin @("fresh", "fresh-explicit", "fresh-explicit-scheduled",
+        "fresh-manual", "fresh-auto", "fresh-auto-lost", "fresh-interactive-auto",
         "fresh-explicit-unattended", "new-lost", "new-rejected") -or $Kind -eq "none") {
         throw "The launcher tried to replace a pending request or enroll without a token"
     }
     [IO.File]::WriteAllText($PendingPath, "same-test-pending-proof")
     if ($script:AgentCalls.Count -eq 1) {
-        if ($Scenario -eq "new-lost") { return }
+        if ($Scenario -in @("new-lost", "fresh-auto-lost")) { return }
         if ($Scenario -eq "new-rejected") {
             # Only the simulated runtime handles exact not-created cleanup.
             [IO.File]::Delete($PendingPath)
@@ -210,11 +229,16 @@ if ($Scenario -in @("inherit-explicit-unattended", "fresh-explicit-unattended"))
 if ($Scenario -eq "inherit-explicit-unattended-missing-url") {
     [Environment]::SetEnvironmentVariable("RIGPILOT_DEVICE_NAME", "replacement-windows", "Process")
 }
+if ($Scenario -in @("fresh-auto", "fresh-auto-lost", "fresh-auto-failed", "fresh-auto-no-name")) {
+    $env:RIGPILOT_CONTROLLER_URL = "auto"
+    if ($Scenario -ne "fresh-auto-no-name") { $env:RIGPILOT_DEVICE_NAME = "synthetic-auto" }
+    $env:RIGPILOT_ENROLLMENT_TOKEN = $OriginalToken
+}
 if ($Scenario -eq "inherit-explicit-unattended-bad-url") {
     [Environment]::SetEnvironmentVariable("RIGPILOT_CONTROLLER_URL", "http://not-local.example.test", "Process")
     [Environment]::SetEnvironmentVariable("RIGPILOT_DEVICE_NAME", "replacement-windows", "Process")
 }
-$Rounds = if ($Scenario -in @("new-lost", "new-rejected", "inherit-lost")) { 2 } else { 1 }
+$Rounds = if ($Scenario -in @("new-lost", "new-rejected", "inherit-lost", "fresh-auto-lost")) { 2 } else { 1 }
 for ($Round = 0; $Round -lt $Rounds; $Round++) {
     try { Initialize-PortableEnrollment ([bool]$ScheduledMode) }
     catch { $Errors += $_.Exception.Message }
@@ -223,6 +247,7 @@ $PayloadAfter = Read-FakePendingPayload $PendingPath
 $ReplacementPayloadAfter = Read-FakePendingPayload $ReplacementPendingPath
 [pscustomobject]@{
     calls=@($script:AgentCalls); prompts=@($script:Prompts); errors=@($Errors)
+    selections=$script:SelectionCount
     acl_lock_calls=$script:AclLockCalls; acl_private_checks=$script:AclPrivateChecks
     acl_helper_code_presence=@($script:AclHelperCodePresence)
     has_state=(Test-Path -LiteralPath $StatePath -PathType Leaf)
@@ -328,7 +353,7 @@ def test_shared_portable_enrollment_routes_recovery_before_new_token(
         ("fresh-explicit-scheduled", True, ["original"], 0, 0, True, False),
         ("inherit-explicit-unattended", True, ["inherit-original"], 0, 0, True, False),
         ("fresh-explicit-unattended", True, ["original"], 0, 0, True, False),
-        ("inherit-explicit-unattended-missing-url", True, [], 0, 1, False, False),
+        ("inherit-explicit-unattended-missing-url", True, ["inherit-original"], 0, 0, True, False),
         ("inherit-explicit-unattended-bad-url", True, [], 0, 1, False, False),
         ("inherit-conflict", False, [], 0, 1, False, True),
         ("inherit-on-occupied", False, [], 0, 1, False, False),
@@ -354,7 +379,12 @@ def test_portable_inheritance_mode_and_recovery_preserve_identity(
         assert config["server_url"] == "https://controller.example.test"
         assert config["name"] == "replacement-windows"
         assert "enrollment_token" not in config and "replacement_token" not in config
-    if scenario in {"inherit-explicit-unattended-missing-url", "inherit-explicit-unattended-bad-url"}:
+    if scenario == "inherit-explicit-unattended-missing-url":
+        assert result["selections"] == 1
+        assert json.loads((workspace / "data/config.json").read_text(encoding="utf-8"))["server_url"] == "https://192.0.2.70"
+    else:
+        assert result["selections"] == 0
+    if scenario == "inherit-explicit-unattended-bad-url":
         assert result["has_config"] is False
     if token_kinds:
         assert result["acl_lock_calls"] >= 1 and result["acl_private_checks"] >= 1
@@ -369,6 +399,41 @@ def test_portable_inheritance_mode_and_recovery_preserve_identity(
         assert result["errors"] == ["Normal enrollment and device inheritance codes cannot be supplied together."]
     if scenario == "existing-state":
         assert result["acl_lock_calls"] == 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Exercises native Windows enrollment without network I/O")
+@pytest.mark.parametrize(
+    "scenario,scheduled,selected,calls,errors",
+    [
+        ("fresh-interactive-auto", False, 1, ["original"], 0),
+        ("inherit-interactive-auto", False, 1, ["inherit-original"], 0),
+        ("fresh-auto", True, 1, ["original"], 0),
+        ("fresh-auto-lost", True, 1, ["original", "none"], 1),
+        ("fresh-auto-failed", True, 1, [], 1),
+        ("fresh-auto-no-name", True, 0, [], 1),
+        ("fresh-manual", False, 0, ["original"], 0),
+    ],
+)
+def test_first_contact_only_selects_automatically_for_new_unspecified_address(
+    portable_enrollment_runner, scenario, scheduled, selected, calls, errors,
+):
+    workspace, run = portable_enrollment_runner
+    result = run(scenario, scheduled)
+    assert result["selections"] == selected
+    assert [call["token_kind"] for call in result["calls"]] == calls
+    assert len(result["errors"]) == errors
+    assert result["token_cleared"] and result["replacement_cleared"]
+    assert result["has_state"] is bool(calls)
+    assert not result["has_pending"] and not result["has_replacement_pending"]
+    assert not any(result["acl_helper_code_presence"])
+    if not calls:
+        assert not result["has_config"] and not result["prompts"]
+        if selected:
+            assert result["errors"][0].startswith("Automatic node selection failed.")
+        return
+    config = json.loads((workspace / "data/config.json").read_text(encoding="utf-8"))
+    assert config["server_url"] == ("https://192.0.2.70" if selected else "http://127.0.0.1:20301")
+    assert "enrollment_token" not in config and "replacement_token" not in config
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Requires native Windows NTFS ACLs")

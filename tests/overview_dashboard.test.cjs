@@ -5,11 +5,10 @@ const test = require('node:test');
 const vm = require('node:vm');
 const source = readStatic();
 const fn = functionLoader(source);
-function harness(agents, query = '') {
-  const state = { agents, overviewOsFilter: 'all', filter: 'offline' };
+function harness(agents) {
+  const state = { agents };
   const context = vm.createContext({
     state, Date, Number, Math, Set, Map,
-    $: () => ({ value: query }),
     deviceTableMiningSnapshot: agent => ({ rows: agent.rows || [] }),
     gpuMetricUuid: gpu => gpu.uuid || '',
     fullGpuPciAddress: gpu => gpu || '',
@@ -17,7 +16,7 @@ function harness(agents, query = '') {
   });
   vm.runInContext([
     'overviewFreshOnlineAgent', 'overviewGpuTelemetry', 'overviewFormatPower',
-    'overviewHashrateGroups', 'overviewFilteredAgents',
+    'overviewHashrateGroups',
   ].map(fn).join('\n'), context);
   return context;
 }
@@ -68,80 +67,42 @@ test('GPU power counts only fresh online reported readings and does not double-c
   assert.equal(h.overviewFormatPower(0), '0 W');
 });
 
-test('overview OS and search filters use real agents without inheriting the device-page status filter', () => {
-  const linux = agent('01', { rows: [row('PEARL', 'pearlhash', 1e12)] });
-  const windows = agent('02', { os_family: 'windows', rows: [row('XMR', 'randomx', 100)] });
-  const h = harness([linux, windows], 'pearl');
-  assert.equal(h.overviewFilteredAgents().length, 1);
-  assert.equal(h.overviewFilteredAgents()[0].id, '01');
-  h.state.overviewOsFilter = 'windows';
-  assert.equal(h.overviewFilteredAgents().length, 0);
-  h.state.overviewOsFilter = 'linux';
-  assert.equal(h.overviewFilteredAgents().length, 1);
-  assert.equal(h.state.filter, 'offline');
+test('the dashboard has no duplicate device list or search bindings', () => {
+  const html = readStatic('index.html');
+  const obsolete = /overviewDevice(?:TableBody|Search|Empty)|data-overview-os/;
+  assert.doesNotMatch(html, obsolete);
+  assert.doesNotMatch(source, obsolete);
+  for (const id of ['dashboardPage', 'devicesPage', 'deviceSearch', 'deviceTableBody']) {
+    assert.ok(html.includes(`id="${id}"`), `missing ${id}`);
+  }
 });
 
-
-test('overview temperature blocks follow reported GPUs, preserve zero, and distinguish unknown states', () => {
+test('device list refresh and empty state work with only the management table present', () => {
+  const table = {};
+  const body = { innerHTML: '', closest: () => table };
+  const empty = { classList: { toggle(_name, hidden) { empty.hidden = hidden; } } };
+  const nodes = {'#deviceTableBody': body, '#deviceEmpty': empty, '#fleetNodeVisibility': {setAttribute() {}}};
+  const rigs = [agent('01')];
   const context = vm.createContext({
-    Date, Number, Math, String, Array,
-    gpuMetricIndex: gpu => Number.isInteger(gpu?.index) ? gpu.index : null,
-    gpuDriverUnavailable: gpu => gpu?.driver_available === false && gpu?.error === 'nvidia_driver_unavailable',
+    $: selector => nodes[selector],
+    $$: () => [],
+    state: {fleetNodesVisible: false},
+    filteredAgents: () => rigs,
+    deviceTableRow: rig => `<tr data-agent-id="${rig.id}"></tr>`,
+    setTableVisible(target, visible) { assert.equal(target, table); table.visible = visible; },
+    bindAgentRows() {}, bindConfigurationRefreshDismiss() {}, bindAgentUpdateDismiss() {},
+    syncConfigurationRefreshClearButton() {},
   });
-  vm.runInContext(['escapeHtml', 'cpuTemperatureC', 'overviewFreshOnlineAgent', 'overviewTemperatureMarkup'].map(fn).join('\n'), context);
-  const rig = agent('01', { metrics: { gpus: [
-    { index: 0, name: 'RTX <4090>', temperature_c: 0 },
-    { index: 1, name: 'RTX 4090', temperature_c: 75 },
-    { index: 2, name: 'RTX 4090', temperature_c: null },
-    { index: 3, name: 'RTX 4090', temperature_c: 55, driver_available: false },
-  ] } });
-  const markup = context.overviewTemperatureMarkup(rig);
-  assert.equal((markup.match(/overview-temperature-chip/g) || []).length, 4);
-  assert.match(markup, /is-normal[^>]+GPU 0 · RTX &lt;4090&gt; · 实际温度 0°C[^>]*>0<\/span>/);
-  assert.match(markup, /is-hot[^>]+GPU 1 · RTX 4090 · 实际温度 75°C[^>]*>75<\/span>/);
-  assert.match(markup, /is-missing[^>]+GPU 2 · RTX 4090 · GPU 温度未上报/);
-  assert.match(markup, /is-error[^>]+GPU 3 · RTX 4090 · 显卡驱动异常/);
-  assert.doesNotMatch(markup, /CPU /);
-  const cpu = context.overviewTemperatureMarkup(agent('cpu', { metrics: { gpus: [], cpu: { temperature_c: 0 } } }));
-  assert.equal((cpu.match(/overview-temperature-chip/g) || []).length, 1);
-  assert.match(cpu, /is-normal is-cpu[^>]+实际 CPU 温度 0°C[^>]*>0<\/span>/);
-  const unknown = context.overviewTemperatureMarkup(agent('unknown', { metrics: { cpu: { temperature_c: 60 } } }));
-  assert.match(unknown, /GPU 清单未上报/);
-  assert.doesNotMatch(unknown, /is-cpu|is-normal/);
-  const offline = context.overviewTemperatureMarkup(agent('offline', { status: 'offline', metrics: { gpus: [{ index: 0, temperature_c: 60 }] } }));
-  assert.match(offline, /is-missing/);
-  assert.doesNotMatch(offline, /is-normal|is-hot/);
-  const stale = context.overviewTemperatureMarkup(agent('stale', { last_seen: new Date(Date.now() - 10 * 60_000).toISOString(), metrics: { gpus: [{ index: 0, temperature_c: 60 }] } }));
-  assert.match(stale, /心跳过期/);
-  assert.doesNotMatch(stale, /is-normal|is-hot/);
-  const malformed = context.overviewTemperatureMarkup(agent('malformed', { metrics: { gpus: [null, { index: 1, temperature_c: 50 }] } }));
-  assert.equal((malformed.match(/overview-temperature-chip/g) || []).length, 2);
-});
-
-test('overview retains row navigation and OS filters without inline mining or update actions', () => {
-  const rig = agent('01');
-  const body = { innerHTML: '', closest: () => ({}) };
-  const empty = { classList: { toggle() {} } };
-  const filters = ['all', 'linux', 'windows'].map(value => ({
-    dataset: { overviewOs: value }, classList: { toggle() {} }, setAttribute() {}, textContent: '',
-  }));
-  const state = { agents: [rig], overviewOsFilter: 'all' };
-  let bound = 0;
-  const context = vm.createContext({
-    state,
-    $: selector => selector === '#overviewDeviceTableBody' ? body : empty,
-    $$: selector => selector === '[data-overview-os]' ? filters : [],
-    overviewFilteredAgents: () => [rig],
-    overviewDeviceRow: () => '<tr data-agent-id="01"></tr>',
-    setTableVisible() {}, bindAgentRows(rows) { bound += 1; assert.equal(rows.length, 0); },
-  });
-  vm.runInContext([fn('bindAgentUpdateDismiss'), fn('renderOverviewDevices')].join('\n'), context);
-  context.renderOverviewDevices();
+  vm.runInContext(fn('renderDevices'), context);
+  context.renderDevices();
   assert.match(body.innerHTML, /data-agent-id="01"/);
-  assert.doesNotMatch(body.innerHTML, /data-mining-action|data-agent-update-release/);
-  assert.equal(bound, 1);
-  assert.equal(filters[0].textContent, '全部设备 (1)');
-  assert.equal(filters[1].textContent, 'Linux (1)');
+  assert.equal(table.visible, true);
+  assert.equal(empty.hidden, true);
+  rigs.length = 0;
+  context.renderDevices();
+  assert.equal(body.innerHTML, '');
+  assert.equal(table.visible, false);
+  assert.equal(empty.hidden, false);
 });
 
 test('split device coin and miner lists retain matching dual-mining order and version-only second line', () => {

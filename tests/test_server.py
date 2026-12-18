@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import ipaddress
 import json
 
 import pytest
@@ -17,7 +18,7 @@ from server.main import create_app
 @pytest.fixture()
 def client(tmp_path: Path):
     settings = Settings(**controller_settings_kwargs(tmp_path))
-    with TestClient(create_app(settings), client=("8.8.4.4", 50000)) as test_client:
+    with TestClient(create_app(settings), client=("198.51.100.20", 50000)) as test_client:
         yield test_client
 
 
@@ -92,7 +93,18 @@ def test_device_workload_endpoint_requires_range_and_uses_bucket_tables(client: 
 
 
 
-def test_enrollment_is_one_time_and_agent_reports_metrics(client: TestClient):
+@pytest.fixture
+def simulated_public_ips(monkeypatch):
+    # Treat only these TEST-NET peers as public for the address precedence tests.
+    default = ipaddress.IPv4Address.is_global
+
+    def is_global(address):
+        return str(address) in {"198.51.100.20", "203.0.113.30"} or default.__get__(address)
+
+    monkeypatch.setattr(ipaddress.IPv4Address, "is_global", property(is_global))
+
+
+def test_enrollment_is_one_time_and_agent_reports_metrics(client: TestClient, simulated_public_ips):
     token = login(client)
     enrollment, agent_id, agent_secret = enroll_agent(client, token)
     duplicate = client.post(
@@ -136,7 +148,7 @@ def test_enrollment_is_one_time_and_agent_reports_metrics(client: TestClient):
             "agent_version": "0.1.0",
             "ip_addresses": ["192.0.2.10"],
             "local_ip_addresses": ["192.168.50.12", "fd00::12"],
-            "public_ip_addresses": ["1.1.1.1"],
+            "public_ip_addresses": ["203.0.113.30"],
             "metrics": {
                 "cpu_percent": 32, "memory_percent": 48, "disk_percent": 51,
                 "gpus": gpu_memory,
@@ -149,11 +161,11 @@ def test_enrollment_is_one_time_and_agent_reports_metrics(client: TestClient):
     agents = client.get("/api/agents", headers=auth(token)).json()
     assert agents[0]["status"] == "online"
     assert agents[0]["metrics"]["cpu_percent"] == 32
-    assert agents[0]["public_ip"] == "8.8.4.4"
+    assert agents[0]["public_ip"] == "198.51.100.20"
     assert agents[0]["local_ip"] == "192.168.50.12"
     assert agents[0]["local_ip_addresses"] == ["192.168.50.12", "fd00::12"]
     detail = client.get(f"/api/agents/{agent_id}", headers=auth(token)).json()
-    assert detail["public_ip"] == "8.8.4.4"
+    assert detail["public_ip"] == "198.51.100.20"
     assert detail["local_ip_addresses"] == ["192.168.50.12", "fd00::12"]
     telemetry = client.get(
         f"/api/agents/{agent_id}/telemetry", headers=auth(token)
@@ -171,7 +183,7 @@ def test_enrollment_is_one_time_and_agent_reports_metrics(client: TestClient):
                FROM agents WHERE id=?""",
             (agent_id,),
         ).fetchone()
-    assert stored["public_ip"] == "8.8.4.4"
+    assert stored["public_ip"] == "198.51.100.20"
     assert json.loads(stored["local_ip_addresses_json"]) == ["192.168.50.12", "fd00::12"]
     assert json.loads(stored["metrics_json"])["gpus"] == gpu_memory
     assert json.loads(stored["inventory_json"])["gpus"] == gpu_memory
@@ -194,7 +206,7 @@ def test_removed_device_tag_ui_keeps_legacy_api_compatibility(client: TestClient
     assert [agent["id"] for agent in filtered.json()] == [agent_id]
 
 
-def test_legacy_heartbeat_ip_addresses_still_supply_lan_network(client: TestClient):
+def test_legacy_heartbeat_ip_addresses_still_supply_lan_network(client: TestClient, simulated_public_ips):
     token = login(client)
     _, agent_id, agent_secret = enroll_agent(client, token)
     heartbeat = client.post(
@@ -209,7 +221,7 @@ def test_legacy_heartbeat_ip_addresses_still_supply_lan_network(client: TestClie
     assert heartbeat.status_code == 200, heartbeat.text
 
     agent = client.get(f"/api/agents/{agent_id}", headers=auth(token)).json()
-    assert agent["public_ip"] == "8.8.4.4"
+    assert agent["public_ip"] == "198.51.100.20"
     assert agent["local_ip_addresses"] == ["10.20.30.40"]
 
 
@@ -224,7 +236,7 @@ def test_heartbeat_rejects_mislabeled_network_addresses(client: TestClient):
         json={
             "hostname": "rig",
             "os_family": "linux",
-            "local_ip_addresses": ["8.8.8.8"],
+            "local_ip_addresses": ["198.51.100.21"],
         },
     )
     invalid_public = client.post(

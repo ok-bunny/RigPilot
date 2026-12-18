@@ -571,7 +571,7 @@ def test_heartbeat_ingests_counter_and_api_enforces_fourteen_day_range(tmp_path:
         admin_password="test-password",
         agent_online_seconds=60,
     )
-    with TestClient(create_app(settings), client=("8.8.4.4", 50000)) as client:
+    with TestClient(create_app(settings), client=("198.51.100.20", 50000)) as client:
         login = client.post(
             "/api/auth/login", json={"username": "admin", "password": "test-password"}
         )

@@ -209,6 +209,10 @@ def assert_controller_allowlists_match(builder, root):
     assert server_allowed == server_actual
     assert "server/miner_adapters/templates.py" in server_allowed
     assert "server/static/.keep" in server_allowed
+    assert {"server/static/login.html", "server/static/login.css", "server/static/login.js",
+            "server/static/index.html", "server/static/app.js", "server/static/styles.css",
+            "server/static/pci-identity-data.js", "server/static/theme-init.js",
+            "server/static/favicon.svg"} <= server_allowed
     assert "server/workload.py" in server_allowed
     assert "server/workload_projection.py" not in server_allowed
     assert "server/flight_v2_storage.py" in server_allowed
