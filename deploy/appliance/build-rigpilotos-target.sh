@@ -1177,6 +1177,12 @@ the token. Never keep rigpilot-enroll.json and rigpilot-replace.json together.
 Before first use, configure RIGPILOT_CONTROLLER_URL in the installed
 /etc/rigpilotos-controller.env and set a unique password for the local user
 on the private target disk. The factory user account is password-locked.
+
+To select the fastest verified HTTPS address at first contact, set
+RIGPILOT_CONTROLLER_URLS instead, with up to ten space-separated addresses
+of the same controller. Quote the whole value in the root-owned file.
+Do not add addresses to the provisioning media. An interrupted exchange
+keeps the selected address. Retain the original file when retrying.
 NVIDIA BAR diagnosis: sudo rigpilot-control pci-bar
 One-time safe recovery: sudo rigpilot-control pci-recovery
 Advanced one-time ACPI fallback: sudo rigpilot-control pci-fallback
