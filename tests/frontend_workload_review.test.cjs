@@ -43,7 +43,7 @@ test('failed settlement write leaves the loaded draft editable and allows a succ
   const ctx=vm.createContext({state,document:{activeElement:null},$:s=>fields[s], WORKLOAD_SETTLEMENT_NOTE_PATH:'/api/workload-settlement-note',
     toast(){},formatTime:()=>'',async api(_path,{body}){ assert.equal(body.expected_revision,2); if (++saves===1) throw Error('暂时无法保存');
       return {settlement_at:body.settlement_at,revision:3}; }});
-  vm.runInContext(['settlementIsoFromLocal','settlementLocalValue','renderWorkloadSettlementNote','saveWorkloadSettlementNote'].map(fn).join('\n'),ctx);
+  vm.runInContext(['settlementIsoFromLocal','settlementLocalValue','renderWorkloadSettlementNote','useSavedSettlementAsWorkloadStart','saveWorkloadSettlementNote'].map(fn).join('\n'),ctx);
   assert.equal(await ctx.saveWorkloadSettlementNote(),false);
   assert.match(status.textContent,/暂时无法保存/);
   assert.equal(input.value,draft); assert.equal(input.readOnly,false); assert.equal(button.disabled,false);
@@ -69,4 +69,70 @@ test('returning from the second miner configuration restores its parent scroll p
   assert.equal(opener.focused,true);
   context.closeFlightMinerConfig({restoreFocus:false});
   assert.equal(form.scrollTop,0);
+});
+
+function savedIntervalFixture() {
+  const now = Date.parse('2026-12-16T10:12:37Z');
+  class Clock extends Date { static now() { return now; } }
+  const fields = {'#workloadFrom':{}, '#workloadTo':{}, '#workloadAgent':{value:'test-device'}, '#workloadError':{}};
+  const buttons = [24,168,336].map(hours => {
+    const b = {dataset:{workloadPreset:String(hours)}};
+    b.classList={remove(){b.active=false;},toggle(_,v){b.active=v;}};
+    return b;
+  });
+  const requests=[];
+  const state={page:'workload', token:'test', workloadFollowSettlement:true, workloadRequestId:0,
+    settlementNoteLoaded:true, settlementNote:{settlement_at:'2026-12-15T13:10:00+08:00',revision:3}};
+  const ctx=vm.createContext({Date:Clock,URLSearchParams,state,WORKLOAD_MAX_RANGE_MS:336*3600000,
+    $:s=>s==='[data-workload-preset].active'?buttons.find(b=>b.active):fields[s],$$:()=>buttons,
+    renderWorkloadSummary(){},renderWorkloadFilterOptions(){},loadWorkloadOwners(){},
+    api(path){return new Promise(resolve=>requests.push({path,resolve}));}});
+  vm.runInContext(['localDateTimeInputValue','applyWorkloadPresetRange','setWorkloadPreset','savedSettlementRange',
+    'workloadRangeForRequest','workloadRefreshDue','refreshWorkloadSummary','settlementLocalValue',
+    'useSavedSettlementAsWorkloadStart'].map(fn).join('\n'),ctx);
+  ctx.setWorkloadPreset(24,false,true);
+  return {state,ctx,fields,buttons,requests};
+}
+
+test('saved settlement replaces the initial sliding day with the saved instant and keeps the device filter',()=>{
+  const {ctx,state,buttons,fields}=savedIntervalFixture();
+  const range=ctx.workloadRangeForRequest();
+  const params=new URL(range.path,'https://example.invalid').searchParams;
+  assert.equal(params.get('from'),'2026-12-15T05:10:00.000Z');
+  assert.equal(params.get('to'),'2026-12-16T10:12:00.000Z');
+  assert.equal(params.get('agent_id'),'test-device');
+  assert.equal(fields['#workloadFrom'].value,ctx.settlementLocalValue(state.settlementNote.settlement_at));
+  assert.ok(!buttons.some(b=>b.active));
+  ctx.setWorkloadPreset(168,false);
+  assert.equal(ctx.workloadRangeForRequest().to-ctx.workloadRangeForRequest().from,168*3600000);
+  assert.equal(ctx.useSavedSettlementAsWorkloadStart(),true);
+  assert.equal(ctx.workloadRangeForRequest().from.valueOf(),range.from.valueOf());
+});
+
+test('new saved boundary supersedes an in-flight read even if the new range is invalid',async()=>{
+  const {ctx,state,requests}=savedIntervalFixture();
+  const first=ctx.refreshWorkloadSummary();
+  assert.equal(ctx.workloadRefreshDue(),false);
+  state.settlementNote.settlement_at='2026-11-05T00:00:00Z';
+  assert.equal(ctx.workloadRefreshDue(),true);
+  assert.equal(await ctx.refreshWorkloadSummary(),false);
+  assert.match(state.workloadError,/14 天/);
+  assert.equal(state.workloadLoading,false);
+  requests[0].resolve({stale:true});
+  assert.equal(await first,false);
+  assert.equal(state.workload,undefined);
+  assert.equal(requests.length,1);
+  ctx.setWorkloadPreset(24,false);
+  assert.equal(ctx.workloadRangeForRequest().to-ctx.workloadRangeForRequest().from,24*3600000);
+});
+
+test('empty, unavailable and future settlements cannot silently substitute an unrelated interval',()=>{
+  const {ctx,state}=savedIntervalFixture();
+  state.settlementNote={legacy_note:'historical text',settlement_at:null};
+  assert.equal(ctx.workloadRangeForRequest().to-ctx.workloadRangeForRequest().from,24*3600000);
+  state.settlementNoteLoaded=false;state.settlementNoteError='unavailable';
+  assert.throws(()=>ctx.workloadRangeForRequest(),/未能读取/);
+  state.settlementNoteLoaded=true;
+  state.settlementNote.settlement_at='2026-12-16T10:15:00Z';
+  assert.throws(()=>ctx.workloadRangeForRequest(),/结算/);
 });

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -549,13 +550,20 @@ def test_uncertain_first_request_retains_its_mode_and_pending(installer_registra
 @pytest.fixture
 def first_config_selection(tmp_path):
     source = INSTALLER.read_text()
-    start = source.index("    # A pre-supplied code selects unattended first registration.")
+    start = source.index("    NEW_CONFIG=1\n", source.index("NEW_CONFIG=0\n"))
     end = source.index('    CONFIG_STAGE="${CONFIG_DIR}/.config.json.install.$$"', start)
     block = source[start:end]
+    selector = tmp_path / "RigPilotAgent"
+    selector.write_text("""#!/bin/bash
+set -eu
+[[ $# -eq 1 && $1 == --select-controller-node && -z ${RIGPILOT_ENROLLMENT_TOKEN+x} && -z ${RIGPILOT_REPLACEMENT_TOKEN+x} ]]
+echo https://winner.example.test
+""")
+    selector.chmod(0o700)
     harness = tmp_path / "config-choice-only.sh"
     harness.write_text(
         "set -Eeuo pipefail\n" + _secret_bootstrap(source)
-        + "\nCONTROLLER_DEFAULT=https://controller.example.invalid\n"
+        + f"\nSOURCE_ROOT={shlex.quote(str(tmp_path))}\nCONTROLLER_DEFAULT=auto\n"
         + _function(source, "fail") + "\n"
         + "python3 -c 'import os,sys; sys.exit(int(any(k in os.environ for k in (\"RIGPILOT_ENROLLMENT_TOKEN\", \"RIGPILOT_REPLACEMENT_TOKEN\", \"INSTALL_ENROLLMENT_TOKEN\", \"INSTALL_REPLACEMENT_TOKEN\"))))'\n"
         + block
@@ -575,7 +583,7 @@ def first_config_selection(tmp_path):
     ("RIGPILOT_ENROLLMENT_TOKEN", NEW_CODE),
     ("RIGPILOT_REPLACEMENT_TOKEN", REPLACEMENT_CODE),
 ])
-def test_unattended_new_config_requires_controller_url_and_device_name(first_config_selection, token_var, token):
+def test_unattended_new_config_preserves_explicit_controller_and_device_name(first_config_selection, token_var, token):
     values = {
         token_var: token,
         "RIGPILOT_CONTROLLER_URL": "https://controller.example.test",
@@ -684,3 +692,12 @@ def test_image_firstboot_saved_identity_migrates_retired_keys_without_reclaim(tm
         assert retired not in settings
     assert settings['advertise_ssh'] is True and settings['advertise_sftp'] is True
 
+
+
+@pytest.mark.parametrize('endpoint',[{}, {'RIGPILOT_CONTROLLER_URL':'auto'}])
+@pytest.mark.parametrize('key,code',[('RIGPILOT_ENROLLMENT_TOKEN', NEW_CODE),('RIGPILOT_REPLACEMENT_TOKEN',REPLACEMENT_CODE)])
+def test_install_auto_pins_verified_winner_without_leaking_token(first_config_selection,endpoint,key,code):
+    r=first_config_selection({**endpoint,key:code,'RIGPILOT_DEVICE_NAME':'fresh-device'})
+    assert r.returncode==0,r.stderr
+    assert 'controller=https://winner.example.test' in r.stdout
+    assert code not in r.stdout+r.stderr

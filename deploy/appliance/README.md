@@ -1,6 +1,6 @@
 # RigPilotOS image recipe
 
-This directory contains the Linux disk builder, its Ubuntu 24.04 amd64 filesystem overlay, first-boot enrollment, the NVIDIA runtime checks, and the console and memory verification tools. The current recipe is **RigPilotOS 0.2.15**. Supply your own Linux Agent full archive and the build inputs below. This repository contains the recipe only.
+This directory contains the Linux disk builder, its Ubuntu 24.04 amd64 filesystem overlay, first-boot enrollment, the NVIDIA runtime checks, and the console and memory verification tools. The current recipe is **RigPilotOS 0.2.16**. Supply your own Linux Agent full archive and the build inputs below. This repository contains the recipe only.
 
 ## Inputs and build
 
@@ -19,6 +19,8 @@ From the repository root, run `sh scripts/prepare-unix-modes.sh` before building
 
 Configure each private device copy before first boot. In its root filesystem, create `/etc/rigpilotos-controller.env` as root with mode `0600`. Set `RIGPILOT_CONTROLLER_URL` to the HTTPS base URL of your own controller. This file contains a single line such as `RIGPILOT_CONTROLLER_URL=https://controller.example.invalid`. Replace the example hostname. The factory `user` and `root` accounts are password-locked. For local console access, set a unique password for `user` on the private copy with `passwd user` inside the mounted target chroot.
 
+For automatic selection, set `RIGPILOT_CONTROLLER_URLS` instead of `RIGPILOT_CONTROLLER_URL`. Quote the entire space-separated value in the same root-owned file. List at most ten distinct HTTPS addresses serving **the same controller**. First boot sends one anonymous health check to each address and selects the fastest valid response. It verifies certificates and the enrollment protocol, rejects redirects and keeps the chosen address for interrupted exchanges. The removable media cannot override the destination. To enable failover after enrollment, prepare a private [Agent build](../BUILD-AND-TEST-GATES.md#controller-addresses) with the same trusted origins.
+
 Generate a one-time enrollment token on your controller. On the separate provisioning partition, copy `rigpilot-enroll.example.json` to `rigpilot-enroll.json` and replace its placeholder. Boot with wired networking. The first-boot service waits for the controller, enrolls the Agent, and consumes the provisioning file after the installation completes. Keep any files containing real tokens or device credentials on that private device.
 
 ## Verify
@@ -27,10 +29,11 @@ Generate a one-time enrollment token on your controller. On the separate provisi
 
 ## 中文说明
 
-这里提供 RigPilotOS 0.2.15（Ubuntu 24.04 amd64）镜像的 Linux 构建配方、首次接入服务、NVIDIA 守护配置和验收工具。镜像、NVIDIA 安装程序、Ubuntu 安装包和部署身份需由构建者自行准备。
+这里提供 RigPilotOS 0.2.16（Ubuntu 24.04 amd64）镜像的 Linux 构建配方、首次接入服务、NVIDIA 守护配置和验收工具。镜像、NVIDIA 安装程序、Ubuntu 安装包和部署身份需由构建者自行准备。
 
 构建前在仓库根目录运行 `sh scripts/prepare-unix-modes.sh`，恢复构建器和镜像启动脚本的执行权限。
 
 1. 先生成 Linux Agent 全量包，再准备以上三份 Ubuntu 软件包和对应版本的 NVIDIA 安装程序。构建器逐项校验哈希。使用专用空白目标磁盘，通过 `--help` 核对参数；构建器会擦除已确认的目标盘。
 2. 在每台设备的独立磁盘副本中设置 `/etc/rigpilotos-controller.env`，文件归 root 所有，权限 `0600`，变量 `RIGPILOT_CONTROLLER_URL` 指向自己的 HTTPS 控制端。需要本地登录时，在该副本的 chroot 内用 `passwd user` 设置独立密码。
-3. 将控制端新生成的一次性接入码填入配置分区的 `rigpilot-enroll.json`，连接有线网络后启动。在测试环境中使用上文的 pytest、串口或内存工具验收。
+3. 如需首次接入自动测速，可改用 `RIGPILOT_CONTROLLER_URLS`，两个变量只设一个。多地址用空格分隔，整体加引号，限同一控制端的十个以内 HTTPS 地址。首次注册或继承时，系统校验证书与接入协议，选用响应最快的有效地址。中断重试沿用已选地址。运行时自动切换还需在私有 Agent 包中配置相同的信任列表。
+4. 将控制端新生成的一次性接入码填入配置分区的 `rigpilot-enroll.json`。继承设备时改用 `rigpilot-replace.json` 和继承码。两份文件只能保留一份，均不能指定接入地址。连接有线网络后启动，在测试环境中使用上文的 pytest、串口或内存工具验收。

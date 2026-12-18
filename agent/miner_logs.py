@@ -28,13 +28,13 @@ from .managed_miners import (
     MANAGED_MINER_TYPES,
     MINER_ADAPTERS,
     ManagedMinerError,
+    observe_miner_replacement,
     ManagedMinerManager,
     _managed_role_runtime,
     _wsl_identity_from_record,
 )
 from .process_identity import (
     managed_process_argv_matches_record,
-    securely_rebind_managed_process,
 )
 from .wsl_mining import (
     WslMiningError,
@@ -223,7 +223,8 @@ def _is_running(
             # or rebinding host wrapper processes.
             if wsl_record:
                 return False
-            return securely_rebind_managed_process(
+            return observe_miner_replacement(
+                config=config,
                 state_path=runtime / "managed-miner-process.json",
                 record=record,
                 recorded_path=recorded,

@@ -1179,6 +1179,31 @@ class Database:
             ),
         )
 
+    @staticmethod
+    def prune_transient_logs(
+        db: sqlite3.Connection, *, now: str, retention_minutes: int, max_rows: int = 128,
+    ) -> int:
+        """Remove one batch of finished live snapshots in the caller's transaction."""
+        if type(max_rows) is not int or max_rows < 1:
+            raise ValueError("max_rows must be a positive integer")
+        if type(retention_minutes) is not int or retention_minutes < 1:
+            raise ValueError("retention_minutes must be a positive integer")
+        cutoff = datetime.fromisoformat(now) - timedelta(minutes=retention_minutes)
+        return db.execute(
+            """DELETE FROM commands WHERE rowid IN (
+                   SELECT c.rowid FROM commands c
+                   WHERE c.is_transient=1 AND c.action='collect_miner_logs'
+                     AND c.status IN ('succeeded','failed','cancelled','expired')
+                     AND julianday(c.finished_at) < julianday(?)
+                     AND NOT EXISTS (SELECT 1 FROM configuration_refreshes WHERE command_id=c.id)
+                     AND NOT EXISTS (SELECT 1 FROM agent_update_jobs WHERE command_id=c.id)
+                     AND c.id NOT IN (SELECT post_update_command_id FROM agent_update_jobs
+                                      WHERE post_update_command_id IS NOT NULL)
+                   ORDER BY c.rowid LIMIT ?
+               )""",
+            (cutoff.isoformat(), max_rows),
+        ).rowcount
+
     def prune_telemetry(
         self,
         retention_days: int,

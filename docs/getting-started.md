@@ -131,6 +131,16 @@ Open **设备** (Devices). First check the last heartbeat. The mining filter ans
 - On a phone, **表格** switches to the full table and **卡片** switches back. Tap a rig's name to open its details.
 - For a rig reporting GPUs, open **显卡**. The [24-hour chart and GPU monitor](rig-details.png) show the selected rig's data. A newly enrolled rig may have no samples yet. GPU power excludes the rest of the host.
 
+## Optional connection settings
+
+For a single controller, keep using `server_url`. The public build ships with an empty list. Skip this section if you only have one way to reach your controller.
+
+1. For multiple ways to reach the **same controller**, set `RIGPILOT_CONTROLLER_NODES` in your private `.env` to 2–10 distinct HTTPS origins, separated by commas. Run `docker compose up -d`. Check certificates and verify that each origin reaches the same deployment.
+2. For automatic selection at enrollment and failover during operation, set `TRUSTED_ORIGINS` in a private build copy of [bootstrap_origins.py](../agent/bootstrap_origins.py) before packaging the Agent. Use the same trusted origins on both sides. Keep this configuration out of source control. For image builds, follow the [first-boot guide](../deploy/appliance/README.md).
+3. Test one online device from **设备** first. Request a latency check and wait for the device's result. After a switch, confirm a fresh heartbeat before using the batch action. A latency check alone does not change the connection.
+
+The eye icon in the device list and detail view toggles address visibility. Hiding an address on screen does not restrict an authorized user's access to the data.
+
 ## Optional first flight sheet
 
 Once the heartbeat is stable, you can prepare mining settings in the dashboard. Creating a **new** flight sheet lets you review its choices before assigning any devices.

@@ -102,6 +102,30 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
+    # Installer helpers are separate from the Agent runtime. Accept no
+    # credentials or unrelated options and never start a heartbeat here.
+    if "--select-controller-node" in arguments or "--active-controller-node" in arguments:
+        from .controller_nodes import ControllerNodes, select_bootstrap_node
+        from .state import load_state
+
+        try:
+            if arguments == ["--select-controller-node"]:
+                url = select_bootstrap_node()
+            elif len(arguments) == 3 and arguments[:2] == ["--active-controller-node", "--config"]:
+                config = load_config(arguments[2])
+                nodes = ControllerNodes(config)
+                identity = load_state(config.state_file, repair_mode=False)
+                if identity:
+                    nodes.bind(identity)
+                url = nodes.active
+            else:
+                print("rigpilot-agent: invalid node helper arguments", file=sys.stderr)
+                return 2
+        except (RuntimeError, ValueError, OSError):
+            print("rigpilot-agent: no verified controller available", file=sys.stderr)
+            return 2
+        print(url)
+        return 0
     memory_worker_flag = "--nvidia-memory-worker"
     if memory_worker_flag in arguments:
         if arguments != [memory_worker_flag]:

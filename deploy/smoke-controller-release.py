@@ -138,10 +138,13 @@ def runtime_contract(files: dict[str, bytes], manifest: dict) -> tuple[dict, str
     cache = tags[0]
     require(cache == manifest["version"] or cache.startswith(manifest["version"] + "-"),
             "cache revision does not identify this release")
-    for name in ("server/static/index.html",):
+    for name in ("server/static/index.html", "server/static/login.html"):
         current = re.findall(r"[?&]v=([^\"'& >]+)", files[name].decode("utf-8"))
         require(bool(current) and all(item == cache or item.startswith(cache + "-") for item in current),
                 "HTML cache revisions disagree")
+    for suffix in ("css", "js"):
+        resource = "server/static/login." + suffix
+        require(bool(files.get(resource)), "login resource missing: " + resource)
     return target, cache
 
 

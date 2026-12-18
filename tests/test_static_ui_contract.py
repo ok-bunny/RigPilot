@@ -38,15 +38,14 @@ def test_login_forms_start_empty_and_keep_password_manager_sections_distinct():
         encoding="utf-8"
     )
 
-    controller_inputs = (
-        index_html.split('<form id="loginForm"', 1)[1].split("</form>", 1)[0],
-    )
-    for form in controller_inputs:
-        assert 'value="admin"' not in form
-        assert 'autocomplete="section-rigpilot-controller username"' in form
-        assert 'autocomplete="section-rigpilot-controller current-password"' in form
-        assert 'autocapitalize="none"' in form
-        assert 'spellcheck="false"' in form
+    login = (ROOT / "server/static/login.html").read_text(encoding="utf-8")
+    assert 'id="loginForm"' not in index_html
+    form = login.split('<form id="loginForm"', 1)[1].split("</form>", 1)[0]
+    assert 'value="admin"' not in form
+    assert 'autocomplete="section-rigpilot-controller username"' in form
+    assert 'autocomplete="section-rigpilot-controller current-password"' in form
+    assert 'autocapitalize="none"' in form
+    assert 'spellcheck="false"' in form
     assert 'id="currentUsername">admin<' not in index_html
     assert 'id="currentUsername">—<' in index_html
     assert "只有 admin 可以" not in index_html
@@ -60,8 +59,10 @@ def test_credential_inputs_keep_native_password_manager_rendering_and_narrow_siz
         encoding="utf-8"
     )
 
+    login = (ROOT / "server/static/login.html").read_text(encoding="utf-8")
+    login_styles = (ROOT / "server/static/login.css").read_text(encoding="utf-8")
     for field_id, document in (
-        ("password", index_html),
+        ("password", login),
         ("newPassword", index_html),
     ):
         field = re.search(rf'<input[^>]*id="{field_id}"[^>]*>', document)
@@ -73,7 +74,8 @@ def test_credential_inputs_keep_native_password_manager_rendering_and_narrow_siz
     assert 'input[type="password"] {' not in styles
     assert "font: -webkit-small-control" not in styles
     assert "@supports (-webkit-touch-callout: none)" not in styles
-    autofill_rule = styles.split(".login-panel input:-webkit-autofill,", 1)[1].split(
+    assert re.search(r"^input \{[^}]*font-size: 16px", login_styles, re.MULTILINE)
+    autofill_rule = login_styles.split("input:-webkit-autofill {", 1)[1].split(
         "}", 1
     )[0]
     assert "-webkit-text-fill-color" in autofill_rule
@@ -86,13 +88,10 @@ def test_credential_inputs_keep_native_password_manager_rendering_and_narrow_siz
 
 
 def test_successful_login_clears_password_before_entering_application():
-    app_js = (ROOT / "server" / "static" / "app.js").read_text(encoding="utf-8")
-    login = app_js.split("async function login(event)", 1)[1].split(
-        "function logout", 1
-    )[0]
-
-    request_end = login.index('$("#password").value = "";')
-    enter_app = login.index("await enterApp();")
+    script = (ROOT / "server/static/login.js").read_text(encoding="utf-8")
+    login = script.split("async function signIn(", 1)[1]
+    request_end = login.index('password.value = "";')
+    enter_app = login.index("await openConsole(token);")
     assert request_end < enter_app
 
 
@@ -436,10 +435,10 @@ def test_device_tables_split_mining_identity_and_put_last_seen_under_status():
     assert 'title="最后在线：' in status
     assert "configurationRefreshBadge(agent)" in status
     assert "agentUpdateStatusMarkup(agent)" in status
-    assert ":is(.fleet-device-table, .overview-device-table) .device-status-stack" in styles
+    assert ".fleet-device-table .device-status-stack" in styles
     assert "grid-auto-rows: max-content; justify-items: center" in styles
-    assert ":is(.fleet-device-table :is(th, td).fleet-col-status, .overview-device-table :is(th, td):nth-child(2)) { text-align: center; }" in styles
-    assert ":is(.fleet-device-table th.fleet-col-status, .overview-device-table th:nth-child(2)) { white-space: normal; line-height: 1.3; }" in styles
+    assert ".fleet-device-table :is(th, td).fleet-col-status { text-align: center; }" in styles
+    assert ".fleet-device-table th.fleet-col-status { white-space: normal; line-height: 1.3; }" in styles
     assert ".device-status-stack .device-last-seen { display: block; min-width: 0; max-width: 100%; color: var(--muted); font-family: inherit; font-size: 11px; font-weight: 500; line-height: 1.4;" in styles
     assert "overflow-wrap: anywhere; text-align: center; white-space: normal;" in styles
     assert "agent.hostname" not in row and "agent.note" not in row
@@ -470,7 +469,7 @@ def test_device_tables_split_mining_identity_and_put_last_seen_under_status():
     assert ".device-table.fleet-device-table .gpu-utilization-list { width: 100%; flex-wrap: wrap; column-gap: 4px; row-gap: 8px; }" in table_css
     assert ".fleet-device-table col.fleet-col-status { width: 8%; }" in table_css
     assert ".fleet-device-table col.fleet-col-coin { width: 5.5%; }" in table_css
-    assert ".device-table:is(.fleet-device-table, .overview-device-table) :is(th, td) { padding-right: 6px; padding-left: 6px; text-align: left; }" in table_css
+    assert ".device-table.fleet-device-table :is(th, td) { padding-right: 6px; padding-left: 6px; text-align: left; }" in table_css
     assert ".fleet-device-table .device-status-stack .status-pill { white-space: nowrap; }" in table_css
     assert "fleet-col-last-seen" not in table_css and "device-mining-task" not in table_css
     assert "height: 48px; min-height: 48px" in table_css
@@ -484,27 +483,6 @@ def test_device_tables_split_mining_identity_and_put_last_seen_under_status():
 
     assert "min-width: 1500px;" not in styles
     assert ".device-list-page.active {" in styles
-
-    overview = html.split('<table class="device-table overview-device-table">', 1)[1].split("</thead>", 1)[0]
-    for before, after in (("挖矿软件", "CPU/GPU 概览"), ("CPU/GPU 概览", "算力"), ("算力", "GPU 功耗")):
-        assert overview.index(before) < overview.index(after)
-    assert "状态/<wbr>最后在线时间</th>" in overview
-    assert "<th>最后在线</th>" not in overview
-    overview_row = app_js.split("function overviewDeviceRow(agent)", 1)[1].split(
-        "function renderOverviewDevices", 1
-    )[0]
-    assert 'deviceStatusCellMarkup(agent)' in overview_row
-    assert "agent.hostname" not in overview_row and "agent.note" not in overview_row
-    assert overview_row.index("overviewTemperatureMarkup(agent)") < overview_row.index(
-        'deviceMiningColumnMarkup(mining, "hashrate")'
-    ) < overview_row.index("${power}</td>")
-    assert "overviewTemperatureMarkup(agent)" in overview_row
-    assert '<small>' not in overview_row.split('class="device-ident"', 1)[1].split("</td>", 1)[0]
-    assert ".overview-device-table :is(th, td):nth-child(7)" in styles
-    assert ".overview-device-table :is(th, td):nth-child(8)" not in styles
-    assert ".overview-device-table :is(th, td):nth-child(5) { width: 27%; }" in styles
-    assert ".overview-temperature-list { display: flex; flex-wrap: wrap; align-items: center; gap: 6px;" in styles
-    assert ".overview-device-table :is(th, td):last-child { text-align: left; white-space: nowrap; }" in styles
 
 
 def test_device_list_gpu_efficiency_requires_complete_per_gpu_hashrate_and_power():
@@ -541,7 +519,7 @@ def test_device_list_gpu_efficiency_requires_complete_per_gpu_hashrate_and_power
     aligned_rule = styles.split(".fleet-device-table :is(.device-mining-coin, .device-mining-miner, .device-mining-hashrate) {", 1)[1].split("}", 1)[0]
     assert "height: 48px; min-height: 48px" in aligned_rule
     assert "grid-template-rows: 18px 18px" in aligned_rule
-    assert ".device-table:is(.fleet-device-table, .overview-device-table) :is(th, td) { padding-right: 6px; padding-left: 6px; text-align: left; }" in styles
+    assert ".device-table.fleet-device-table :is(th, td) { padding-right: 6px; padding-left: 6px; text-align: left; }" in styles
     assert ".fleet-device-table :is(.device-mining-coin-list, .device-mining-miner-list, .device-mining-hashrate-list) { width: 100%; min-width: 0;" in styles
     mining_row_rule = styles.split(".device-mining-row {", 1)[1].split("}", 1)[0]
     assert "align-content: start" in mining_row_rule
@@ -1147,7 +1125,7 @@ def test_controller_status_panel_version_and_dashboard_order_are_explicit():
     assert 'id="controllerVersion"' in html
     assert 'id="controllerStatusGrid"' in html
     assert 'id="controllerStatusMeta"' in html
-    assert html.index('class="summary-grid overview-summary-grid"') < html.index('class="panel hashrate-history-panel"') < html.index('class="panel overview-device-panel"')
+    assert html.index('class="summary-grid overview-summary-grid"') < html.index('class="panel hashrate-history-panel"') < html.index('id="pearlCalculator"') < html.index('id="devicesPage"')
     assert html.index('id="accessPage"') < html.index('class="panel controller-status-panel"')
     assert "<h2>设备状态</h2>" not in html
     assert "<h2>机群健康度</h2>" not in html
@@ -2438,7 +2416,7 @@ def test_r8_coin_summary_and_history_keep_each_coin_visible():
 
     summary = html.split('class="summary-card summary-hashrate"', 1)[1].split("</article>", 1)[0]
     renderer = app_js.split("function renderOverviewAggregateSummary()", 1)[1].split(
-        "function overviewFilteredAgents", 1
+        "function renderDevices()", 1
     )[0]
     assert 'id="summaryHashrateGroups"' in summary
     assert 'role="list"' in summary
@@ -2490,7 +2468,7 @@ def test_r9_charcoal_controls_login_and_detail_cta_share_their_intended_cascade(
     assert '--panel: #2d3137' in styles
     assert '--gpu-normal: #7fb643' in styles
     assert '.gpu-temperature-badge.is-normal { color: var(--accent-ink); background: var(--gpu-normal); }' in styles
-    assert '.overview-temperature-chip.is-normal { color: var(--accent-ink); background: var(--gpu-normal); }' in styles
+    assert '.device-table .gpu-temperature-badge.is-normal' in styles
     assert ':where(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]), select, textarea)' in styles
     assert ':where(input, select, textarea) { min-height: 40px' not in styles
     assert 'input[type="file"]:not([hidden]) { display: block; box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%;' in styles
@@ -2498,11 +2476,11 @@ def test_r9_charcoal_controls_login_and_detail_cta_share_their_intended_cascade(
     assert '.security-inline { display: grid;' in styles
     assert 'border-radius: var(--radius); background: var(--panel-2);' in styles
 
-    login_base = styles.index('.login-shell { min-height: 100vh;')
-    login_mobile = styles.index('.login-shell { grid-template-columns: 1fr; }')
-    compact_workspace = styles.index('/* Compact charcoal and amber workspace.')
-    assert login_base < login_mobile < compact_workspace
-    assert '.login-shell { grid-template-columns: minmax(420px, 1.15fr)' not in styles[compact_workspace:]
+    assert ".login-shell" not in styles and ".rack-art" not in styles
+    login = (ROOT / "server/static/login.css").read_text(encoding="utf-8")
+    assert login.index(".entry {") < login.index("@media(max-width: 480px)")
+    assert ".entry[hidden] { display: none; }" in login
+    assert "#sessionPanel" in styles and "#sessionPanel" in login
     assert '.device-flight-summary > button { min-height: 38px; grid-column: 1 / -1; justify-self: end;' in styles
     assert '.device-flight-summary > button { width: calc(100% - 24px); justify-self: stretch; }' in styles
     # The single adaptive layout keeps summary content (icons, captions)
@@ -2522,3 +2500,30 @@ def test_flight_and_gpu_controls_have_active_layout_rules():
         (".gpu-batch-reset-option", "flex"),
     ):
         assert re.search(re.escape(selector) + r"\s*\{[^{}]*\bdisplay:\s*" + display + r"\b", active)
+
+
+def test_only_public_login_page_contains_sign_in_controls():
+    html = (ROOT / "server" / "static" / "index.html").read_text(encoding="utf-8")
+    login = (ROOT / "server/static/login.html").read_text(encoding="utf-8")
+    app = (ROOT / "server/static/app.js").read_text(encoding="utf-8")
+    for marker in ("loginView", "loginForm", "loginError", "password", "username"):
+        assert f'id="{marker}"' not in html
+        assert f'$("#{marker}")' not in app
+    assert 'id="appView"' in html and 'id="appView"' not in login
+    assert "async function login(" not in app
+    assert 'id="retryConsole"' in login and 'id="exitConsole"' in login
+    assert 'class="hero-copy"' not in login
+    assert "矿场设备管理" not in login
+    assert "集中监控 Ubuntu 与 Windows" not in login
+    assert "rack-art" not in login + html and "rack-level" not in login + html
+    assert 'id="loginForm"' in login and "登录控制台" in login
+
+
+def test_session_node_and_package_events_have_audit_labels():
+    script = (ROOT / "server/static/app.js").read_text(encoding="utf-8")
+    labels = script.split("const auditNames = {", 1)[1].split("};", 1)[0]
+    for action in (
+        "session_revoked", "controller_node_latency_requested", "controller_node_latency_completed",
+        "controller_node_latency_interrupted", "miner_package_repaired", "miner_package_cleanup_pending",
+    ):
+        assert re.search(rf'^  {action}: "[^"]*[一-龥]', labels, re.MULTILINE)

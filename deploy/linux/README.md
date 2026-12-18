@@ -34,6 +34,11 @@ installing dependencies or compiling anything:
 bash deploy/linux/build-ubuntu-portable.sh --check-build-host
 ```
 
+For initial enrollment or replacement, enter your HTTPS controller URL. A
+[private build](../BUILD-AND-TEST-GATES.md#controller-addresses) can supply
+trusted origins for automatic selection. The public source has an empty
+trust list. Interrupted attempts keep their previous destination.
+
 The archive supports foreground portable use and a fixed systemd installation.
 The installer preserves `/etc/rigpilot-agent` and `/var/lib/rigpilot-agent` on
 an upgrade. One manual systemd installation enables `agent_update.v1` through

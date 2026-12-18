@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 import secrets
 import tempfile
 import threading
@@ -33,6 +35,49 @@ def _env_bool(name: str, default: bool = False) -> bool:
     )
 
 
+# Keep these special-use ranges aligned with the Agent and browser. Python
+# releases differ in how ipaddress.is_global classifies some of them.
+_EXCLUDED_IPV4 = tuple(ipaddress.IPv4Network(cidr) for cidr in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+    "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
+    "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24",
+    "203.0.113.0/24", "224.0.0.0/3",
+))
+
+
+def controller_node_origin(value: object) -> str:
+    """Accept HTTPS DNS or public IPv4 origins without resolving the address."""
+    if isinstance(value, str) and value.isascii():
+        match = re.fullmatch(r"https://([a-z0-9.-]{3,253})/?", value.lower())
+        if match:
+            host = match[1]
+            labels = host.split(".")
+            if (
+                len(labels) >= 2
+                and labels[-1] not in {"localhost", "local"}
+                and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                        for label in labels)
+            ):
+                # Never treat shorthand, hex or malformed IP addresses as DNS.
+                if re.fullmatch(r"[0-9]+|0x[0-9a-f]*", labels[-1]):
+                    address = ipaddress.IPv4Address(host)
+                    if str(address) != host or any(address in block for block in _EXCLUDED_IPV4):
+                        raise ValueError("Controller IPv4 node must use a canonical public address")
+                return f"https://{host}"
+    raise ValueError("Controller node must be an HTTPS DNS or public IPv4 origin without a port or path")
+
+
+def _controller_nodes(values: object) -> tuple[str, ...]:
+    if isinstance(values, str):
+        values = tuple(part.strip(" ") for part in values.split(",")) if values.strip(" ") else ()
+    if not isinstance(values, (tuple, list)) or (values and not 2 <= len(values) <= 10):
+        raise ValueError("RIGPILOT_CONTROLLER_NODES requires 2 to 10 origins or an empty list")
+    nodes = tuple(controller_node_origin(value) for value in values)
+    if len(set(nodes)) != len(nodes):
+        raise ValueError("RIGPILOT_CONTROLLER_NODES contains duplicate origins")
+    return nodes
+
+
 @dataclass(slots=True)
 class Settings:
     data_dir: Path
@@ -54,11 +99,14 @@ class Settings:
     # archives.  Keeping an independent ceiling lets operators accept large
     # miner bundles without also accepting unexpectedly large Agent uploads.
     max_agent_release_bytes: int = 536_870_912
+    controller_nodes: tuple[str, ...] = ()
+
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir).resolve()
         self.database_path = Path(self.database_path).resolve()
         self.secret_key = _validate_secret_key(self.secret_key)
         self.admin_username = _validate_admin_username(self.admin_username)
+        self.controller_nodes = _controller_nodes(self.controller_nodes)
         _validate_int_range("session_hours", self.session_hours, 1, 24 * 30)
         _validate_int_range(
             "agent_online_seconds", self.agent_online_seconds, 5, 60 * 60
@@ -113,6 +161,7 @@ class Settings:
             session_hours=int(os.getenv("RIGPILOT_SESSION_HOURS", "12")),
             agent_online_seconds=int(os.getenv("RIGPILOT_AGENT_ONLINE_SECONDS", "45")),
             require_https_for_agents=_env_bool("RIGPILOT_REQUIRE_HTTPS", False),
+            controller_nodes=_controller_nodes(os.getenv("RIGPILOT_CONTROLLER_NODES", "")),
             telemetry_retention_days=int(
                 os.getenv("RIGPILOT_TELEMETRY_RETENTION_DAYS", "2")
             ),

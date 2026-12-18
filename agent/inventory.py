@@ -42,13 +42,13 @@ from .miner_packages import _retired_managed_package_type
 from .linux_gpu_telemetry import canonical_pci_id, collect_gpu_snapshot, compact_snapshot
 from .managed_miners import (
     ManagedMinerError,
+    observe_miner_replacement,
     _managed_role_runtime,
     _wsl_identity_from_record,
     load_pending_secondary_marker,
 )
 from .process_identity import (
     managed_process_argv_matches_record,
-    securely_rebind_managed_process,
 )
 from .wsl_mining import (
     WSL_GPU_MINING_CAPABILITY,
@@ -1469,14 +1469,15 @@ def _managed_process_truth(
         except (OSError, ValueError):
             return "error", False, "managed miner executable is outside the package directory", record
 
-    def try_rebind() -> tuple[dict[str, Any], Any] | None:
+    def try_rebind() -> dict[str, Any] | None:
         # WSL's host wrapper is a one-to-one launch identity.  Guessing another
         # wsl.exe process could bind this record to a different distro command,
         # so v3 records deliberately never use the native watchdog scan.
         if wsl_record:
             return None
         assert config.managed_miner_runtime_dir is not None
-        return securely_rebind_managed_process(
+        return observe_miner_replacement(
+            config=config,
             state_path=(
                 config.managed_miner_runtime_dir / "managed-miner-process.json"
             ),
@@ -1489,8 +1490,7 @@ def _managed_process_truth(
     def rebound_or_stale(message: str) -> tuple[str, bool, str | None, dict[str, Any] | None]:
         rebound = try_rebind()
         if rebound is not None:
-            rebound_record, _process = rebound
-            return "running", True, None, rebound_record
+            return "running", True, None, rebound
         return "stale", False, message, record
 
     try:
@@ -3112,6 +3112,16 @@ def collect_mining_status(
             return _retired_mining_status(result, retired_type)
         result["process_verified"] = process_verified
         result["process_error"] = process_error
+        recovered_srb = bool(process_record and process_record.get("_srb_observed"))
+        if recovered_srb and (
+            not result["configured"] or not managed_stats
+            or managed_stats.get("api_port") != process_record["api_port"]
+            or managed_stats.get("flight_sheet_id") != process_record["flight_sheet_id"]
+        ):
+            process_state = "stale"
+            result["state"] = "stale"
+            result["process_verified"] = False
+            result["process_error"] = "SRBMiner status changed during recovery"
         if process_state == "running":
             if (
                 process_record is not None
@@ -3150,7 +3160,16 @@ def collect_mining_status(
                         process_record,
                         gpu_snapshot,
                     )
-                    if api_stats is not None:
+                    if recovered_srb and _managed_process_truth(
+                        config, process_factory, system_name, boot_time_factory, process_iter_factory,
+                    )[3] != process_record:
+                        # Do not attach a sample if the API owner or launch
+                        # identity changed while the request was in flight.
+                        result.update(
+                            state="stale", process_verified=False,
+                            process_error="SRBMiner identity changed during telemetry",
+                        )
+                    elif api_stats is not None:
                         # One choke point for every managed telemetry
                         # producer: reject miner-emitted rate spikes before
                         # they reach heartbeat samples or workload counters.

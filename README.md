@@ -7,14 +7,21 @@
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="docs/getting-started.md">Quick start</a> ·
   <a href="docs/getting-started.zh-CN.md">中文教程</a> ·
+  <a href="CHANGELOG.md#english">What changed</a> ·
   <a href="agent/README.md">Agent guide</a>
 </p>
 
 RigPilot lets you follow a drop in fleet hashrate down to a single rig or GPU. Each rig runs an Agent that connects to a controller you host. Open the dashboard on a desktop or phone to see what is online, what is mining, and when each machine last reported.
 
-![Fleet overview with a 24-hour hashrate chart, efficiency ranking and device temperatures](docs/overview.png)
+![Overview with fleet totals, spot prices and hashrate history](docs/overview.png)
 
-*The dashboard uses Simplified Chinese. All screenshots show simulated devices and readings. The numbers illustrate the interface and are not performance benchmarks or tuning recommendations.*
+*The dashboard uses Simplified Chinese. Screenshots use simulated data and may show earlier layouts. The numbers illustrate the interface and are not performance benchmarks or tuning recommendations.*
+
+## December update
+
+If SRBMiner restarts itself, the Agent can now verify the replacement process and resume reporting hashrate. The dashboard adds a Gate spot quote and a PEARL estimate by workload owner. On desktop and mobile, the eye button lets you reveal or hide addresses while reviewing devices.
+
+[Read the update notes](CHANGELOG.md#english) · [Set up a second connection](docs/getting-started.md#optional-connection-settings)
 
 ## Try it with one rig
 
@@ -61,8 +68,8 @@ Choose an interval and coin weights in **工作量** (Workload). Check the raw w
 
 | Component | Source and setup |
 | --- | --- |
-| [Controller 0.8.62](server/__init__.py) | FastAPI, SQLite and the web interface. The [Compose configuration](docker-compose.yml) binds to loopback by default and keeps state in a named volume. |
-| [Agent 0.8.65](agent/version.py) | Outbound enrollment, inventory and heartbeats. Start from the [source guide](agent/README.md), or see [Windows packaging](deploy/windows/README-Windows.md) and [Ubuntu packaging](deploy/linux/README.md). |
-| [RigPilotOS 0.2.15](deploy/appliance/README.md) | Optional Ubuntu 24.04 amd64 image recipe with wired first boot. The build guide lists the required inputs and disk precautions. |
+| [Controller 0.8.80](server/__init__.py) | FastAPI, SQLite and the web interface. The [Compose configuration](docker-compose.yml) binds to loopback by default and keeps state in a named volume. |
+| [Agent 0.8.70](agent/version.py) | Outbound enrollment, inventory and heartbeats. Start from the [source guide](agent/README.md), or see [Windows packaging](deploy/windows/README-Windows.md) and [Ubuntu packaging](deploy/linux/README.md). |
+| [RigPilotOS 0.2.16](deploy/appliance/README.md) | Optional Ubuntu 24.04 amd64 image recipe with wired first boot. The build guide lists the required inputs and disk precautions. |
 
 This repository distributes source and build instructions. Bring your own controller URL, enrollment codes and miner packages. Keep device identity files, passwords and wallet recovery material private. Use viewer access for monitoring and grant operator or administrator access only where needed.

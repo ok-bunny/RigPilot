@@ -1199,24 +1199,72 @@ function Test-ControllerUrl([string]$Value) {
     )
 }
 
+function Get-PortableControllerNode([ValidateSet("Select", "Active")][string]$Mode) {
+    # The selector runs before config publication. Neither helper needs the
+    # caller's enrollment code, proxy credentials or any other RigPilot input.
+    Assert-NotReparsePoint $AgentExe "Agent executable"
+    $Info = New-Object Diagnostics.ProcessStartInfo
+    $Info.FileName = $AgentExe
+    $Info.WorkingDirectory = [IO.Path]::GetDirectoryName($AgentExe)
+    $Info.UseShellExecute = $false
+    $Info.CreateNoWindow = $true
+    $Info.RedirectStandardOutput = $true
+    $Info.RedirectStandardError = $true
+    $Info.RedirectStandardInput = $true
+    $Info.EnvironmentVariables.Clear()
+    foreach ($Key in @("SystemRoot", "WINDIR", "SystemDrive", "TEMP", "TMP", "ProgramData",
+                       "ProgramFiles", "ProgramFiles(x86)", "USERPROFILE", "COMPUTERNAME")) {
+        $Value = [Environment]::GetEnvironmentVariable($Key, "Process")
+        if ($Value) { $Info.EnvironmentVariables[$Key] = $Value }
+    }
+    $Info.EnvironmentVariables["PATH"] = [Environment]::SystemDirectory + ";" + $env:SystemRoot
+    $Info.EnvironmentVariables["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    if ($Mode -eq "Active") {
+        $Info.Arguments = '--active-controller-node --config "' + $ConfigPath + '"'
+    }
+    else {
+        $Info.Arguments = "--select-controller-node"
+    }
+    $Child = [Diagnostics.Process]::Start($Info)
+    try {
+        $Child.StandardInput.Close()
+        $OutputTask = $Child.StandardOutput.ReadToEndAsync()
+        $ErrorTask = $Child.StandardError.ReadToEndAsync()
+        if (-not $Child.WaitForExit(25000)) {
+            $Child.Kill()
+            throw "Controller node helper timed out."
+        }
+        if ($Child.ExitCode -ne 0 -or -not $OutputTask.Wait(2000) -or -not $ErrorTask.Wait(2000)) {
+            throw "Controller node helper failed."
+        }
+        # Accept only a single line. Never relay the child's diagnostics to a log.
+        $Address = $OutputTask.Result -creplace '\r?\n\z', ''
+        if ($Address -match '[\s\\\x00-\x1f]' -or -not (Test-ControllerUrl $Address) -or
+            ($Mode -eq "Select" -and $Address -cnotmatch '\Ahttps://[a-z0-9.-]+\z')) {
+            throw "Invalid controller node response."
+        }
+        return $Address
+    }
+    finally {
+        $Child.Dispose()
+    }
+}
+
 function Test-PortableControllerConnection {
-    $DefaultController = "https://controller.example.invalid"
+    $ExampleController = "https://controller.example.invalid"
     $Controller = [Environment]::GetEnvironmentVariable("RIGPILOT_CONTROLLER_URL")
     if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
         try {
-            $ExistingConfig = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            if (-not [string]::IsNullOrWhiteSpace([string]$ExistingConfig.server_url)) {
-                $Controller = ([string]$ExistingConfig.server_url).TrimEnd('/')
-            }
+            $Controller = Get-PortableControllerNode "Active"
         }
         catch {
-            Write-Host "Config: FAILED - $($_.Exception.Message)" -ForegroundColor Red
+            Write-Host "Config: FAILED - could not verify the active controller address." -ForegroundColor Red
             return $false
         }
     }
     else {
         if ([string]::IsNullOrWhiteSpace($Controller)) {
-            Write-Host "Set RIGPILOT_CONTROLLER_URL to your HTTPS controller address (example: $DefaultController)." -ForegroundColor Yellow
+            Write-Host "Set RIGPILOT_CONTROLLER_URL to your HTTPS controller address (example: $ExampleController)." -ForegroundColor Yellow
             return $false
         }
     }
@@ -1232,33 +1280,38 @@ function Test-PortableControllerConnection {
     Write-Host "Controller: $Controller"
     Write-Host "TLS certificate validation is enabled; this check never falls back to a bare IP or ignores certificate errors."
 
-    try {
-        $DnsAddresses = @()
-        if ($null -ne (Get-Command -Name Resolve-DnsName -ErrorAction SilentlyContinue)) {
-            $DnsRecords = @(Resolve-DnsName `
-                -Name $HostName `
-                -DnsOnly `
-                -QuickTimeout `
-                -ErrorAction Stop)
-            $DnsAddresses = @($DnsRecords | ForEach-Object {
-                if (-not [string]::IsNullOrWhiteSpace([string]$_.IPAddress)) {
-                    [string]$_.IPAddress
-                }
-            } | Select-Object -Unique)
-        }
-        else {
-            $DnsAddresses = @([Net.Dns]::GetHostAddresses($HostName) | ForEach-Object {
-                $_.IPAddressToString
-            })
-        }
-        if ($DnsAddresses.Count -eq 0) {
-            throw "DNS returned no IP addresses."
-        }
-        Write-Host ("DNS: OK - " + ($DnsAddresses -join ", ")) -ForegroundColor Green
+    if ($ControllerUri.HostNameType -in @([UriHostNameType]::IPv4, [UriHostNameType]::IPv6)) {
+        Write-Host "DNS: skipped for an IP address."
     }
-    catch {
-        Write-Host "DNS: FAILED - $($_.Exception.Message)" -ForegroundColor Red
-        $AllChecksPassed = $false
+    else {
+        try {
+            $DnsAddresses = @()
+            if ($null -ne (Get-Command -Name Resolve-DnsName -ErrorAction SilentlyContinue)) {
+                $DnsRecords = @(Resolve-DnsName `
+                    -Name $HostName `
+                    -DnsOnly `
+                    -QuickTimeout `
+                    -ErrorAction Stop)
+                $DnsAddresses = @($DnsRecords | ForEach-Object {
+                    if (-not [string]::IsNullOrWhiteSpace([string]$_.IPAddress)) {
+                        [string]$_.IPAddress
+                    }
+                } | Select-Object -Unique)
+            }
+            else {
+                $DnsAddresses = @([Net.Dns]::GetHostAddresses($HostName) | ForEach-Object {
+                    $_.IPAddressToString
+                })
+            }
+            if ($DnsAddresses.Count -eq 0) {
+                throw "DNS returned no IP addresses."
+            }
+            Write-Host ("DNS: OK - " + ($DnsAddresses -join ", ")) -ForegroundColor Green
+        }
+        catch {
+            Write-Host "DNS: FAILED - $($_.Exception.Message)" -ForegroundColor Red
+            $AllChecksPassed = $false
+        }
     }
 
     $TcpClient = New-Object Net.Sockets.TcpClient
@@ -1290,6 +1343,7 @@ function Test-PortableControllerConnection {
             [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         $Response = Invoke-WebRequest `
             -Uri $HealthUrl `
+            -MaximumRedirection 0 `
             -UseBasicParsing `
             -TimeoutSec 6 `
             -ErrorAction Stop
@@ -1369,6 +1423,7 @@ function Write-PortableConfig([bool]$Unattended) {
         throw "state.json exists but config.json is missing. Restore both files or remove both before re-enrolling."
     }
 
+    $DefaultController = "auto"
     if ($Unattended) {
         $Controller = [Environment]::GetEnvironmentVariable(
             "RIGPILOT_CONTROLLER_URL", [EnvironmentVariableTarget]::Process
@@ -1376,18 +1431,17 @@ function Write-PortableConfig([bool]$Unattended) {
         $DeviceName = [Environment]::GetEnvironmentVariable(
             "RIGPILOT_DEVICE_NAME", [EnvironmentVariableTarget]::Process
         )
-        if ([string]::IsNullOrWhiteSpace($Controller) -or
-            [string]::IsNullOrWhiteSpace($DeviceName)) {
-            throw "Unattended first contact requires a controller URL and device name."
+        if ($null -eq $Controller) { $Controller = $DefaultController }
+        if ([string]::IsNullOrWhiteSpace($DeviceName)) {
+            throw "Unattended first contact requires a device name."
         }
         $Controller = $Controller.Trim()
         $DeviceName = $DeviceName.Trim()
     }
     else {
-        $DefaultController = "https://controller.example.invalid"
-        $Controller = (Read-Host "Controller URL [example: $DefaultController]").Trim()
-        if (-not $Controller -or $Controller -eq $DefaultController) {
-            throw "Enter your Controller HTTPS URL."
+        $Controller = (Read-Host "Controller URL [$DefaultController for preconfigured builds]").Trim()
+        if (-not $Controller) {
+            $Controller = $DefaultController
         }
         $DefaultName = $env:COMPUTERNAME
         $DeviceName = (Read-Host "Device name [$DefaultName]").Trim()
@@ -1395,13 +1449,23 @@ function Write-PortableConfig([bool]$Unattended) {
             $DeviceName = $DefaultName
         }
     }
+    if ($DeviceName.Length -lt 1 -or $DeviceName.Length -gt 80) {
+        throw "Device name must contain 1-80 characters."
+    }
+    if ($Controller -eq $DefaultController) {
+        Write-Host "Measuring trusted controller nodes..."
+        try {
+            $Controller = Get-PortableControllerNode "Select"
+        }
+        catch {
+            throw "Automatic node selection failed. Enter your HTTPS address or configure trusted origins before building. No first-contact code was submitted."
+        }
+        Write-Host "Selected controller: $Controller"
+    }
     if (-not (Test-ControllerUrl $Controller)) {
         throw "Controller URL must use HTTPS; HTTP is allowed only for localhost."
     }
     $Controller = $Controller.TrimEnd('/')
-    if ($DeviceName.Length -lt 1 -or $DeviceName.Length -gt 80) {
-        throw "Device name must contain 1-80 characters."
-    }
 
     $Config = [ordered]@{
         server_url = $Controller

@@ -225,7 +225,10 @@ def test_heartbeat_reports_only_dynamically_available_capabilities(
     }
     client.heartbeat(AgentState.new("agent-id", "secret"), host)
 
-    assert captured["json"]["capabilities"] == ["agent_update.v1"]
+    assert captured["json"]["capabilities"] == [
+        "agent_update.v1", "controller_node.switch.v1", "controller_node.ipv4.v1",
+        "controller_node.latency.v1",
+    ]
     assert captured["json"]["local_ip_addresses"] == []
     assert captured["json"]["public_ip_addresses"] == []
     assert captured["json"]["inventory"]["agent_update_readiness"] == readiness
@@ -458,9 +461,9 @@ def test_heartbeat_reports_classified_network_addresses(monkeypatch):
     }
     host = {
         **_host(),
-        "ip_addresses": ["192.168.1.20", "8.8.8.8"],
+        "ip_addresses": ["192.168.1.20", "203.0.113.8"],
         "local_ip_addresses": ["192.168.1.20"],
-        "public_ip_addresses": ["8.8.8.8"],
+        "public_ip_addresses": ["203.0.113.8"],
         "metrics": {},
         "inventory": {"agent_update_readiness": readiness},
     }
@@ -468,7 +471,7 @@ def test_heartbeat_reports_classified_network_addresses(monkeypatch):
     client.heartbeat(AgentState.new("agent-id", "secret"), host)
 
     assert captured["json"]["local_ip_addresses"] == ["192.168.1.20"]
-    assert captured["json"]["public_ip_addresses"] == ["8.8.8.8"]
+    assert captured["json"]["public_ip_addresses"] == ["203.0.113.8"]
     assert captured["json"]["inventory"]["agent_update_readiness"]["reason"] == "marker_missing"
 
 
@@ -618,7 +621,10 @@ def test_heartbeat_advertises_only_verified_remote_access_capabilities(monkeypat
 
     client.heartbeat(AgentState.new("agent-id", "secret"), host)
 
-    assert captured["json"]["capabilities"] == ["remote_access.ssh"]
+    assert captured["json"]["capabilities"] == [
+        "remote_access.ssh", "controller_node.switch.v1", "controller_node.ipv4.v1",
+        "controller_node.latency.v1",
+    ]
 
 
 def test_heartbeat_does_not_run_block_device_capability_probes(monkeypatch):
@@ -660,6 +666,9 @@ def test_heartbeat_does_not_run_block_device_capability_probes(monkeypatch):
     assert captured["json"]["capabilities"] == [
         "agent_update.v1",
         "remote_access.spark_shell.v1",
+        "controller_node.switch.v1",
+        "controller_node.ipv4.v1",
+        "controller_node.latency.v1",
     ]
 
 

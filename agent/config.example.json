@@ -1,5 +1,5 @@
 {
-  "server_url": "https://rigpilot.example.com",
+  "server_url": "https://controller.example.invalid",
   "state_file": "rigpilot-agent-state.json",
   "name": "worker-01",
   "heartbeat_interval": 30,

@@ -210,15 +210,24 @@ def test_nvidia_oc_capability_probe_failure_is_explicitly_empty():
     assert gpus[0]["oc_capabilities"] == []
 
 
-def test_network_ip_addresses_separates_lan_and_direct_public_interfaces():
+def test_network_ip_addresses_separates_lan_and_direct_public_interfaces(monkeypatch):
+    import ipaddress
+
+    # Simulate global routing for documentation addresses in this test only.
+    public = ["2001:db8::8", "203.0.113.8"]
+    for family in (ipaddress.IPv4Address, ipaddress.IPv6Address):
+        original = family.is_global
+        monkeypatch.setattr(family, "is_global", property(
+            lambda addr, original=original: str(addr) in public or original.__get__(addr)
+        ))
     network = network_ip_addresses(
-        ["127.0.0.1", "169.254.1.2", "192.168.50.12", "100.64.3.4", "fd00::2", "8.8.8.8", "2001:4860:4860::8888"]
+        ["127.0.0.1", "169.254.1.2", "192.168.50.12", "100.64.3.4", "fd00::2", *public]
     )
 
     assert network == {
         "schema_version": 1,
         "local_ip_addresses": ["100.64.3.4", "192.168.50.12", "fd00::2"],
-        "public_ip_addresses": ["2001:4860:4860::8888", "8.8.8.8"],
+        "public_ip_addresses": public,
     }
 
 

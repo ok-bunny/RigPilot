@@ -102,6 +102,14 @@ def portable(tmp_path):
     helpers = tmp_path / "helper-env.jsonl"
     fake = tmp_path / "RigPilotAgent"
     fake.write_text("#!" + sys.executable + "\n" + '''import hashlib, json, os, pathlib, sys
+if sys.argv[1:]==["--select-controller-node"]:
+    assert not any("TOKEN" in key for key in os.environ)
+    where = pathlib.Path(__file__).parent / "probe-once"
+    where.touch(exist_ok=False)
+    if (where.parent / "simulated-outage").exists():
+        sys.exit(2)
+    print("https://winning-node.invalid")
+    sys.exit(0)
 assert sys.argv[1:3] == ['--config', str(pathlib.Path(__file__).parent / 'data/config.json')]
 once = sys.argv[3:] == ['--once']
 assert once or sys.argv[3:] == []
@@ -467,3 +475,24 @@ def test_invalid_private_journal_is_left_for_agent_validation(portable, shape):
     if shape == "corrupt":
         assert journal.read_text() == "synthetic-malformed-private-journal"
     assert "synthetic-malformed-private-journal" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("metadata", [{}, {"RIGPILOT_CONTROLLER_URL":"auto"}])
+@pytest.mark.parametrize("key,code", [(TOKEN_VARS[0],NEW_CODE),(TOKEN_VARS[1],INHERIT_CODE)])
+def test_auto_portable_resolves_before_first_contact_only(portable,metadata,key,code):
+    params = {**metadata,key:code,"RIGPILOT_DEVICE_NAME":"fresh-device"}
+    first=portable.run(params,mode="uncertain")
+    assert first.returncode != 0
+    assert json.loads(portable.config_path.read_text())["server_url"]=="https://winning-node.invalid"
+    retry=portable.run(params)
+    assert retry.returncode==0,retry.stderr
+    assert portable.run({}).returncode==0
+    assert all(row["server_url"]=="https://winning-node.invalid" for row in portable.calls())
+
+
+def test_auto_portable_verification_failure_never_exchanges_code(portable):
+    (portable.config_path.parent.parent/"simulated-outage").touch()
+    result=portable.run({TOKEN_VARS[0]:NEW_CODE,"RIGPILOT_DEVICE_NAME":"fresh-device"})
+    assert result.returncode!=0 and "no trusted node" in result.stderr
+    assert not portable.config_path.exists() and not portable.calls()
+    assert NEW_CODE not in result.stdout+result.stderr

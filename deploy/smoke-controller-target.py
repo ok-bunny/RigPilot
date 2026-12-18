@@ -8,6 +8,7 @@ private SQLite DB are used. No Agent/miner executable or real device is used.
 from pathlib import Path
 import argparse
 import ast
+import base64
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -109,7 +110,7 @@ from server.auth import create_session_token
 assert server.__version__ == VERSION
 
 
-def request(method, path, body=None, headers=None):
+def request(method, path, body=None, headers=None, *, private=False):
     connection = http.client.HTTPConnection("127.0.0.1", PORT, timeout=12)
     supplied = {"Accept": "application/json", **(headers or {})}
     raw = None
@@ -119,6 +120,12 @@ def request(method, path, body=None, headers=None):
     try:
         connection.request(method, path, raw, supplied)
         response = connection.getresponse()
+        if private or path == "/api/auth/login":
+            directives = {item.strip().lower() for item in response.getheader("Cache-Control", "").split(",")}
+            assert {"private", "no-store"} <= directives, (method, path, "cache protection missing")
+            assert response.getheader("Set-Cookie") is None, (method, path, "unexpected cookie")
+        if path == "/":
+            verify_login_csp(response.getheader("Content-Security-Policy", ""))
         return response.status, response.read(1024 * 1024)
     finally:
         connection.close()
@@ -654,24 +661,83 @@ def agent_identity_lifecycle_http(admin):
             "delete_revokes_current_identity": True}
 
 
-def static_http(admin):
+PRIVATE_STATIC = ("index.html", "app.js", "pci-identity-data.js", "styles.css", "theme-init.js")
+DOCS = ("/api/docs", "/openapi.json")
+
+
+def verify_login_csp(policy):
+    directives = [part.strip().split() for part in policy.split(";") if part.strip()]
+    scripts = [item[1:] for item in directives if item[0] == "script-src"]
+    expected = {"'self'"}
+    for name in ("app.js", "pci-identity-data.js"):
+        # JS fetched as text ignores a BOM and script elements normalize newlines.
+        source = (ROOT / "server/static" / name).read_text(encoding="utf-8-sig").encode()
+        digest = base64.b64encode(hashlib.sha256(source).digest()).decode("ascii")
+        expected.add("'sha256-" + digest + "'")
+    assert len(scripts) == 1 and set(scripts[0]) == expected, "unexpected login script policy"
+
+
+def private_access_denied(headers=None):
+    for name in PRIVATE_STATIC:
+        route = "/static/" + name
+        for method in ("GET", "HEAD"):
+            status, _ = request(method, route, headers=headers, private=True)
+            assert status == 401, (method, route, status)
+    for route in DOCS:
+        status, _ = request("GET", route, headers=headers, private=True)
+        assert status == 401, (route, status)
+
+
+def static_asset(route, name, headers=None):
+    status, content = request("GET", route, headers=headers, private=headers is not None)
+    path = "server/static/" + name
+    digest = hashlib.sha256(content).hexdigest()
+    assert status == 200 and digest == manifest["files"][path], (route, status)
+    if name.endswith(".html"):
+        revisions = re.findall(rb"[?&]v=([^\"'& >]+)", content)
+        assert revisions and all(item.decode() == CACHE or item.decode().startswith(CACHE + "-") for item in revisions)
+    return {"route": route, "path": path, "sha256": digest}, content.decode("utf-8-sig")
+
+
+def public_login_http():
+    # Exercise the anonymous boundary before the first login in a fresh DB.
+    assets = []
+    for name in ("login.html", "login.js", "login.css", "favicon.svg"):
+        route = "/" if name == "login.html" else "/static/" + name
+        asset, content = static_asset(route, name)
+        assets.append(asset)
+        assert not any(word in content for word in ("矿工", "矿池", "矿场", "挖矿", "算力", "飞行表", "显卡", "钱包"))
+        if name == "login.html":
+            for tag, identifier in (("form", "loginForm"), ("input", "username"), ("input", "password")):
+                assert re.search(fr'<{tag}\b[^>]*\bid="{identifier}"', content)
+            assert all(f"/static/login.{ext}?v={CACHE}" in content for ext in ("js", "css"))
+            assert "/static/favicon.svg" in content
+            assert not any("/static/" + item in content for item in PRIVATE_STATIC)
+            scripts = re.findall(r"<script\b([^>]*)>(.*?)</script\s*>", content, re.I | re.S)
+            assert len(scripts) == 1 and 'src="/static/login.js?v=' in scripts[0][0] and not scripts[0][1].strip()
+        elif name == "login.js":
+            assert "/api/auth/login" in content and "/api/auth/logout" in content
+            assert "登录已失效。若刚修改密码，请使用新密码登录。" in content
+    assert request("GET", "/static/login.html")[0] == 404
+    private_access_denied()
+    return assets
+
+
+def static_http(admin, revoked):
+    # The service issued both Bearer sessions. Password rotation must have
+    # invalidated the earlier one, including for private assets and docs.
+    private_access_denied(revoked)
+    for route in DOCS:
+        status, content = request("GET", route, headers=admin, private=True)
+        assert status == 200 and content, (route, status)
     assets = []
     text_by_name = {}
-    for route, name in (("/", "index.html"), ("/static/app.js", "app.js"),
-                       ("/static/pci-identity-data.js", "pci-identity-data.js"), ("/static/styles.css", "styles.css"),
-                       ("/static/theme-init.js", "theme-init.js")):
-        status, content = request("GET", route)
-        path = "server/static/" + name
-        assert status == 200 and hashlib.sha256(content).hexdigest() == manifest["files"][path]
-        text_by_name[name] = content.decode()
-        if name.endswith(".html"):
-            revisions = re.findall(rb"[?&]v=([^\"'& >]+)", content)
-            assert revisions and all(item.decode() == CACHE or item.decode().startswith(CACHE + "-") for item in revisions)
-            if name == "index.html":
-                bootstrap = re.search(rb'<script id="minerAdapterBootstrap" type="application/json">(.*?)</script>', content, re.S)
-                assert bootstrap and json.loads(bootstrap.group(1)) == api("GET", "/api/miner-adapters", headers=admin)
-        assets.append({"route": route, "path": path, "sha256": hashlib.sha256(content).hexdigest()})
+    for name in PRIVATE_STATIC:
+        asset, text_by_name[name] = static_asset("/static/" + name, name, headers=admin)
+        assets.append(asset)
     html, app = text_by_name["index.html"], text_by_name["app.js"]
+    bootstrap = re.search(r'<script id="minerAdapterBootstrap" type="application/json">(.*?)</script>', html, re.S)
+    assert bootstrap and json.loads(bootstrap.group(1)) == api("GET", "/api/miner-adapters", headers=admin)
     for name in ("passwordChangeDialog", "passwordChangeForm", "passwordChangeCurrent", "passwordChangeNew",
                  "passwordChangeConfirm", "setupDialog", "setupPasswordButton", "openSetupButton"):
         assert 'id="' + name + '"' in html
@@ -683,8 +749,12 @@ def static_http(admin):
     assert "建议先更改管理员密码，使用自己保管的密码登录控制端。" in html
     assert "修改后需重新登录，向导会从设备接入继续。" in html
     assert 'api("/api/auth/password"' in app and 'api("/api/setup"' in app
-    assert "登录已失效；若刚修改密码，请使用新密码登录。" in app
+    assert all(f'id="{name}"' not in html for name in ("loginView", "loginForm", "username", "password"))
+    assert "rigpilotLeaveSession" in app
     return assets, {"actual_HTTP_bytes_equal_manifest": True, "all_HTML_cache_tags_match_release": True,
+                    "anonymous_login_only_and_private_CSP_hashes": True,
+                    "anonymous_and_revoked_sessions_denied_private_assets_and_docs": True,
+                    "authenticated_assets_and_docs_no_store": True,
                     "bootstrap_catalog_matches_API": True, "three_setup_panels_and_password_form_present": True,
                     "password_primary_skip_secondary_previous_disabled": True,
                     "approved_Chinese_copy_and_expired_login_race_notice_present": True,
@@ -812,6 +882,8 @@ account_checks, unsupported_checks, static_checks, restart_checks, upgrade_check
 ack_checks, lifecycle_checks, oc_checks, oc_restart_checks, retired_checks = {}, {}, {}, {}, {}
 try:
     process = start_service("fresh")
+    assets = public_login_http()
+    passed.append("public_login_CSP_and_anonymous_private_asset_boundary")
     passed.append("actual_offline_archive_bootstrap_version_login")
     admin, other, old_session, deferred, after_user, account_checks = account_and_fresh_setup_http()
     passed.append("password_current_user_roles_whitespace_confirm_atomic_hash_SV_setup_and_session_revocation")
@@ -826,12 +898,21 @@ try:
     passed.append("agent_identity_lifecycle_disable_replacement_delete_guards")
     retired_checks = retired_surface_http(admin)
     passed.append("retired_gpu_profile_and_operations_history_routes_answer_404")
-    assets, static_checks = static_http(admin)
+    private_assets, static_checks = static_http(admin, old_session)
+    disposable = login(password=NEW_PASSWORD)
+    assert api("POST", "/api/auth/logout", headers=disposable) == {"status": "ok"}
+    api("GET", "/api/auth/me", headers=disposable, expected=401)
+    private_access_denied(disposable)
+    api("GET", "/api/auth/me", headers=admin)
+    assets.extend(private_assets)
     passed.append("actual_static_HTTP_manifest_cache_and_approved_new_UI_bytes")
     stop_service(process)
     reopened_process = start_service("reopened")
     restart_checks = persisted_restart_http(old_session, other, deferred, after_user)
     passed.append("same_DB_reopen_bootstrap_env_password_SV_and_deferred_setup_persistence")
+    api("GET", "/api/auth/me", headers=disposable, expected=401)
+    private_access_denied(disposable)
+    passed.append("single_session_logout_durable_and_independent_after_restart")
     oc_restart_checks = gpu_oc_persisted_restart_http(oc_context)
     passed.append("GPU_OC_fault_hold_survives_actual_Controller_restart_without_heartbeat_replay")
     stop_service(reopened_process)

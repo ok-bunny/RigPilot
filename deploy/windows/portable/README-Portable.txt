@@ -1,4 +1,4 @@
-RigPilot Agent 0.8.65 Windows 便携版
+RigPilot Agent 0.8.70 Windows 便携版
 ==================================
 
 特点
@@ -17,7 +17,8 @@ RigPilot Agent 0.8.65 Windows 便携版
    [2] 继承已有设备身份，再输入所选模式的接入码；模式必须明确输入 1 或 2。
    接入码输入时不显示，也不会写入配置、命令行或日志。
    data 中已有有效 state.json 时复用原身份，不再询问模式或接入码。
-4. 输入自己控制端的 HTTPS 地址，例如 https://controller.example.invalid。示例地址只演示格式。
+4. 公开源码没有默认接入地址。若管理员在构建时配置了多个受信地址，可输入 auto 或留空。
+   首次注册或继承时，程序会匿名测速并选择通过 HTTPS 校验的最快地址。中断重试沿用原地址。
 5. 接入成功后脚本新建 C:\ProgramData\RigPilotAgentPortable、迁移程序与 data、启用
    SYSTEM 开机自启，同时开启控制端下发重启和关机的本地权限。
 6. 后台 Agent 会从 ProgramData 目录立即启动。
@@ -36,8 +37,8 @@ RigPilot Agent 0.8.65 Windows 便携版
 
 受控自动化可在已提权的 PowerShell 进程中提供一个接入码环境变量：
 RIGPILOT_ENROLLMENT_TOKEN（新设备）或 RIGPILOT_REPLACEMENT_TOKEN（继承）。
-若尚无 config.json，还必须同时提供 RIGPILOT_CONTROLLER_URL 与 RIGPILOT_DEVICE_NAME；
-缺少任一字段会在提交接入请求前失败，不会自动使用默认控制端。接入码不会作为命令行参数传递。
+若尚无 config.json，必须提供 RIGPILOT_DEVICE_NAME，并通过 RIGPILOT_CONTROLLER_URL 指定自己的 HTTPS 地址。
+只有在构建时已配置信任列表的安装包才可省略地址或使用 auto。接入码不会作为命令行参数传递。
 带接入码环境变量的非管理员入口会在 UAC 重启前拒绝，避免环境变量在提权过程中丢失；
 请由已提权会话启动，不要将接入码写入命令历史。
 
@@ -64,11 +65,11 @@ data 目录，再运行原注册入口；若已发出请求但未收到结果，
 安装或迁移失败时，除窗口中显示的错误外，故障原因也会追加写入两个纯文本日志：
 data\logs\portable-migration.log（迁移协调器的每次成功/失败结果）和
 data\logs\portable-launcher.log（启动器自身的失败记录）。迁移失败时窗口会直接
-引用 migration 日志的最后几行；把这两个文件发给支持人员即可定位具体环节。
-日志不含接入码或设备密钥，可安全提供。
+引用 migration 日志的最后几行。日志可能包含设备名、路径和网络地址。对外分享前先检查并删除个人信息。
 
-也可以双击 Check-Connection.bat。它会读取 data\config.json 中已有的控制端地址；配置
-尚未生成时，请先设置 RIGPILOT_CONTROLLER_URL 为自己控制端的 HTTPS 地址。检查结果依次显示 DNS、目标 TCP 端口和 HTTPS
+也可以双击 Check-Connection.bat。它会通过 Agent 读取当前生效的控制端地址。配置
+尚未生成时，请先设置 RIGPILOT_CONTROLLER_URL 为自己控制端的 HTTPS 地址。使用 IP 时跳过 DNS 检查。
+检查结果包括目标 TCP 端口和 HTTPS
 /api/health，使用短超时且不会读取或显示注册码。HTTPS 证书验证始终开启，不会退回
 裸 IP，也不会忽略证书错误。从受保护的 ProgramData 目录读取配置时会正常请求一次 UAC。
 

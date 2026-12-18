@@ -46,7 +46,8 @@ foreach ($Name in @('Initialize-PortableEnrollment','Assert-PortableEnrolledIden
 }
 foreach ($Required in @('Invoke-PortableEnrollmentAttempt','Invoke-EnrollmentRecovery',
         'Invoke-InheritanceRecovery','Protect-PortableFirstContactData','Assert-PortableFirstContactDataPrivate',
-        'Assert-PortableFirstContactTargetAvailable','Write-PortableConfig','Update-PortableConfig')) {
+        'Assert-PortableFirstContactTargetAvailable','Write-PortableConfig','Update-PortableConfig',
+        'Get-PortableControllerNode')) {
     if (-not $Needed.ContainsKey($Required)) { throw "Changed first-contact contract: $Required" }
 }
 $Body = foreach ($Item in $Ast.EndBlock.Statements) {
@@ -92,6 +93,7 @@ try {
 }
 } catch {
     $Reason = $_.Exception.Message
+    if ($Reason -like 'Automatic node selection failed.*') { exit 50 }
     if ($Reason -match 'superseded|already running|another .*launcher') { exit 48 }
     if ($Reason -match 'ACL|untrusted|private|permission|reparse|junction|symbolic|NTFS|ownership' -or
         $_.Exception -is [UnauthorizedAccessException]) { exit 46 }

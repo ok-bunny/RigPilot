@@ -63,6 +63,13 @@ Production URLs must use HTTPS. Certificate verification cannot be disabled;
 loopback server, unless `allow_insecure_http` is explicitly enabled for a
 development environment.
 
+## Controller selection
+
+Supply your own controller HTTPS URL in the installer or as `server_url`
+in the source configuration. The public source ships with an empty list
+of trusted origins. For optional automatic enrollment selection, outage
+recovery and manual switching, see [controller nodes](CONTROLLER-NODES.md).
+
 ## Recovering an oversized legacy state file
 
 Older Agents could save more than 64 MiB of command history with a high
@@ -343,14 +350,21 @@ supervisor may still atomically write the limited JSON configured by
 `miner_status_file`; legacy service checks continue to use argument-vector
 `sc.exe` / `systemctl` calls with `shell=False`.
 
-SRBMiner's watchdog can replace its own process and PID while continuing to
-mine. New process records therefore store a SHA-256 fingerprint of the exact
-argument vector plus the loopback API port, never the arguments themselves. On
-the next heartbeat—or immediately before stop/restart/apply—the Agent rebinds
-only one newer process with the exact managed executable and fingerprint. A
-different command line, multiple candidates, or an inaccessible same-name
-process fails closed and preserves the old proof instead of starting a second
-miner.
+SRBMiner can restart itself with the same PID or a new one. The Agent stores
+a SHA-256 fingerprint of the launch arguments and the loopback API port. It
+keeps the arguments themselves out of the process record. Only a unique
+replacement with the exact executable and launch fingerprint can take over
+the stored identity used by stop, restart, apply and cleanup operations.
+
+For native SRBMiner telemetry and live logs, the Agent also recognizes a
+relaunch that consumed the standalone `--pearl-k1` or `--gpu-power-tuner`
+switches, or placed the first algorithm option in argv[0]. Reconstructing
+the launch must match the full original fingerprint. The flight sheet,
+process creation time and API listener must also agree. The Agent checks
+identity again after reading statistics and drops the sample if it changed.
+This observation uses a separate in-memory session and leaves the stored
+process record intact. Ambiguous processes or unrecognized changes stay
+unverified.
 
 The `collect_miner_logs` command is intentionally on-demand rather than part of
 heartbeat telemetry. It reads fixed built-in miner/launcher logs below

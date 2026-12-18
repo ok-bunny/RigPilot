@@ -15,6 +15,8 @@ const state = {
   workloadHasRequested: false,
   workloadRequestId: 0,
   workloadLastRequestAt: 0,
+  workloadFollowSettlement: true,
+  workloadAppliedSettlement: null,
   workloadPreferences: { mode: "multiple", coins: null, weights: {} },
   workloadPreferencesUser: "",
   workloadPreferencesStorageError: false,
@@ -40,6 +42,7 @@ const state = {
   pools: [],
   minerPackages: [],
   minerPackageLimits: null,
+  minerPackageRepair: null,
   agentReleases: [],
   agentUpdates: [],
   agentUpdateRequests: {},
@@ -50,7 +53,6 @@ const state = {
   flightSheets: [],
   page: "dashboard",
   filter: "all",
-  overviewOsFilter: "all",
   selectedAgent: null,
   selectedAction: null,
   selectedDeployType: null,
@@ -59,7 +61,10 @@ const state = {
   deviceHashrateHistory: null,
   deviceHashrateRequestId: 0,
   deviceDetailTab: "gpus",
+  controllerNodeView: null,
+  drawerNetworkAgentId: null,
   disclosureStates: new Map(),
+  fleetNodesVisible: false,
   miningResidueRepair: null,
   miningResidueRepairToken: 0,
   minerCacheCleanup: null,
@@ -177,14 +182,24 @@ const auditNames = {
   bootstrap_admin: "初始化管理员",
   login_succeeded: "登录成功",
   login_failed: "登录失败",
+  session_revoked: "注销当前会话",
+  controller_node_latency_requested: "申请检测节点延迟",
+  controller_node_latency_completed: "节点延迟检测已完成",
+  controller_node_latency_interrupted: "节点延迟检测被其他操作取消",
+  miner_package_repaired: "矿工原包已补回",
+  miner_package_cleanup_pending: "矿工包待清理",
   enrollment_token_created: "创建接入码",
   agent_enrolled: "设备接入",
   agent_updated: "更新设备",
   agent_deleted: "删除设备",
+  controller_node_switch_requested: "申请切换控制端节点",
+  controller_node_switch_succeeded: "收到目标节点心跳",
+  controller_node_switch_failed: "控制端节点切换失败",
   command_queued: "下发任务",
   command_running: "任务开始",
   command_succeeded: "任务成功",
   command_failed: "任务失败",
+  command_expired: "任务已过期",
   command_cancelled: "取消任务",
   command_abandoned: "结束遗留任务",
   wallet_created: "创建钱包",
@@ -211,6 +226,13 @@ const auditNames = {
   agent_update_target_connected: "新版被控端已回连",
   agent_update_succeeded: "被控端更新成功",
   agent_update_failed: "被控端更新失败",
+  agent_update_activation_failed: "被控端更新激活失败",
+  agent_update_dispatch_rejected: "更新任务下发被拒绝",
+  miner_cache_dispatch_rejected: "矿工缓存任务下发被拒绝",
+  flight_sheet_dispatch_rejected: "飞行表下发被拒绝",
+  mining_restart_dispatch_rejected: "重启挖矿任务下发被拒绝",
+  preboot_power_command_expired: "上次启动前的电源任务已过期",
+  legacy_gpu_oc_migration_failed: "旧版显卡超频配置迁移失败",
   agent_update_rollback_reported: "被控端已确认回滚",
   agent_update_replacement_stalled: "被控端更新疑似卡滞",
   agent_update_forensics_queued: "排队更新失败取证",
@@ -261,15 +283,13 @@ async function api(path, options = {}) {
   }
   try {
     const response = await fetch(path, { ...requestOptions, headers, signal: controller.signal });
+    if (response.status === 401 && tokenAtRequest && state.token === tokenAtRequest) {
+      logout(false, state.passwordChangeRequest ? "pending" : "expired");
+    }
     let data = null;
     const type = response.headers.get("content-type") || "";
     if (type.includes("application/json")) data = await response.json();
     if (!response.ok) {
-      if (response.status === 401 && path !== "/api/auth/login" && state.token === tokenAtRequest) {
-        const passwordChangePending = Boolean(state.passwordChangeRequest);
-        logout(false);
-        if (passwordChangePending) $("#loginError").textContent = "登录已失效；若刚修改密码，请使用新密码登录。";
-      }
       const detail = typeof data?.detail === "string"
         ? data.detail
         : Array.isArray(data?.detail)
@@ -426,48 +446,28 @@ function formatBytes(value) {
   return `${amount >= 10 ? amount.toFixed(1) : amount.toFixed(2)} ${unit}`;
 }
 
-function loginView(show) {
-  $("#loginView").classList.toggle("hidden", !show);
+function loginView(show, code = "expired", token = "") {
   $("#appView").classList.toggle("hidden", show);
+  state.syncGateSpot?.();
+  if (show && typeof window !== "undefined") void window.rigpilotLeaveSession?.(code, token);
 }
 
-async function login(event) {
-  event.preventDefault();
-  const error = $("#loginError");
-  const button = $("#loginForm button[type=submit]");
-  if (button.disabled) return;
-  error.textContent = "";
-  button.disabled = true;
-  try {
-    const result = await api("/api/auth/login", {
-      method: "POST",
-      body: { username: $("#username").value.trim(), password: $("#password").value },
-    });
-    $("#password").value = "";
-    state.authEpoch += 1;
-    state.token = result.token;
-    sessionStorage.setItem("rigpilot_token", result.token);
-    state.user = result.user;
-    await enterApp();
-  } catch (requestError) {
-    error.textContent = requestError.message === "Invalid credentials" ? "用户名或密码错误" : requestError.message;
-  } finally {
-    button.disabled = false;
-  }
-}
-
-function logout(showNotice = true) {
+function logout(showNotice = true, code = "expired") {
+  const token = state.token;
+  if (showNotice && !token) return;
   stopLiveMinerLogs();
   state.authEpoch += 1;
   state.refreshId += 1;
   state.refreshController?.abort();
-  sessionStorage.removeItem("rigpilot_token");
+  const stored = sessionStorage.getItem?.("rigpilot_token");
+  if (!stored || stored === token) sessionStorage.removeItem("rigpilot_token");
   Object.assign(state, {
-    token: "", user: null, agents: [], commands: [], users: [], passwordChangeRequest: null,
+    token: "", user: null, agents: [], commands: [], users: [], passwordChangeRequest: null, minerPackageRepair: null,
     setupState: null, setupLoading: false, setupSaving: false, setupRequestId: (state.setupRequestId || 0) + 1, setupError: "",
     hashrateHistory: null, hashrateHistoryError: "",
     workload: null, workloadError: "", workloadLoading: false,
     workloadHasRequested: false, workloadRequestId: 0, workloadLastRequestAt: 0,
+    workloadFollowSettlement: true, workloadAppliedSettlement: null,
     workloadPreferences: { mode: "multiple", coins: null, weights: {} }, workloadPreferencesUser: "",
     workloadPreferencesStorageError: false, workloadRevenueAmount: "",
     workloadOwners: { initialized: false, revision: 0, groups: [] }, workloadOwnersUser: "",
@@ -486,30 +486,33 @@ function logout(showNotice = true) {
     deviceGpuOcTarget: null,
     deviceGpuOcBatchTarget: null,
     configurationRefreshDismissals: {}, agentUpdateDismissals: {}, disclosureStates: new Map(),
+    fleetNodesVisible: false,
     editingWalletId: null, editingPoolId: null, editingFlightSheetId: null,
     flightMigrationSourceId: null, flightHistoricalReadOnly: false, flightMinerConfigPrefix: null,
     filter: "all", refreshing: false, refreshController: null,
     selectedAgentTelemetry: [], selectedAgentTelemetryId: null,
   });
   $$('dialog[open]').forEach((dialog) => dialog.close());
-  setWorkloadPreset(24, false);
+  setWorkloadPreset(24, false, true);
   closeDrawer();
   $("#enrollmentToken").textContent = "";
   $("#agentCommand").textContent = "";
   $("#serviceName").value = "";
   $("#confirmName").value = "";
-  $("#password").value = "";
   for (const selector of ["#passwordChangeCurrent", "#passwordChangeNew", "#passwordChangeConfirm"]) {
     const input = $(selector);
     if (input) input.value = "";
   }
   renderAll();
-  loginView(true);
-  if (showNotice) $("#loginError").textContent = "你已安全退出。";
+  loginView(true, showNotice ? "signedOut" : code, token);
 }
 
 async function enterApp() {
-  if (!state.user) state.user = await api("/api/auth/me");
+  const token = state.token;
+  const epoch = state.authEpoch;
+  const user = state.user || await api("/api/auth/me");
+  if (token !== state.token || epoch !== state.authEpoch) return;
+  state.user = user;
   loadWorkloadPreferences();
   loadWorkloadOwners();
   $("#currentUsername").textContent = state.user.username;
@@ -519,10 +522,8 @@ async function enterApp() {
   $$(".operator-only").forEach((element) => element.classList.toggle("hidden", state.user.role === "viewer"));
   showPage("dashboard");
   const loaded = await refreshAll();
-  if (!loaded) {
-    logout(false);
-    throw new Error("控制台数据加载失败，请检查服务器后重试");
-  }
+  if (token !== state.token || epoch !== state.authEpoch) return;
+  if (!loaded) throw new Error("控制台数据加载失败，请检查服务器后重试");
   loginView(false);
   if (state.user?.role === "admin") await loadSetupState({ autoOpen: true });
 }
@@ -665,6 +666,7 @@ async function refreshAll(silent = false) {
 
 function renderAll() {
   renderSummary();
+  state.renderPearlEstimate?.();
   renderControllerStatus();
   renderHashrateHistory();
   renderWorkloadFilterOptions();
@@ -688,7 +690,398 @@ function renderAll() {
   }
   if ($("#deployDialog").open) syncDeploySelection();
   if ($("#flightBatchApplyDialog").open) syncFlightBatchApplySelection();
+  state.controllerNodeBatch?.sync?.();
   $("#deviceBadge").textContent = state.agents.length;
+}
+
+function normalizeGatePair(input) {
+  const parts = String(input ?? "").trim().split(/\s*[_/-]\s*/);
+  if (parts.length === 1) parts.push("USDT");
+  if (parts.length !== 2 || parts.some(part => !/^[a-zA-Z0-9]{1,24}$/.test(part))) return "";
+  const [base, quote] = parts.map(part => part.toUpperCase());
+  return base === quote ? "" : base + "_" + quote;
+}
+
+async function loadGateSpot(pair, signal) {
+  const quote = await api("/api/market/gate/spot?currency_pair=" + encodeURIComponent(pair), {
+    signal, timeoutMs: 6000, cache: "no-store",
+  });
+  // Keep the decimal strings from Gate, including very small prices and trailing zeros.
+  const price = value => typeof value === "string" && value.length <= 64
+    && /^\d+(?:\.\d+)?$/.test(value) && /[1-9]/.test(value);
+  if (quote?.currency_pair !== pair || typeof quote.stale !== "boolean"
+      || !Number.isFinite(Date.parse(quote.fetched_at)) || !price(quote.last)
+      || [quote.highest_bid, quote.lowest_ask].some(value => value !== null && !price(value))) {
+    throw new Error("行情数据无效");
+  }
+  return quote;
+}
+
+function installGateSpot() {
+  const pearl = installPearlEstimate();
+  const card = $("#gateSpotCard");
+  const dialog = $("#gateSpotDialog");
+  const input = $("#gateSpotInput");
+  const error = $("#gateSpotError");
+  const save = $("#gateSpotSave");
+  const clock = $("#gateSpotTime");
+  const defaultPair = "PEARL_USDT";
+  const presets = $$("[data-spot-pair]", dialog);
+  let owner = "", pair = defaultPair;
+  let timer = null, poll = null, validation = null;
+
+  function render(quote, message = "") {
+    $("#gateSpotPair").textContent = pair.replace("_", "/");
+    $("#gateSpotLink").href = "https://www.gate.com/zh/trade/" + pair;
+    for (const [id, field] of [["Last", "last"], ["Bid", "highest_bid"], ["Ask", "lowest_ask"]]) {
+      const value = quote?.[field];
+      const node = $("#gateSpot" + id);
+      node.textContent = value ?? "—";
+      node.classList.toggle("missing", !value);
+      node.classList.toggle("long-price", value?.length > 11);
+    }
+    card.dataset.state = quote ? (quote.stale ? "stale" : "live") : (message ? "error" : "loading");
+    const time = quote && new Date(quote.fetched_at);
+    clock.textContent = time ? (quote.stale ? "已过期 · " : "") + time.toLocaleTimeString("zh-CN", {hour12:false})
+      : message || "读取中";
+    clock.title = time ? "最近获取 " + time.toLocaleString("zh-CN", {hour12:false}) : clock.textContent;
+    if (pair === defaultPair) pearl.setQuote(quote);
+  }
+
+  function active() {
+    return state.token && state.user && state.page === "dashboard" && !document.hidden
+      && !$("#appView").classList.contains("hidden");
+  }
+
+  async function refresh() {
+    if (!active()) return;
+    pearl.tick(pair !== defaultPair);
+    if (poll || validation) return;
+    const request = poll = new AbortController();
+    try {
+      const quote = await loadGateSpot(pair, request.signal);
+      if (poll === request && active()) render(quote);
+    } catch (err) {
+      // Only the server can vouch for the age of a cached quote.
+      if (poll === request && active()) render(null, err.status === 404 ? "交易对不存在" : "行情暂不可用");
+    } finally {
+      if (poll === request) poll = null;
+    }
+  }
+
+  function setValidating(busy) {
+    save.disabled = input.disabled = busy;
+    for (const button of presets) button.disabled = busy;
+    save.textContent = busy ? "核对中…" : "保存";
+  }
+
+  function cancelValidation() {
+    validation?.abort();
+    validation = null;
+    setValidating(false);
+  }
+
+  function stop() {
+    pearl.stop();
+    clearInterval(timer);
+    timer = null;
+    poll?.abort();
+    poll = null;
+    cancelValidation();
+  }
+
+  function sync() {
+    const key = state.user && state.token ? "rigpilot_gate_spot_v1:" + (state.user.id || state.user.username) : "";
+    if (owner !== key) {
+      stop();
+      if (dialog.open) dialog.close();
+      owner = key;
+      pair = defaultPair;
+      try {
+        if (key) pair = normalizeGatePair(localStorage.getItem(key)) || defaultPair;
+      } catch { /* Private browsing can disable storage. */ }
+    }
+    if (!active()) {
+      stop();
+      render(null);
+    } else if (timer === null) {
+      render(null);
+      timer = setInterval(refresh, 5000);
+      refresh();
+    }
+  }
+
+  $("#gateSpotSettings").addEventListener("click", () => {
+    error.textContent = "";
+    input.value = pair.replace("_", "/");
+    dialog.showModal();
+    input.select();
+  });
+  input.addEventListener("input", () => { error.textContent = ""; });
+  for (const button of presets) button.addEventListener("click", () => {
+    input.value = button.dataset.spotPair.replace("_", "/");
+    error.textContent = "";
+    input.focus();
+  });
+  dialog.addEventListener("close", cancelValidation);
+  $("#gateSpotForm").addEventListener("submit", async event => {
+    event.preventDefault();
+    if (validation || !active()) return;
+    const candidate = normalizeGatePair(input.value);
+    if (!candidate) {
+      error.textContent = "请输入有效交易对，例如 BTC/USDT。";
+      input.focus();
+      return;
+    }
+    error.textContent = "";
+    const request = validation = new AbortController();
+    setValidating(true);
+    try {
+      const quote = await loadGateSpot(candidate, request.signal);
+      if (validation !== request || !active() || !dialog.open) return;
+      poll?.abort();
+      poll = null;
+      pair = candidate;
+      render(quote);
+      if (pair !== defaultPair) pearl.tick(true);
+      dialog.close();
+      try { localStorage.setItem(owner, pair); }
+      catch { toast("已切换交易对，但浏览器无法保存，下次登录需重新设置。", "error"); }
+    } catch (err) {
+      if (validation !== request || !dialog.open) return;
+      error.textContent = [404, 422].includes(err.status)
+        ? "Gate 未找到该现货交易对，请核对币种和计价币。"
+        : "暂时无法核对 Gate 行情，已保留原交易对。请稍后重试。";
+    } finally {
+      if (validation === request) {
+        validation = null;
+        setValidating(false);
+      }
+    }
+  });
+  state.syncGateSpot = sync;
+  $("#refreshButton").addEventListener("click", refresh);
+  document.addEventListener("visibilitychange", sync);
+  sync();
+}
+
+// Workload groups identify owners. Their historical weighted totals are not hashrates.
+function pearlOwnerHashrate(agents, selection, assignments) {
+  const members = new Set();
+  let total = 0, reporting = 0;
+  for (const agent of agents) {
+    const id = workloadOwnerAgentId(agent?.id);
+    if (!id || members.has(id)) continue;
+    const owner = assignments.get(id);
+    const key = owner ? "owner:" + owner.id : "agent:" + id;
+    if (selection !== "all" && selection !== key) continue;
+    members.add(id);
+    if (!overviewFreshOnlineAgent(agent)) continue;
+    const status = miningStatusForAgent(agent);
+    if (!status || status.configured === false) continue;
+    const display = miningDisplayState(status, agent);
+    if (!["running", "active", "degraded", "running_zero_hashrate", "running_partial_hashrate"].includes(display)) continue;
+    const details = miningHashrateDetails(status);
+    const seen = new Set();
+    for (const [index, detail] of details.entries()) {
+      const role = miningHashrateRole(detail, index);
+      if (details.length > 1 && ["total", "aggregate", "all"].includes(role)) continue;
+      if (display === "degraded" && !status.running_roles?.includes(role)) continue;
+      // A secondary miner with no coin identity must never inherit the primary coin.
+      const leg = role === "primary" || role === "secondary" ? status[role] : null;
+      const fallback = role === "primary" || (details.length === 1 && role !== "secondary");
+      const coin = detail.coin || leg?.coin || (fallback ? status.coin : "");
+      if (workloadCanonicalCoin(coin) !== "PEARL" || seen.has(role)) continue;
+      if (!miningHashrateDetailIsFresh(status, detail, agent)) continue;
+      const hps = hashrateToHps(miningHashrateObservedValue(detail.hashrate), detail.hashrate_unit || status.hashrate_unit);
+      if (!Number.isFinite(hps) || hps < 0) continue;
+      seen.add(role);
+      total += hps;
+    }
+    if (seen.size) reporting++;
+  }
+  return {hps: reporting && Number.isFinite(total) ? total : null, reporting, members: members.size};
+}
+
+function pearlEstimates(hps, perPhDay, feeRate, price, fx) {
+  const valid = n => Number.isFinite(n) && n >= 0;
+  const daily = valid(hps) && valid(perPhDay) ? hps / 1e15 * perPhDay : null;
+  const canPrice = valid(price) && price > 0 && valid(fx) && fx > 0;
+  return [1 / 24, 1, 7, 30].map(days => {
+    const gross = valid(daily) ? daily * days : null;
+    if (!valid(gross) || !valid(feeRate) || feeRate > 1) return {fee:null, net:null, cny:null};
+    const fee = gross * feeRate;
+    const net = gross - fee;
+    const cny = canPrice ? net * price * fx : null;
+    return {fee, net, cny: valid(cny) ? cny : null};
+  });
+}
+
+function installPearlEstimate() {
+  const root = $("#pearlCalculator");
+  const owner = $("#pearlOwner"), basis = $("#pearlWindow");
+  const modes = $$("[data-pearl-mode]", root);
+  const rows = $$("tbody tr", root);
+  const format = (amount, digits = 6, minimum = 0) => {
+    if (!Number.isFinite(amount)) return "—";
+    if (amount > 0 && amount < 10 ** -digits) return "<" + (10 ** -digits).toFixed(digits);
+    return amount.toLocaleString("zh-CN", {minimumFractionDigits:minimum, maximumFractionDigits:digits});
+  };
+  let session = null, scope = "all", mode = "pplns", optionsKey = "";
+  let pool = null, quote = null, quoteAt = 0, quoteRequest = null;
+  let poolRequest = null, nextPool = 0, nextOwners = 0;
+
+  function updateOwners(assignments, ready) {
+    const choices = [["all", "全部设备"]];
+    if (ready) {
+      for (const group of state.workloadOwners.groups) choices.push(["owner:" + group.id, group.name]);
+      for (const agent of state.agents) {
+        if (!assignments.has(agent.id)) choices.push(["agent:" + agent.id, "未分组 · " + agent.name]);
+      }
+    }
+    const missing = !choices.some(([key]) => key === scope);
+    if (missing) choices.unshift([scope, ready ? "归属已变更，请重选" : "归属待读取"]);
+    const signature = JSON.stringify(choices);
+    if (signature !== optionsKey) {
+      optionsKey = signature;
+      owner.replaceChildren(...choices.map(([value, label]) => {
+        const option = document.createElement("option");
+        option.textContent = label;
+        option.value = value;
+        return option;
+      }));
+    }
+    owner.value = scope;
+    owner.title = owner.selectedOptions[0]?.textContent || "";
+    owner.disabled = !ready;
+    return missing;
+  }
+
+  function render() {
+    if (!session) return;
+    const ready = state.workloadOwnersLoaded && state.workloadOwnersUser === state.user?.username;
+    const assignments = ready ? workloadOwnerAssignments() : new Map();
+    const missing = updateOwners(assignments, ready);
+    const rate = pearlOwnerHashrate(missing ? [] : state.agents, scope, assignments);
+    const output = pool?.yields?.[basis.value]?.[mode];
+    const fee = pool?.fees?.[mode];
+    const fx = pool?.usd_cny;
+    const fresh = quote && !quote.stale && Date.now() - quoteAt < 15000;
+    const price = fresh ? Number(quote.last) : null;
+    $("#pearlRate").textContent = rate.hps >= 1e15
+      ? format(rate.hps / 1e15) + " PH/s" : formatHashrateAmount(rate.hps);
+    $("#pearlReporting").textContent = missing ? "等待选择归属" : rate.reporting + " / " + rate.members + " 台有效上报";
+    $("#pearlYield").textContent = Number.isFinite(output) ? format(output) + " PRL" : "—";
+    $("#pearlFee").textContent = (mode === "pps" ? "参考费率 " : "矿池费率 ")
+      + (Number.isFinite(fee) ? format(fee * 100, 4) + "%" : "—");
+    $("#pearlPrice").textContent = fresh ? quote.last : "—";
+    $("#pearlFx").textContent = format(fx);
+    $("#pearlUpdated").textContent = pool
+      ? new Date(pool.fetched_at).toLocaleTimeString("zh-CN", {hour12:false}) : "";
+    const notices = [];
+    if (!ready && !state.workloadOwnersBusy) notices.push("归属暂不可用");
+    if (ready && state.workloadOwnerError && scope !== "all") notices.push("按上次载入的归属估算");
+    if (missing && ready) notices.push("原归属已变更，请重新选择");
+    else if (!missing && rate.hps == null) notices.push("暂无有效 PEARL 算力");
+    if (pool?.stale) notices.push("矿池数据已过期，使用最近缓存");
+    if (!pool) notices.push(poolRequest ? "正在读取矿池数据" : "矿池数据暂不可用");
+    else if (!Number.isFinite(output) || !Number.isFinite(fee)) notices.push("当前时段的产出或费率缺失");
+    else if (!fresh || !Number.isFinite(fx)) notices.push("行情或汇率暂不可用");
+    const note = notices.join(" · ");
+    if ($("#pearlNotice").textContent !== note) $("#pearlNotice").textContent = note;
+    const estimates = pearlEstimates(rate.hps, output, fee, price, fx);
+    estimates.forEach(({fee, net, cny}, i) => {
+      [format(fee), format(net), format(cny, 2, 2)].forEach((text, j) => {
+        const cell = rows[i].cells[j + 1];
+        cell.textContent = text;
+        cell.classList.toggle("prl-missing", text === "—");
+      });
+    });
+  }
+
+  function select(nextMode) {
+    mode = nextMode;
+    for (const button of modes) button.setAttribute("aria-pressed", String(button.dataset.pearlMode === mode));
+    render();
+  }
+  function save(nextMode) {
+    scope = owner.value;
+    select(nextMode);
+    try { localStorage.setItem(session, JSON.stringify({scope, mode, window:basis.value})); }
+    catch { toast("浏览器未保存本次估算选项", "error"); }
+  }
+  owner.addEventListener("change", () => save(mode));
+  basis.addEventListener("change", () => save(mode));
+  for (const button of modes) button.addEventListener("click", () => save(button.dataset.pearlMode));
+  state.renderPearlEstimate = render;
+
+  async function loadPool() {
+    const request = poolRequest = new AbortController();
+    try {
+      const data = await api("/api/market/pearl/metrics", {signal:request.signal, timeoutMs:7000, cache:"no-store"});
+      if (poolRequest !== request) return;
+      pool = data;
+    } catch {
+      if (poolRequest === request) pool = null;
+    } finally {
+      if (poolRequest === request) {
+        poolRequest = null;
+        nextPool = Date.now() + (!pool || pool.stale ? 10000 : 60000);
+        render();
+      }
+    }
+  }
+
+  // Reuse the visible ticker when it is PEARL. Otherwise get PEARL independently.
+  function setQuote(value) {
+    quoteRequest?.abort();
+    quoteRequest = null;
+    quote = value?.currency_pair === "PEARL_USDT" ? value : null;
+    quoteAt = Date.now();
+    render();
+  }
+  async function loadPrice() {
+    const request = quoteRequest = new AbortController();
+    const value = await loadGateSpot("PEARL_USDT", request.signal).catch(() => null);
+    if (quoteRequest === request) {
+      quoteRequest = null;
+      setQuote(value);
+    }
+  }
+
+  function tick(separatePrice) {
+    if (!session) {
+      session = "rigpilot_pearl_estimate_v1:" + (state.user.id || state.user.username);
+      let saved;
+      try { saved = JSON.parse(localStorage.getItem(session) || "null"); } catch { /* Use defaults. */ }
+      scope = typeof saved?.scope === "string" && /^(owner|agent):[A-Za-z0-9._:-]{1,128}$/.test(saved.scope)
+        ? saved.scope : "all";
+      basis.value = ["0","1","8","24"].includes(saved?.window) ? saved.window : "0";
+      nextOwners = Date.now() + 60000;
+      select(saved?.mode === "pps" ? "pps" : "pplns");
+    }
+    if (Date.now() >= nextOwners && !state.workloadOwnersBusy && !state.workloadOwnerDraft) {
+      nextOwners = Date.now() + 60000;
+      loadWorkloadOwners({migrate:false});
+    }
+    if (!poolRequest && Date.now() >= nextPool) loadPool();
+    if (separatePrice && !quoteRequest) loadPrice();
+    render();
+  }
+
+  function stop() {
+    session = null;
+    poolRequest?.abort();
+    quoteRequest?.abort();
+    poolRequest = quoteRequest = pool = quote = null;
+    nextPool = 0;
+    optionsKey = "";
+    owner.replaceChildren();
+    owner.removeAttribute("title");
+    for (const cell of $$("tbody td", root)) cell.textContent = "—";
+    for (const key of ["Rate","Yield","Fee","Reporting","Price","Fx","Updated","Notice"]) $("#pearl" + key).textContent = "";
+  }
+  return {tick, stop, setQuote};
 }
 
 function renderSummary() {
@@ -952,9 +1345,10 @@ function applyWorkloadPresetRange(hours) {
   return { from, to };
 }
 
-function setWorkloadPreset(hours, shouldFetch = true) {
+function setWorkloadPreset(hours, shouldFetch = true, followSettlement = false) {
   const numericHours = Number(hours);
   if (!Number.isFinite(numericHours) || numericHours <= 0 || numericHours > 336) return;
+  state.workloadFollowSettlement = followSettlement;
   applyWorkloadPresetRange(numericHours);
   $$('[data-workload-preset]').forEach((button) => button.classList.toggle(
     "active",
@@ -963,9 +1357,30 @@ function setWorkloadPreset(hours, shouldFetch = true) {
   if (shouldFetch && state.page === "workload") refreshWorkloadSummary();
 }
 
+function savedSettlementRange(saved) {
+  // Use the original instant for the API, even where the local clock repeats an hour.
+  const start = new Date(saved);
+  const end = new Date(Math.floor(Date.now() / 60_000) * 60_000);
+  const from = $("#workloadFrom");
+  from.value = settlementLocalValue(saved);
+  $("#workloadTo").value = localDateTimeInputValue(end);
+  $$('[data-workload-preset]').forEach((button) => button.classList.remove("active"));
+  if (!Number.isFinite(start.getTime())) throw new Error("已保存的结算时间无效，请重新设置或手动选择时间段");
+  if (start >= end) throw new Error("结算后还没有完整的一分钟，请稍后查询或手动选择时间段");
+  if (end - start > WORKLOAD_MAX_RANGE_MS) throw new Error("结算时间距今已超过 14 天，请手动选择 14 天内的时间段");
+  return { from: start, to: end };
+}
+
 function workloadRangeForRequest() {
+  const saved = state.workloadFollowSettlement && state.settlementNote?.settlement_at;
+  if (state.workloadFollowSettlement && !saved && !state.settlementNoteLoaded && state.settlementNoteError) {
+    throw new Error("未能读取结算时间，请稍后重试或选择时间段");
+  }
+  if (state.workloadFollowSettlement && !saved && !$("[data-workload-preset].active")) {
+    setWorkloadPreset(24, false, true);
+  }
   const presetHours = Number($("[data-workload-preset].active")?.dataset.workloadPreset);
-  const { from, to } = [24, 168, 336].includes(presetHours)
+  const { from, to } = saved ? savedSettlementRange(saved) : [24, 168, 336].includes(presetHours)
     ? applyWorkloadPresetRange(presetHours)
     : { from: new Date($("#workloadFrom")?.value || ""), to: new Date($("#workloadTo")?.value || "") };
   if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime())) {
@@ -1423,6 +1838,7 @@ async function removeWorkloadOwner(id) {
 }
 
 function renderWorkloadOwnerControls() {
+  state.renderPearlEstimate?.();
   const list = $("#workloadOwnerGroups");
   if (!list) return;
   const groups = state.workloadOwners.groups;
@@ -1656,20 +2072,24 @@ function renderWorkloadSummary() {
 async function refreshWorkloadSummary() {
   const error = $("#workloadError");
   if (error) error.textContent = "";
+  // A newly saved interval supersedes any pending response, including when
+  // the new interval must wait for another minute or exceeds retention.
+  const requestId = ++state.workloadRequestId;
+  state.workloadAppliedSettlement = state.settlementNote?.settlement_at || null;
+  state.workloadHasRequested = true;
+  state.workloadLastRequestAt = Date.now();
   let request;
   try {
     request = workloadRangeForRequest();
   } catch (rangeError) {
+    state.workloadLoading = false;
     state.workloadError = rangeError.message;
     if (error) error.textContent = rangeError.message;
     renderWorkloadSummary();
     return false;
   }
-  state.workloadHasRequested = true;
-  state.workloadLastRequestAt = Date.now();
   state.workloadLoading = true;
   state.workloadError = "";
-  const requestId = ++state.workloadRequestId;
   const authEpoch = state.authEpoch;
   renderWorkloadSummary();
   try {
@@ -1692,8 +2112,11 @@ async function refreshWorkloadSummary() {
 }
 
 function workloadRefreshDue() {
-  return state.page === "workload" && Boolean(state.token) && !state.workloadLoading
+  const savedChanged = state.workloadFollowSettlement && state.settlementNoteLoaded
+    && (state.settlementNote?.settlement_at || null) !== state.workloadAppliedSettlement;
+  const due = !state.workloadLoading
     && (!state.workloadHasRequested || Date.now() - state.workloadLastRequestAt >= 60000);
+  return state.page === "workload" && Boolean(state.token) && (savedChanged || due);
 }
 
 function settlementLocalValue(value) {
@@ -1759,12 +2182,10 @@ function renderWorkloadSettlementNote() {
 }
 
 function useSavedSettlementAsWorkloadStart() {
-  const saved = state.settlementNote?.settlement_at;
-  const from = $("#workloadFrom");
-  if (!saved || !from) return false;
-  from.value = settlementLocalValue(saved);
-  $$('[data-workload-preset]').forEach((button) => button.classList.remove("active"));
-  toast("工作量开始时间已设为保存的结算时间");
+  if (!state.settlementNote?.settlement_at || !state.settlementNoteLoaded) return false;
+  state.workloadFollowSettlement = true;
+  state.workloadHasRequested = false;
+  if (state.page === "workload") void refreshWorkloadSummary();
   return true;
 }
 
@@ -1802,6 +2223,7 @@ async function saveWorkloadSettlementNote() {
     state.settlementNoteNotice = "";
     input.value = settlementLocalValue(record?.settlement_at);
     toast("结算时间已保存");
+    useSavedSettlementAsWorkloadStart();
     return true;
   } catch (requestError) {
     if (!isCurrent()) return false;
@@ -1849,7 +2271,7 @@ function gpuUtilizationMetric(gpus) {
 function bindAgentRows(elements) {
   elements.forEach((row) => {
     const activate = (event) => {
-      if (event?.target?.closest("button, a, input, select, textarea")) return;
+      if (event?.target?.closest("button, a, input, select, textarea, .fleet-node")) return;
       openAgent(row.dataset.agentId);
     };
     row.tabIndex = 0;
@@ -2013,36 +2435,107 @@ function deviceActivityMarkup(agent) {
   const commands = Array.isArray(view.commands) ? view.commands : [];
   const audit = Array.isArray(view.audit) ? view.audit : [];
   const canOperate = ["admin", "operator"].includes(state.user?.role);
+  const commandNames = new Map(commands.map(command => [command.id, actionNames[command.action] || command.action]));
+  // Counts, filters and the list all describe the same 60 most recent records.
   const entries = [
-    ...commands.map((command) => {
-      const name = actionNames[command.action] || command.action;
-      const canCancel = canOperate && command.action !== "agent_update.v1" && command.status === "queued";
-      const runtimeCancellable = canOperate && command.action !== "agent_update.v1"
-        && RUNTIME_CANCELLABLE_ACTIONS.has(command.action)
-        && ["dispatched", "running"].includes(command.status);
-      const canAbandon = state.user?.role === "admin" && command.action !== "agent_update.v1"
-        && agent.status === "offline" && ["dispatched", "running"].includes(command.status) && !runtimeCancellable;
-      const operation = canCancel || runtimeCancellable ? "cancel" : canAbandon ? "abandon" : "";
-      const control = operation
-        ? `<button class="text-button danger-text" type="button" data-device-command-operation="${operation}" data-command-id="${escapeHtml(command.id)}" data-command-name="${escapeHtml(name)}" data-command-state="${escapeHtml(command.status)}">${operation === "cancel" ? "取消" : "结束遗留"}</button>`
-        : "";
-      const error = command.error ? ` · ${escapeHtml(commandErrorMessage(command))}` : "";
-      return { at: Date.parse(command.created_at) || 0, html: `<div class="device-activity-row"><span class="device-activity-kind">任务</span><div><strong>${escapeHtml(name)}</strong><small>${escapeHtml(formatTime(command.created_at, false))}${error}</small></div><div class="device-activity-result"><span class="command-status ${escapeHtml(command.status)}">${escapeHtml(commandStatus(command.status))}</span>${control}</div></div>` };
-    }),
-    ...audit.map((entry) => ({ at: Date.parse(entry.created_at) || 0,
-      html: `<div class="device-activity-row"><span class="device-activity-kind audit">审计</span><div><strong>${escapeHtml(auditNames[entry.action] || entry.action)}</strong><small>${escapeHtml(entry.actor)} · ${escapeHtml(formatTime(entry.created_at, false))}</small></div></div>` })),
-  ].sort((left, right) => right.at - left.at).slice(0, 60);
-  const issue = view.error ? `<div class="miner-log-message warning">${escapeHtml(view.error)}</div>` : "";
-  if (!entries.length) return issue + (view.loading
-    ? '<div class="device-activity-empty">正在读取该设备记录…</div>'
-    : '<div class="device-activity-empty">当前没有该设备的任务或审计记录。</div>');
-  return issue + `<div class="device-activity-list">${entries.map((entry) => entry.html).join("")}</div>`;
+    ...commands.map(item => ({item, type: "tasks", issue: ["failed", "expired"].includes(item.status)})),
+    ...audit.map(item => ({item, type: "audit", issue: /_(failed|expired|rejected|stalled)$/.test(item.action)})),
+  ].map(entry => ({...entry, at: Date.parse(entry.item.created_at)}))
+    .sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, 60);
+  const filters = {all: "全部", tasks: "任务", audit: "审计", issues: "异常"};
+  const filter = Object.hasOwn(filters, view.filter) ? view.filter : "all";
+  const match = (entry, key) => key === "all" || (key === "issues" ? entry.issue : entry.type === key);
+  const tabs = Object.entries(filters).map(([key, label]) => {
+    const count = entries.filter(entry => match(entry, key)).length;
+    return `<button type="button" data-activity-filter="${key}" class="${key === "issues" && count ? "has-issues" : ""}" aria-pressed="${filter === key}">${label}<b>${count}</b></button>`;
+  }).join("");
+  const clock = new Intl.DateTimeFormat("zh-CN", { timeStyle: "medium", hour12: false });
+  const updated = view.fetchedAt ? `最近 ${entries.length} 条 · 更新于 ${clock.format(view.fetchedAt)}` : "";
+  const toolbar = `<div class="activity-toolbar">
+    <div class="activity-filters" role="group" aria-label="运行日志筛选">${tabs}</div>
+    <span class="activity-updated">${view.loading ? "正在更新…" : view.error ? "" : updated}</span>
+  </div>`;
+  const issue = view.error ? `<div class="miner-log-message warning" role="status">${escapeHtml(view.error)}</div>` : "";
+  const selected = entries.filter(entry => match(entry, filter));
+  if (!selected.length) {
+    const message = entries.length ? `暂无${filters[filter]}${filter === "issues" ? "事件" : "记录"}`
+      : view.loading ? "正在读取该设备记录…" : view.error ? "暂时无法读取记录" : "暂无任务或审计记录";
+    return toolbar + issue + `<div class="device-activity-empty">${message}</div>`;
+  }
+  const commandResult = command => {
+    const name = commandNames.get(command.id);
+    const canCancel = canOperate && command.action !== "agent_update.v1" && command.status === "queued";
+    const runtimeCancellable = canOperate && command.action !== "agent_update.v1"
+      && RUNTIME_CANCELLABLE_ACTIONS.has(command.action)
+      && ["dispatched", "running"].includes(command.status);
+    const canAbandon = state.user?.role === "admin" && command.action !== "agent_update.v1"
+      && agent.status === "offline" && ["dispatched", "running"].includes(command.status) && !runtimeCancellable;
+    const operation = canCancel || runtimeCancellable ? "cancel" : canAbandon ? "abandon" : "";
+    const control = operation
+      ? `<button class="text-button danger-text" type="button" data-device-command-operation="${operation}" data-command-id="${escapeHtml(command.id)}" data-command-name="${escapeHtml(name)}" data-command-state="${escapeHtml(command.status)}">${operation === "cancel" ? "取消" : "结束遗留"}</button>`
+      : "";
+    return `<div class="device-activity-result"><span class="command-status ${escapeHtml(command.status)}">${escapeHtml(commandStatus(command.status))}</span>${control}</div>`;
+  };
+  let previousDate = "";
+  const rows = selected.map(({item, type, at, issue}) => {
+    const task = type === "tasks";
+    const actor = task ? item.created_by : item.actor;
+    const title = task ? commandNames.get(item.id) : auditNames[item.action] || item.action;
+    const related = !task && item.target_type === "command" ? commandNames.get(item.target_id) : "";
+    const error = task && item.error ? commandErrorMessage(item) : "";
+    const time = Number.isFinite(at) ? clock.format(at) : "--:--:--";
+    const date = Number.isFinite(at) ? new Date(at).toLocaleDateString("zh-CN", {year:"numeric", month:"long", day:"numeric"}) : "时间未知";
+    const heading = date === previousDate ? "" : `<div class="activity-day">${date}</div>`;
+    previousDate = date;
+    return `${heading}<div class="device-activity-row${issue ? " has-issue" : ""}" data-activity-key="${type}-${escapeHtml(item.id)}">
+      <time class="activity-clock" title="${escapeHtml(formatTime(item.created_at, false))}">${time}</time>
+      <span class="device-activity-kind ${type}">${filters[type]}</span>
+      <div class="activity-event"><strong>${escapeHtml(title)}</strong>${related ? `<span>${escapeHtml(related)}</span>` : ""}
+        ${error ? `<small>${escapeHtml(error)}</small>` : ""}
+      </div>
+      <div class="activity-actor"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="4"/><path d="M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2"/></svg><span>${escapeHtml(actor || "—")}</span></div>
+      ${task ? commandResult(item) : ""}
+    </div>`;
+  }).join("");
+  return toolbar + issue + `<div class="device-activity-list" tabindex="0" role="region" aria-label="设备事件，按时间倒序">${rows}</div>`;
 }
 
-function renderDeviceActivity() {
+function captureDeviceActivity() {
+  const container = $("#deviceOperationLog");
+  if (!container || state.deviceDetailTab !== "logs") return null;
+  const list = $(".device-activity-list", container);
+  const top = list?.getBoundingClientRect().top;
+  const anchor = list?.scrollTop > 0
+    ? $$(".device-activity-row", list).find(row => row.getBoundingClientRect().bottom > top) : null;
+  const active = container.contains(document.activeElement) ? document.activeElement : null;
+  return {scrollTop: list?.scrollTop || 0, key: anchor?.dataset.activityKey,
+    offset: anchor ? anchor.getBoundingClientRect().top - top : 0, filter: active?.dataset.activityFilter,
+    listFocused: list && active === list, command: active?.dataset.commandId, operation: active?.dataset.deviceCommandOperation};
+}
+
+function restoreDeviceActivity(saved) {
+  if (!saved) return;
+  const container = $("#deviceOperationLog");
+  const list = $(".device-activity-list", container);
+  if (list && saved.scrollTop) {
+    const row = saved.key && $$(".device-activity-row", list).find(el => el.dataset.activityKey === saved.key);
+    list.scrollTop = row ? row.getBoundingClientRect().top - list.getBoundingClientRect().top - saved.offset : saved.scrollTop;
+  }
+  const focus = saved.listFocused ? list : saved.filter
+    ? $$("[data-activity-filter]", container).find(el => el.dataset.activityFilter === saved.filter)
+    : saved.command && $$("[data-device-command-operation]", container).find(el =>
+      el.dataset.commandId === saved.command && el.dataset.deviceCommandOperation === saved.operation);
+  focus?.focus({preventScroll: true});
+}
+
+function renderDeviceActivity(resetScroll = false) {
   const agent = state.selectedAgent;
   const container = $("#deviceOperationLog");
-  if (agent && container) container.innerHTML = deviceActivityMarkup(agent);
+  if (!agent || !container) return;
+  const saved = captureDeviceActivity();
+  if (saved && resetScroll) saved.scrollTop = 0;
+  container.innerHTML = deviceActivityMarkup(agent);
+  restoreDeviceActivity(saved);
 }
 
 async function loadDeviceActivity(agentId, { force = false } = {}) {
@@ -2052,7 +2545,7 @@ async function loadDeviceActivity(agentId, { force = false } = {}) {
   if (!force && previous && Date.now() - (previous.fetchedAt || 0) < 15000) return;
   const requestId = ++state.deviceLogRequestId;
   const authEpoch = state.authEpoch;
-  state.deviceLog = { agentId, loading: true, commands: previous?.commands || [], audit: previous?.audit || [], error: "", fetchedAt: previous?.fetchedAt || 0 };
+  state.deviceLog = { agentId, loading: true, filter: previous?.filter || "all", commands: previous?.commands || [], audit: previous?.audit || [], error: "", fetchedAt: previous?.fetchedAt || 0 };
   renderDeviceActivity();
   const query = encodeURIComponent(agentId);
   const [commandResult, auditResult] = await Promise.allSettled([
@@ -2065,15 +2558,25 @@ async function loadDeviceActivity(agentId, { force = false } = {}) {
   const audit = auditResult.status === "fulfilled" && Array.isArray(auditResult.value)
     ? auditResult.value.filter((entry) => deviceAuditMatchesAgent(entry, agentId, commands)) : previous?.audit || [];
   const failures = [commandResult, auditResult].filter((item) => item.status === "rejected");
-  state.deviceLog = { agentId, loading: false, commands, audit, fetchedAt: Date.now(),
-    error: failures.length ? "部分设备日志暂不可用，请稍后重试。" : "" };
+  state.deviceLog = { agentId, loading: false, filter: state.deviceLog.filter, commands, audit, fetchedAt: Date.now(),
+    error: failures.length ? (previous?.fetchedAt ? "部分记录未能刷新，已保留上次读取的内容。" : "部分设备日志暂不可用，请稍后重试。") : "" };
   renderDeviceActivity();
 }
 
 function minerLogSectionMarkup(agent) {
   const canOperate = ["admin", "operator"].includes(state.user?.role);
   const reason = minerLogUnavailableReason(agent);
-  return `<section class="drawer-section device-detail-logs"><div class="drawer-section-head"><div><h4>运行日志</h4><small>仅显示该设备任务与审计；矿工日志按需从 Agent 读取</small></div>${canOperate ? `<div class="miner-log-actions"><button class="btn btn-primary btn-small" type="button" data-live-miner-logs${reason ? ` disabled title="${escapeHtml(reason)}"` : ""}>实时矿工日志</button></div>` : ""}</div><div id="deviceOperationLog">${deviceActivityMarkup(agent)}</div><div class="miner-log-subsection">${reason ? `<div class="miner-log-message warning">${escapeHtml(reason)}</div>` : `<div class="miner-log-empty">打开实时矿工日志可连续查看主挖与副挖的输出；关闭窗口即停止采集。</div>`}</div></section>`;
+  return `<section class="drawer-section device-detail-logs">
+    <div class="activity-head">
+      <h4><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2.4 7.2M3 5v6h6M12 7v5l3 2"/></svg>运行日志</h4>
+      <div class="activity-actions">
+        <button class="btn btn-secondary" type="button" id="refreshDeviceLog" aria-label="刷新运行日志" title="刷新运行日志"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-5v5h5m-4 5a8 8 0 0 0 14 4l3-3m0 5v-5h-5"/></svg></button>
+        ${canOperate ? `<button class="btn btn-primary" type="button" data-live-miner-logs title="${escapeHtml(reason || "打开后持续读取矿工输出，关闭窗口即停止采集")}"${reason ? " disabled" : ""}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 6 6-6 6m9 0h7"/></svg>实时矿工日志</button>` : ""}
+      </div>
+    </div>
+    ${canOperate && reason ? `<div class="miner-log-message warning">${escapeHtml(reason)}</div>` : ""}
+    <div id="deviceOperationLog">${deviceActivityMarkup(agent)}</div>
+  </section>`;
 }
 
 function flightTargetEligibility(agent, sheet) {
@@ -2970,7 +3473,7 @@ function configurationRefreshBadge(agent, detailed = false) {
 function deviceStatusCellMarkup(agent, showConfigurationRefresh = false) {
   const lastSeen = formatTime(agent.last_seen);
   const absolute = formatTime(agent.last_seen, false);
-  return `<div class="device-status-stack"><span class="status-pill ${escapeHtml(agent.status)}">${escapeHtml(statusLabel(agent.status))}</span><small class="device-last-seen" title="最后在线：${escapeHtml(absolute)}" aria-label="最后在线：${escapeHtml(absolute)}">${escapeHtml(lastSeen)}</small>${agentUpdateStatusMarkup(agent)}${showConfigurationRefresh ? configurationRefreshBadge(agent) : ""}</div>`;
+  return `<div class="device-status-stack"><span class="fleet-contact"><span class="status-pill ${escapeHtml(agent.status)}">${escapeHtml(statusLabel(agent.status))}</span><small class="device-last-seen" title="最后在线：${escapeHtml(absolute)}" aria-label="最后在线：${escapeHtml(absolute)}">${escapeHtml(lastSeen)}</small></span>${agentUpdateStatusMarkup(agent)}${showConfigurationRefresh ? configurationRefreshBadge(agent) : ""}</div>`;
 }
 
 // Mobile summaries use the same snapshot as the full table. Never present a subtotal as total power.
@@ -3010,6 +3513,17 @@ function fleetCardMetrics(agent, snapshot) {
   </div>`;
 }
 
+function fleetNodeMarkup(agent) {
+  const address = typeof agent.controller_node === "string" ? agent.controller_node.trim() : "";
+  const masked = Boolean(address) && !state.fleetNodesVisible;
+  // The mask uses a neutral pattern. Never put a concealed address in the DOM.
+  const value = !address ? "待上报" : masked ? "" : escapeHtml(address);
+  const hint = !address ? "等待心跳上报" : agent.status === "online" ? "当前上报的地址" : "上次上报的地址";
+  return `<div class="fleet-node${!address ? " is-unknown" : masked ? " is-masked" : ""}" title="${hint}">
+    <span class="fleet-node-value"${masked ? ' aria-label="地址已隐藏"' : ""}>${value}</span>
+  </div>`;
+}
+
 function deviceTableRow(agent) {
   const os = osLabel(agent);
   const metrics = agent.metrics || {};
@@ -3028,7 +3542,7 @@ function deviceTableRow(agent) {
     <td class="fleet-col-hashrate">${deviceMiningColumnMarkup(miningSnapshot, "hashrate")}</td>
     <td class="fleet-col-cpu">${cpuCell}</td><td class="fleet-col-memory">${memoryCell}</td><td class="fleet-col-gpu">${gpuCell}${fleetCardMetrics(agent, miningSnapshot)}
       <button type="button" class="fleet-card-more" aria-expanded="${String(expandedFleetId === String(agent.id))}" aria-label="${escapeHtml(agent.name)} 的更多操作"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="4" cy="10" r="1.6"/><circle cx="10" cy="10" r="1.6"/><circle cx="16" cy="10" r="1.6"/></svg></button></td>
-    <td class="fleet-col-agent">${agentVersionCellMarkup(agent)}</td><td class="fleet-col-actions"><div class="table-row-actions">${miningControlButtons(agent)}${state.user?.role === "admin" && agent.status === "offline" ? `<button class="text-button danger-text" type="button" data-delete-agent="${escapeHtml(agent.id)}" data-agent-name="${escapeHtml(agent.name)}">删除</button>` : ""}<span class="row-arrow">›</span></div></td>
+    <td class="fleet-col-agent">${agentVersionCellMarkup(agent)}${fleetNodeMarkup(agent)}</td><td class="fleet-col-actions"><div class="table-row-actions">${miningControlButtons(agent)}${state.user?.role === "admin" && agent.status === "offline" ? `<button class="text-button danger-text" type="button" data-delete-agent="${escapeHtml(agent.id)}" data-agent-name="${escapeHtml(agent.name)}">删除</button>` : ""}<span class="row-arrow">›</span></div></td>
   </tr>`;
 }
 
@@ -3156,89 +3670,13 @@ function renderOverviewAggregateSummary() {
     : "暂无在线 GPU 功耗上报；不含 CPU/主机";
 }
 
-function overviewFilteredAgents() {
-  const query = $("#overviewDeviceSearch")?.value.trim().toLowerCase() || "";
-  return state.agents.filter((agent) => {
-    const os = String(agent.os_family || "").trim().toLowerCase();
-    if (state.overviewOsFilter !== "all" && os !== state.overviewOsFilter) return false;
-    if (!query) return true;
-    const mining = deviceTableMiningSnapshot(agent);
-    const searchable = [agent.name, agent.note, agent.hostname, agent.os_family, agent.platform,
-      agent.public_ip, agent.local_ip, ...(agent.local_ip_addresses || []),
-      ...mining.rows.flatMap((row) => [row.coin, row.algorithm, row.minerIdentity?.name])]
-      .join(" ").toLowerCase();
-    return searchable.includes(query);
-  });
-}
-
-function overviewTemperatureMarkup(agent) {
-  const metrics = agent?.metrics && typeof agent.metrics === "object" ? agent.metrics : {};
-  const reportedGpus = metrics.gpus;
-  const fresh = overviewFreshOnlineAgent(agent);
-  const chip = (label, kind, description, cpu = false) => `<span class="overview-temperature-chip ${kind}${cpu ? " is-cpu" : ""}" role="img" title="${escapeHtml(description)}" aria-label="${escapeHtml(description)}">${escapeHtml(label)}</span>`;
-  if (Array.isArray(reportedGpus)) {
-    if (reportedGpus.length) return `<div class="overview-temperature-list">${Array.from(reportedGpus, (reportedGpu, position) => {
-      const gpu = reportedGpu && typeof reportedGpu === "object" ? reportedGpu : null;
-      const index = gpuMetricIndex(gpu);
-      const identity = `GPU ${index ?? position} · ${String(gpu?.name || gpu?.model || "型号未上报").trim()}`;
-      if (!gpu) return chip("—", "is-missing", `${identity} · GPU 数据未确认`);
-      if (!fresh) return chip("—", "is-missing", `${identity} · 设备离线或心跳过期，温度未确认`);
-      if (gpuDriverUnavailable(gpu) || gpu.driver_available === false) return chip("!", "is-error", `${identity} · 显卡驱动异常，温度未确认`);
-      const raw = gpu.temperature_c;
-      const numeric = Number(raw);
-      const valid = raw !== null && raw !== undefined && raw !== "" && typeof raw !== "boolean"
-        && Number.isFinite(numeric) && numeric >= -40 && numeric <= 150;
-      if (!valid) return chip("—", "is-missing", `${identity} · GPU 温度未上报`);
-      return chip(String(Math.round(numeric)), numeric >= 75 ? "is-hot" : "is-normal", `${identity} · 实际温度 ${numeric}°C`);
-    }).join("")}</div>`;
-    const cpu = fresh ? cpuTemperatureC(metrics) : null;
-    if (cpu === null) return chip("—", "is-missing", fresh ? "未检测到 GPU；CPU 温度未上报" : "设备离线或心跳过期，CPU 温度未确认", true);
-    return chip(String(Math.round(cpu)), cpu >= 75 ? "is-hot" : "is-normal", `未检测到 GPU；实际 CPU 温度 ${cpu}°C`, true);
-  }
-  return chip("—", "is-missing", "GPU 清单未上报；不能确认是否为 CPU-only 设备");
-}
-
-function overviewDeviceRow(agent) {
-  const os = osLabel(agent);
-  const mining = deviceTableMiningSnapshot(agent);
-  const gpu = overviewGpuTelemetry(agent);
-  const power = gpu.powerCount ? overviewFormatPower(gpu.powerW) : "—";
-  return `<tr data-agent-id="${escapeHtml(agent.id)}">
-    <td><div class="device-ident"><span class="os-badge ${os.className}">${os.short}</span><div><strong>${escapeHtml(agent.name)}</strong></div></div></td>
-    <td>${deviceStatusCellMarkup(agent)}</td>
-    <td>${deviceMiningColumnMarkup(mining, "coin")}</td>
-    <td>${deviceMiningColumnMarkup(mining, "miner")}</td>
-    <td class="overview-col-temperature">${overviewTemperatureMarkup(agent)}</td>
-    <td>${deviceMiningColumnMarkup(mining, "hashrate")}</td>
-    <td title="在线设备已上报 GPU 功耗合计，不含 CPU/主机">${power}</td>
-  </tr>`;
-}
-
-function renderOverviewDevices() {
-  const body = $("#overviewDeviceTableBody");
-  if (!body) return;
-  const agents = overviewFilteredAgents();
-  body.innerHTML = agents.map(overviewDeviceRow).join("");
-  $("#overviewDeviceEmpty").classList.toggle("hidden", agents.length > 0);
-  setTableVisible(body.closest("table"), agents.length > 0);
-  bindAgentRows($$('tr[data-agent-id]', body));
-  bindAgentUpdateDismiss(body);
-  const counts = { all: state.agents.length, linux: 0, windows: 0 };
-  state.agents.forEach((agent) => {
-    const os = String(agent.os_family || "").trim().toLowerCase();
-    if (os === "linux" || os === "windows") counts[os] += 1;
-  });
-  $$('[data-overview-os]').forEach((button) => {
-    const os = button.dataset.overviewOs;
-    const active = os === state.overviewOsFilter;
-    button.classList.toggle("active", active);
-    button.setAttribute("aria-pressed", String(active));
-    button.textContent = `${{ all: "全部设备", linux: "Linux", windows: "Windows" }[os]} (${counts[os]})`;
-  });
-}
-
 function renderDevices() {
   const agents = filteredAgents();
+  const eye = $("#fleetNodeVisibility");
+  const action = state.fleetNodesVisible ? "隐藏" : "显示";
+  eye.setAttribute("aria-pressed", String(state.fleetNodesVisible));
+  eye.setAttribute("aria-label", action + "全部节点地址");
+  eye.title = action + "全部地址";
   $$(".filter-tab[data-filter]").forEach((button) => {
     const selected = button.dataset.filter === state.filter;
     button.classList.toggle("active", selected);
@@ -3267,7 +3705,6 @@ function renderDevices() {
   bindConfigurationRefreshDismiss($("#deviceTableBody"));
   bindAgentUpdateDismiss($("#deviceTableBody"));
   syncConfigurationRefreshClearButton();
-  renderOverviewDevices();
 }
 
 async function controlRemoteCommand(commandId, operation, commandName, button) {
@@ -3299,7 +3736,7 @@ async function controlRemoteCommand(commandId, operation, commandName, button) {
 
 async function clearAgentUpdateHistory() {
   if (state.user?.role !== "admin") return;
-  if (!window.confirm("确认清理已完成的被控端更新记录？\n\n进行中的更新不会被删除；历史记录清理后无法恢复。")) return;
+  if (!window.confirm("确认清理全部已完成的被控端更新记录？此操作不受状态筛选影响。\n\n进行中的更新不会被删除；历史记录清理后无法恢复。")) return;
   const button = $("#clearAgentUpdateHistoryButton");
   button.disabled = true;
   try {
@@ -3462,7 +3899,6 @@ async function changeOwnPassword(event) {
     error.textContent = "两次新密码不一致，请重新确认。";
     return;
   }
-  const username = state.user.username;
   const request = { authEpoch: state.authEpoch, token: state.token };
   const stillCurrent = () => state.passwordChangeRequest === request && state.authEpoch === request.authEpoch
     && state.token === request.token && dialog.open;
@@ -3474,10 +3910,7 @@ async function changeOwnPassword(event) {
     } });
     if (!stillCurrent()) return;
     if (result?.changed !== true || result?.reauthenticate !== true) throw new Error("Password change response not confirmed");
-    logout(false);
-    $("#username").value = username;
-    $("#loginError").textContent = "密码已修改，请使用新密码重新登录。";
-    $("#password").focus();
+    logout(false, "changed");
   } catch (requestError) {
     if (!stillCurrent()) return;
     const messages = {
@@ -3762,20 +4195,71 @@ function renderMinerPackages() {
       ].filter(Boolean).join(" · ")
       : "未归类";
     const displayName = classified ? managedLabel : minerPackage.name;
+    const missing = minerPackage.storage_missing === true && sourceType === "uploaded";
+    const repairing = state.minerPackageRepair?.id === minerPackage.id;
+    const repair = missing && isAdmin
+      ? `<button type="button" class="text-button" data-repair-miner-package="${escapeHtml(minerPackage.id)}"${state.minerPackageRepair ? " disabled" : ""}>${repairing ? "正在补回…" : "补回原包"}</button>`
+      : "";
     return `<tr>
       <td><strong>${escapeHtml(displayName)}</strong>${isTestPackage ? '<span class="tag package-channel">测试版</span>' : ""}<small class="table-subline">版本 ${escapeHtml(minerPackage.version)}</small></td>
       <td><span class="tag">${escapeHtml(String(minerPackage.archive_type || "").toUpperCase())}</span></td>
       <td><span class="tag package-source ${escapeHtml(sourceType)}">${escapeHtml(sourceLabel)}</span><small class="table-subline">${escapeHtml(classification)}</small></td>
-      <td><code class="address-cell package-url" title="${escapeHtml(filename)}">${escapeHtml(filename)}</code><small class="table-subline">${formatBytes(minerPackage.file_size)}</small></td>
+      <td><code class="address-cell package-url" title="${escapeHtml(filename)}">${escapeHtml(filename)}</code><small class="table-subline">${formatBytes(minerPackage.file_size)}${missing ? ' <span class="danger-text">文件缺失</span>' : ""}</small>${repair}</td>
       <td>${escapeHtml(minerPackage.note || "—")}</td>
       <td>${escapeHtml(minerPackage.created_by || "—")}</td>
-      <td>${isAdmin ? `<button class="text-button danger-text" data-delete-miner-package="${escapeHtml(minerPackage.id)}">删除</button>` : ""}</td>
+      <td>${isAdmin ? `<button class="text-button danger-text" data-delete-miner-package="${escapeHtml(minerPackage.id)}"${repairing ? " disabled" : ""}>删除</button>` : ""}</td>
     </tr>`;
   }).join("");
   restoreDisclosures(body);
   $("#minerPackageEmpty").classList.toggle("hidden", state.minerPackages.length > 0);
   setTableVisible(body.closest("table"), state.minerPackages.length > 0);
   $$('[data-delete-miner-package]', body).forEach((button) => button.addEventListener("click", () => deleteResource("minerPackage", button.dataset.deleteMinerPackage)));
+  $$('[data-repair-miner-package]', body).forEach((button) => button.addEventListener("click", () => repairMinerPackage(button.dataset.repairMinerPackage)));
+}
+
+function repairMinerPackage(id) {
+  const epoch = state.authEpoch, token = state.token;
+  const current = () => state.authEpoch === epoch && state.token === token && state.user?.role === "admin";
+  const findMissing = () => state.minerPackages.find(item => item.id === id && item.storage_missing === true && item.source_type === "uploaded");
+  const item = findMissing();
+  if (!token || !current() || !item || state.minerPackageRepair) return;
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = ".zip,.tar.gz,.tgz,application/zip,application/gzip";
+  input.addEventListener("change", async () => {
+    const file = input.files[0];
+    if (!file || !current() || state.minerPackageRepair || findMissing()?.sha256 !== item.sha256) return;
+    if (item.file_size && file.size !== item.file_size) {
+      toast("文件大小与原包不符，请选择原始文件。", "error");
+      return;
+    }
+    if (!window.confirm(`确认用所选文件补回「${item.name} ${item.version}」？\n服务器将核对原包的 SHA-256，保留原有引用。\n${item.sha256 || ""}`)) return;
+    const request = {id};
+    state.minerPackageRepair = request;
+    renderMinerPackages();
+    try {
+      const result = await api(`/api/miner-packages/${encodeURIComponent(id)}/repair`, {
+        method: "POST", headers: {"Content-Type": "application/octet-stream"},
+        body: file, timeoutMs: LARGE_UPLOAD_TIMEOUT_MS,
+      });
+      if (!current()) return;
+      if (result?.status !== "repaired" || result.id !== id || result.file_size !== file.size || result.sha256 !== item.sha256) {
+        throw new Error("补回结果未确认，请刷新后核对。");
+      }
+      const repaired = findMissing();
+      if (repaired?.sha256 === item.sha256) repaired.storage_missing = false;
+      toast("矿工原包已补回，原有引用已保留。");
+      await refreshAll(true);
+    } catch (err) {
+      if (current()) toast(err.message, "error");
+    } finally {
+      if (current() && state.minerPackageRepair === request) {
+        state.minerPackageRepair = null;
+        renderMinerPackages();
+      }
+    }
+  }, {once: true});
+  input.click();
 }
 
 function agentReleaseTargetLabel(release) {
@@ -3916,18 +4400,32 @@ function renderAgentReleases() {
   const isAdmin = state.user?.role === "admin";
   const platformFilter = $("#agentReleasePlatformFilter")?.value || "all";
   const releases = state.agentReleases.filter((release) => platformFilter === "all" || release.platform === platformFilter);
+  const count = $("#releaseCount");
+  if (count) count.textContent = String(releases.length);
   rememberDisclosures(body);
   body.innerHTML = releases.map((release) => {
     const hasHistory = state.agentUpdates.some((update) => update.release_id === release.id);
+    const platform = release.platform === "linux" ? "ubuntu" : release.platform === "windows" ? "windows" : "";
+    const archive = release.platform === "linux" ? "TAR.GZ" : release.platform === "windows" ? "ZIP" : "";
+    const id = escapeHtml(release.id);
     return `<tr>
-    <td><strong>RigPilot Agent ${escapeHtml(release.version)}</strong><small class="table-subline">${release.deployable ? "支持 agent_update.v1" : "旧存档，仅下载"}</small></td>
-    <td><span class="tag release-platform">${escapeHtml(agentReleaseTargetLabel(release))}</span><small class="table-subline">${release.platform === "linux" ? "TAR.GZ" : "ZIP"}</small></td>
-    <td><code class="address-cell release-file" title="${escapeHtml(release.file_name)}">${escapeHtml(release.file_name)}</code><small class="table-subline">${formatBytes(release.size)}</small></td>
-    <td>${agentReleaseDigestMarkup(release.sha256, release.id)}</td>
-    <td class="release-notes">${escapeHtml(agentReleaseNotesLabel(release.notes))}</td>
-    <td><strong>${escapeHtml(release.created_by || "—")}</strong><small class="table-subline">${escapeHtml(formatTime(release.created_at, false))}</small></td>
-    <td><div class="table-row-actions"><button class="text-button update-release-button" type="button" data-deploy-agent-release="${escapeHtml(release.id)}" ${release.deployable ? "" : 'disabled title="旧包没有更新清单，只能下载"'}>${release.deployable ? "指定设备下发" : "不可下发"}</button><button class="text-button" type="button" data-download-agent-release="${escapeHtml(release.id)}">下载</button>${isAdmin ? `<button class="text-button danger-text" type="button" data-delete-agent-release="${escapeHtml(release.id)}" data-agent-release-version="${escapeHtml(release.version)}" ${hasHistory ? 'disabled title="已有更新历史，不能删除"' : ""}>删除</button>` : ""}</div></td>
-  </tr>`;
+      <td class="release-identity">
+        <span class="os-badge ${platform}" aria-hidden="true"></span>
+        <div><strong>RigPilot Agent <b>${escapeHtml(release.version)}</b></strong>
+          <small class="release-readiness ${release.deployable ? "ready" : ""}">${release.deployable ? "支持在线更新" : "旧存档，仅下载"}</small>
+        </div>
+      </td>
+      <td class="release-target"><span class="release-platform">${escapeHtml(agentReleaseTargetLabel(release))}</span><small>${archive}</small></td>
+      <td class="release-archive"><code class="address-cell release-file" title="${escapeHtml(release.file_name)}">${escapeHtml(release.file_name)}</code><small>${formatBytes(release.size)}</small></td>
+      <td class="release-hash"><span>SHA-256</span>${agentReleaseDigestMarkup(release.sha256, release.id)}</td>
+      <td class="release-notes">${escapeHtml(agentReleaseNotesLabel(release.notes))}</td>
+      <td class="release-owner"><span>${escapeHtml(release.created_by || "—")}</span><time>${escapeHtml(formatTime(release.created_at, false))}</time></td>
+      <td class="release-actions"><div class="table-row-actions">
+        <button class="text-button update-release-button" type="button" data-deploy-agent-release="${id}" ${release.deployable ? "" : 'disabled title="旧包没有更新清单，只能下载"'}><svg class="editor-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 21 3l-7 18-3-8-8-3Zm8 3L21 3"/></svg>${release.deployable ? "指定设备下发" : "不可下发"}</button>
+        <button class="text-button" type="button" data-download-agent-release="${id}">下载</button>
+        ${isAdmin ? `<button class="text-button danger-text" type="button" data-delete-agent-release="${id}" data-agent-release-version="${escapeHtml(release.version)}" ${hasHistory ? 'disabled title="已有更新历史，不能删除"' : ""}>删除</button>` : ""}
+      </div></td>
+    </tr>`;
   }).join("");
   restoreDisclosures(body);
   $("#agentReleaseEmpty").classList.toggle("hidden", releases.length > 0);
@@ -3952,7 +4450,16 @@ function agentUpdateRetryTarget(update) {
 function renderAgentUpdates() {
   const body = $("#agentUpdateTableBody");
   if (!body) return;
-  body.innerHTML = state.agentUpdates.map((update) => {
+  const filter = $("#agentUpdateStatusFilter")?.value || "all";
+  const updates = state.agentUpdates.filter((update) => {
+    const stalled = update.status === "activating" && Boolean(update.stalled_at);
+    if (filter === "pending") return !stalled && ["queued", "dispatched", "activating"].includes(update.status);
+    if (filter === "issues") return stalled || ["failed", "expired"].includes(update.status);
+    return filter === "all" || filter === update.status;
+  });
+  const count = $("#updateCount");
+  if (count) count.textContent = String(updates.length);
+  body.innerHTML = updates.map((update) => {
     const canCancel = update.status === "queued";
     const stalled = update.status === "activating" && Boolean(update.stalled_at);
     const statusClass = update.status === "activating" ? (stalled ? "failed" : "running") : update.status;
@@ -3963,19 +4470,25 @@ function renderAgentUpdates() {
       ? stalled
         ? "新版已回连过但疑似卡滞（已回滚或未运行）；等待回滚上报或超时清算"
         : `目标版本稳定心跳 ${Math.min(Number(update.target_heartbeat_count) || 0, 2)}/2`
+      : update.status === "succeeded" ? "已确认新版回连"
       : update.downloaded_at ? "包已请求" : "尚未下载";
     const retry = agentUpdateRetryTarget(update);
-    return `<tr>
+    return `<tr class="update-row is-${escapeHtml(statusClass)}">
       <td><strong>${escapeHtml(update.agent_name)}</strong><small class="table-subline update-agent-id">${escapeHtml(update.agent_id)}</small></td>
-      <td><strong>${escapeHtml(update.source_version)} → ${escapeHtml(update.target_version)}</strong><small class="table-subline">目标 Agent</small></td>
+      <td><span class="update-versions"><span>${escapeHtml(update.source_version)}</span> → <strong>${escapeHtml(update.target_version)}</strong></span></td>
       <td><span class="command-status ${escapeHtml(statusClass)}">${escapeHtml(statusText)}</span><small class="table-subline">${escapeHtml(update.error || progress)}</small></td>
       <td><code class="address-cell release-file" title="${escapeHtml(update.file_name)}">${escapeHtml(update.file_name)}</code><small class="table-subline">${formatBytes(update.size)}</small></td>
       <td><strong>${escapeHtml(update.created_by || "—")}</strong><small class="table-subline">${escapeHtml(formatTime(update.created_at, false))}</small></td>
       <td>${canCancel ? `<button class="text-button danger-text" type="button" data-cancel-agent-update="${escapeHtml(update.command_id)}">取消</button>` : ""}${retry ? `<button class="text-button" type="button" data-agent-update-release="${escapeHtml(retry.release.id)}" data-agent-update-agent="${escapeHtml(retry.agent.id)}" title="重新下发更新（目标 Agent ${escapeHtml(retry.release.version)}）">重试更新</button>` : ""}</td>
     </tr>`;
   }).join("");
-  $("#agentUpdateEmpty").classList.toggle("hidden", state.agentUpdates.length > 0);
-  setTableVisible(body.closest("table"), state.agentUpdates.length > 0);
+  $("#agentUpdateEmpty").classList.toggle("hidden", updates.length > 0);
+  if (!updates.length) {
+    const filtered = state.agentUpdates.length > 0;
+    $("#agentUpdateEmpty h3").textContent = filtered ? "没有符合筛选条件的更新记录" : "还没有更新记录";
+    $("#agentUpdateEmpty p").textContent = filtered ? "选择全部状态查看其他记录。" : "从版本卡片选择“指定设备下发”即可更新单台设备。";
+  }
+  setTableVisible(body.closest("table"), updates.length > 0);
   $$('[data-cancel-agent-update]', body).forEach((button) => button.addEventListener("click", () => cancelAgentUpdate(button.dataset.cancelAgentUpdate)));
   $$('[data-agent-update-release]', body).forEach((button) => button.addEventListener("click", () => {
     openAgentUpdateDialog(button.dataset.agentUpdateRelease, button.dataset.agentUpdateAgent);
@@ -3990,6 +4503,7 @@ function openAgentUpdateDialog(releaseId, preselectedAgentId = "") {
   form.reset();
   form.dataset.releaseId = release.id;
   $("#agentUpdateError").textContent = "";
+  $("#agentUpdateEligibilityDetail").classList.remove("is-error");
   $("#agentUpdateReleaseSummary").innerHTML = `<strong>RigPilot Agent ${escapeHtml(release.version)}</strong><span>${escapeHtml(agentReleaseTargetLabel(release))} · ${escapeHtml(release.file_name)} · ${escapeHtml(formatBytes(release.size))}</span><code>SHA-256 ${escapeHtml(release.sha256)}</code>`;
   const selector = $("#agentUpdateAgent");
   const sortedAgents = [...state.agents].sort((left, right) => left.name.localeCompare(right.name, "zh-CN"));
@@ -4007,13 +4521,16 @@ function openAgentUpdateDialog(releaseId, preselectedAgentId = "") {
       : "当前没有可远程更新的设备；未报告 agent_update.v1 的设备必须先手工引导一次。";
   }
   $("#agentUpdateDialog").showModal();
+  $("#agentUpdateForm").scrollTop = 0;
 }
 
 function syncAgentUpdateSelection() {
+  $("#agentUpdateConfirm").checked = false;
   const release = state.agentReleases.find((item) => item.id === $("#agentUpdateForm").dataset.releaseId);
   const agent = state.agents.find((item) => item.id === $("#agentUpdateAgent").value);
   const detail = $("#agentUpdateEligibilityDetail");
   if (!agent) {
+    detail.classList.remove("is-error");
     detail.textContent = "请选择目标设备。";
     return;
   }
@@ -4111,6 +4628,7 @@ function openAgentBatchUpdateDialog() {
   $("#agentBatchUpdateSelectedCount").textContent = "已选择 0 台";
   $("#deployAgentReleaseBatchButton").disabled = true;
   $("#agentBatchUpdateDialog").showModal();
+  $("#agentBatchUpdateForm").scrollTop = 0;
 }
 
 function renderAgentBatchUpdateAgents() {
@@ -4955,12 +5473,656 @@ function gpuActiveOcMarkup(agent, gpu) {
 }
 
 function deviceNetworkMarkup(agent, detailed = false) {
-  const publicIp = agent?.public_ip || "—";
+  const clean = value => typeof value === "string" ? value.trim() : "";
+  const publicIp = clean(agent?.public_ip);
   const localIps = Array.isArray(agent?.local_ip_addresses)
-    ? agent.local_ip_addresses.filter((value) => typeof value === "string" && value)
-    : agent?.local_ip ? [agent.local_ip] : [];
-  const localLabel = localIps.length ? localIps.join(detailed ? "、" : ", ") : "—";
-  return `<div class="device-network${detailed ? " detailed" : ""}"><span><small>公网</small><strong>${escapeHtml(publicIp)}</strong></span><span><small>局域网</small><strong title="${escapeHtml(localLabel)}">${escapeHtml(localLabel)}</strong></span></div>`;
+    ? agent.local_ip_addresses.map(clean).filter(Boolean) : [];
+  const localLabel = localIps.length ? localIps.join(detailed ? "、" : ", ") : clean(agent?.local_ip);
+  const node = clean(agent?.controller_node);
+  const nodeLabel = agent?.status === "online" ? "当前节点" : "上次节点";
+  const switchable = detailed && !controllerNodeBlocker(agent);
+  const visible = !detailed || (agent?.id && state.drawerNetworkAgentId === agent.id);
+  // A concealed value must not be recoverable from the text or a tooltip.
+  const field = (value, fallback = "—") => {
+    if (!value) return `<strong>${fallback}</strong>`;
+    if (!visible) return '<strong class="is-masked" aria-label="地址已隐藏"></strong>';
+    return `<strong>${escapeHtml(value)}</strong>`;
+  };
+  const ingress = detailed
+    ? `<span class="device-node"><small>${nodeLabel}</small>${field(node, "待心跳确认")}
+      <button type="button" class="text-button" id="openControllerNode" data-controller-node-open aria-haspopup="dialog">${switchable ? "切换节点" : "查看节点"}</button></span>`
+    : "";
+  return `<div class="device-network${detailed ? " detailed" : ""}">${ingress}<span><small>公网</small>${field(publicIp)}</span><span><small>局域网</small>${field(localLabel)}</span></div>`;
+}
+
+function setDrawerNetworkVisibility(show) {
+  const agent = state.selectedAgent;
+  const current = agent?.id && $("#drawerContent").dataset.agentId === agent.id;
+  const overview = current && state.deviceDetailTab === "overview";
+  const visible = Boolean(show && overview);
+  const button = $("#drawerNetworkVisibility");
+  const action = visible ? "隐藏" : "显示";
+  button.hidden = !overview;
+  button.setAttribute("aria-pressed", String(visible));
+  button.setAttribute("aria-label", action + "公网 IP、局域网 IP 和节点地址");
+  button.title = action + "网络地址";
+
+  // Only update the address cards, keeping drafts, charts and scroll position intact.
+  const id = visible ? agent.id : null;
+  if (state.drawerNetworkAgentId === id) return;
+  state.drawerNetworkAgentId = id;
+  const region = $("#drawerNetwork");
+  if (region) region.innerHTML = current ? deviceNetworkMarkup(agent, true) : "";
+}
+
+function controllerNodeIPv4(host) {
+  // Match server.config and the Agent before any browser URL parsing can
+  // reinterpret shorthand, octal or hex addresses.
+  if (typeof host !== "string" || !/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(host)) return false;
+  const parts = host.split(".").map(Number);
+  if (parts.some(n => n > 255)) return false;
+  const [a, b, c] = parts;
+  return !(a === 0 || a === 10 || a === 127 || a >= 224
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99)))
+    || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100)))
+    || (a === 203 && b === 0 && c === 113));
+}
+
+function controllerNodeSupport(agent) {
+  if (typeof agent?.agent_version !== "string" || !/^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/.test(agent.agent_version)
+      || !agentVersionAtLeast(agent.agent_version, [0, 8, 66]) || !Array.isArray(agent.capabilities)
+      || !agent.capabilities.includes("controller_node.switch.v1")) return "";
+  return agentVersionAtLeast(agent.agent_version, [0, 8, 67]) && agent.capabilities.includes("controller_node.ipv4.v1")
+    ? "ipv4" : "dns";
+}
+
+function controllerNodeTaskActive(agent) {
+  return ["requesting", "queued"].includes(state.agentUpdateRequests?.[agent.id]?.status)
+    || state.agentUpdates?.some(job => job.agent_id === agent.id && ["queued", "dispatched", "activating"].includes(job.status))
+    || state.commands?.some(cmd => cmd.agent_id === agent.id && ["queued", "dispatched", "running"].includes(cmd.status));
+}
+
+function controllerNodeBlocker(agent, snapshot = null, target = "") {
+  if (state.user?.role !== "admin") return "仅管理员可以切换设备节点。";
+  if (agent?.status !== "online" || snapshot?.online === false) return "设备离线，恢复心跳后才能切换。";
+  const support = controllerNodeSupport(agent);
+  const sourceIP = controllerNodeIPv4(agent.controller_node) || controllerNodeIPv4(snapshot?.current?.slice(8));
+  if ((sourceIP || controllerNodeIPv4(target.slice(8))) && (support !== "ipv4" || snapshot?.supported === false)) {
+    return "切换 IPv4 节点需要 Agent 0.8.67 或更高版本并上报 IPv4 切换能力。";
+  }
+  if (!support || snapshot?.supported === false) {
+    return "设备尚未支持节点切换，需要 Agent 0.8.66 或更高版本并上报切换能力。";
+  }
+  if (!agent.controller_node || (snapshot && !snapshot.current)) return "等待设备上报当前节点。";
+  if (controllerNodeTaskActive(agent)) {
+    return "设备有未完成的任务或更新，请等待结束后再切换。";
+  }
+  if (!snapshot) return "";
+  if (!snapshot.nodes.length) return "控制端暂未配置可切换的节点。";
+  if (!snapshot.nodes.includes(snapshot.current)) return "当前节点不在可用列表中，暂不能切换。";
+  if (snapshot.current !== "https://" + agent.controller_node) return "设备节点信息已变化，请刷新状态后重选。";
+  if (snapshot.switch?.status === "pending") return "已有切换任务正在进行。";
+  if (support !== "ipv4" && snapshot.nodes.every(url => url === snapshot.current || controllerNodeIPv4(url.slice(8)))) {
+    return "其余节点均为 IPv4。请升级到 Agent 0.8.67 或更高版本并等待设备上报 IPv4 切换能力。";
+  }
+  return "";
+}
+
+function controllerNodeSnapshot(data) {
+  // Accept only controller-listed origins; never construct third-party links.
+  const origin = url => {
+    if (typeof url !== "string" || !/^https:\/\/[a-z0-9.-]{3,253}\/?$/.test(url)) return null;
+    const canonical = url.replace(/\/$/, "");
+    const host = canonical.slice(8);
+    const labels = host.split(".");
+    if (/^(?:[0-9]+|0x[0-9a-f]*)$/.test(labels.at(-1))) return controllerNodeIPv4(host) ? canonical : null;
+    return labels.length >= 2 && !/^(?:local|localhost)$/.test(labels.at(-1))
+      && labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) ? canonical : null;
+  };
+  if (!Array.isArray(data?.nodes) || data.nodes.length === 1 || data.nodes.length > 10) return null;
+  const nodes = data.nodes.map(origin);
+  const current = origin(data.current);
+  if (new Set(nodes).size !== nodes.length || nodes.includes(null) || typeof data.online !== "boolean"
+      || typeof data.supported !== "boolean" || (data.current !== null && !current)) return null;
+  const job = data.switch;
+  const destination = origin(job?.url);
+  if (job !== null && (!job || typeof job.id !== "string" || !/^[0-9a-f]{32}$/.test(job.id) || !nodes.includes(destination)
+      || !["pending", "succeeded", "failed", "expired"].includes(job.status))) return null;
+  return {
+    nodes, online: data.online, supported: data.supported, current,
+    switch: job && {id: job.id, url: destination, status: job.status,
+      reason: ["probe", "heartbeat", "persist", "invalid"].includes(job.reason) ? job.reason : null},
+  };
+}
+
+function controllerNodeResult(snapshot) {
+  const job = snapshot?.switch;
+  if (!job) return {kind: "", text: ""};
+  if (job.status === "pending") return {kind: "waiting", text: "等待设备验证目标节点并回传心跳。关闭窗口不会取消任务。"};
+  if (job.status === "expired") return {kind: "error", text: "切换请求已过期，未确认目标心跳。"};
+  if (job.status === "failed") {
+    const reasons = {probe: "目标节点验证失败", heartbeat: "目标心跳未获确认", persist: "设备保存新节点失败", invalid: "设备未通过请求校验"};
+    return {kind: "error", text: (Object.hasOwn(reasons, job.reason) ? reasons[job.reason] : "设备切换失败") + "，请核对设备上报的节点。"};
+  }
+  return snapshot.online && snapshot.current === job.url
+    ? {kind: "success", text: "已确认目标节点心跳。"}
+    : {kind: "waiting", text: "曾收到目标节点心跳，当前连接请以设备最新上报为准。"};
+}
+
+function controllerNodeSessionActive(view) {
+  return state.controllerNodeView === view && view.dialog.open && state.selectedAgent?.id === view.agentId
+    && view.authEpoch === state.authEpoch && view.token === state.token && !view.abort.signal.aborted;
+}
+
+function controllerLatencyBlocker(view, starting = true) {
+  const agent = state.selectedAgent;
+  if (state.user?.role !== "admin") return "仅管理员可以检测节点延迟。";
+  if (agent?.status !== "online" || view.data?.online === false) return "请在设备上线后检测延迟。";
+  if (typeof agent.agent_version !== "string" || !/^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/.test(agent.agent_version)
+      || !agentVersionAtLeast(agent.agent_version, [0, 8, 68]) || !Array.isArray(agent.capabilities)
+      || !agent.capabilities.includes("controller_node.latency.v1")) {
+    return "检测延迟需要 Agent 0.8.68 或更高版本上报检测能力。";
+  }
+  if (!view.data || view.error || !view.data.nodes.includes(view.data.current)
+      || view.data.current !== "https://" + agent.controller_node) return "待节点信息确认后可检测。";
+  if (view.data.switch?.status === "pending" || (starting && controllerNodeTaskActive(agent))) return "请等待设备任务完成后再检测。";
+  return "";
+}
+
+function controllerLatencyResults(rows, nodes) {
+  const errors = {timeout: "超时", tls: "TLS 失败", connect: "连接失败", invalid: "响应异常", http: "HTTP 错误"};
+  if (!Array.isArray(rows) || rows.length !== nodes.length) return null;
+  const values = new Map();
+  for (const row of rows) {
+    if (!nodes.includes(row?.url) || values.has(row.url)) return null;
+    if (Number.isInteger(row.ms) && row.ms >= 0 && row.ms <= 60000 && row.error === null) {
+      values.set(row.url, {label: row.ms + " ms", kind: "ok"});
+    } else if (row.ms === null && typeof row.error === "string" && Object.hasOwn(errors, row.error)) {
+      values.set(row.url, {label: errors[row.error], kind: "error"});
+    } else return null;
+  }
+  return values;
+}
+
+function discardControllerLatency(view) {
+  if (!view.latency) return;
+  window.clearTimeout(view.latency.timer);
+  view.latency.abort.abort();
+  view.latency = null;
+}
+
+function renderControllerLatency(view) {
+  const blocked = controllerLatencyBlocker(view);
+  if (view.latency && (controllerLatencyBlocker(view, false) || view.latency.current !== view.data.current
+      || view.latency.nodes.length !== view.data.nodes.length
+      || view.latency.nodes.some(url => !view.data.nodes.includes(url)))) {
+    discardControllerLatency(view);
+  }
+  const task = view.latency;
+  const button = $("[data-node-latency]", view.dialog);
+  button.disabled = Boolean(blocked || view.busy || task?.pending);
+  button.textContent = task?.restoring ? "读取中…" : task?.pending ? "检测中…" : "检测延迟";
+  const note = $(".node-latency-note", view.dialog);
+  let message = "从当前设备向每个节点各发起一次 HTTPS 请求，显示总耗时。";
+  if (task?.pending) message = "等待设备检测并回传结果，最长 90 秒。";
+  if (task?.restoring) message = "正在读取上次检测状态…";
+  if (task?.values) {
+    const count = [...task.values.values()].filter(v => v.kind === "ok").length;
+    message = `${task.previous ? "上次检测" : "本次检测完成"}，${count}/${task.nodes.length} 个节点可达。耗时包含 HTTPS 握手。`;
+  }
+  note.textContent = task?.error || (task ? message : blocked || message);
+  note.classList.toggle("error", Boolean(task?.error));
+  // Keep the radio controls intact so measurements cannot clear a pending selection.
+  $$(".node-latency", view.dialog).forEach((el, i) => {
+    const value = task?.values?.get(view.data.nodes[i]);
+    el.textContent = value?.label || (task?.pending && !task.restoring ? "检测中" : "");
+    el.dataset.state = value?.kind || "";
+    el.hidden = !el.textContent;
+  });
+}
+
+function measureControllerLatency(view, restore = false) {
+  if (!controllerNodeSessionActive(view) || view.busy || view.latency?.pending || controllerLatencyBlocker(view, !restore)) return;
+  const previous = view.latency?.id;
+  const task = {nodes: [...view.data.nodes], current: view.data.current, pending: true,
+    restoring: restore, abort: new AbortController(), deadline: Date.now() + 90000};
+  view.latency = task;
+  const active = () => controllerNodeSessionActive(view) && view.latency === task && task.pending;
+  const finish = (error = "") => {
+    task.restoring = false;
+    task.pending = false;
+    task.error = error;
+    renderControllerNode(view);
+  };
+  const expired = "检测已超时，未收到完整结果。";
+  async function request(start) {
+    if (!active()) return;
+    const remaining = task.deadline - Date.now();
+    if (remaining <= 0) return finish(expired);
+    let reply;
+    try {
+      reply = await api(`/api/agents/${encodeURIComponent(view.agentId)}/controller-node/latency`, {
+        signal: task.abort.signal, cache: "no-store", redirect: "error", timeoutMs: Math.min(10000, remaining),
+        ...(start ? {method: "POST", body: {}} : {}),
+      });
+    } catch (err) {
+      if (!active()) return;
+      if (err.status === 403) return finish("当前账号没有检测权限。");
+      if (err.status === 409) return finish("设备正在处理其他任务或已经开始检测，请稍后重试。");
+      if (err.status === 429) return finish("检测过于频繁，请稍后重试。");
+      if (start) return finish("未确认检测请求，请稍后重试。");
+      if (task.restoring) return finish("上次检测状态暂不可用，请刷新状态。");
+      if (err.status && err.status < 500) return finish("无法读取本次检测结果。");
+      // A failed status read can be retried, but never repeat the POST.
+      return poll();
+    }
+    if (!active()) return;
+    const restoring = task.restoring;
+    task.restoring = false;
+    if (restoring && reply?.status === "idle" && reply.id === null && Array.isArray(reply.results) && !reply.results.length) {
+      discardControllerLatency(view);
+      return renderControllerNode(view);
+    }
+    if (typeof reply?.id !== "string" || !/^[0-9a-f]{32}$/.test(reply.id)
+        || (start ? reply.id === previous : !restoring && reply.id !== task.id)) {
+      return finish("检测记录已变化，本次结果未确认。");
+    }
+    task.id = reply.id;
+    if (reply.status === "expired") return finish("检测已过期或被其他操作取消，可稍后重试。");
+    if (reply.status === "pending" && Array.isArray(reply.results) && !reply.results.length) {
+      if (restoring) renderControllerNode(view);
+      return poll();
+    }
+    if (reply.status === "succeeded") {
+      task.previous = restoring;
+      task.values = controllerLatencyResults(reply.results, task.nodes);
+      if (task.values) return finish();
+    }
+    finish("检测结果与节点列表不符，请刷新状态。");
+  }
+  function poll() {
+    const remaining = task.deadline - Date.now();
+    if (remaining <= 0) return finish(expired);
+    task.timer = window.setTimeout(() => request(false), Math.min(3000, remaining));
+  }
+  renderControllerNode(view);
+  void request(!restore);
+}
+
+function renderControllerNode(view) {
+  if (!controllerNodeSessionActive(view)) return;
+  const {dialog, data} = view;
+  const current = data ? data.current : null;
+  const waiting = data?.switch?.status === "pending";
+  const blocked = data ? controllerNodeBlocker(state.selectedAgent, data) : "";
+  const ipv4Ready = controllerNodeSupport(state.selectedAgent) === "ipv4";
+  const ipv4Locked = url => !ipv4Ready && controllerNodeIPv4(url.slice(8));
+  const editable = data && !blocked && !view.busy && !view.error && !waiting;
+  if (!editable || !data.nodes.includes(view.target) || view.target === current || ipv4Locked(view.target)) view.target = "";
+  const stateLabel = controllerNodeResult(data);
+  const status = $(".node-switch-status", dialog);
+  const target = data?.switch?.url;
+  const prefix = view.error ? "" : target ? `目标 ${target.slice(8)} · ` : "";
+  status.className = "node-switch-status " + (view.error ? "error" : view.sending ? "waiting" : stateLabel.kind);
+  status.textContent = view.error || (view.sending ? "正在提交切换请求…" : prefix + stateLabel.text);
+  status.hidden = !status.textContent;
+  const last = data?.online === false ? "上次节点" : "当前节点";
+  $(".node-switch-current", dialog).textContent = data ? `${last} · ${current || "待心跳确认"}`
+    : view.busy ? "正在读取设备节点…" : "节点信息暂不可用";
+  $(".node-switch-note", dialog).textContent = view.error ? "请刷新状态后再操作。"
+    : waiting ? "请求有效期为 120 秒。切换失败时设备会退回原节点。"
+    : blocked || (data?.nodes.some(ipv4Locked) ? "可在域名节点之间切换。使用 IPv4 需 Agent 0.8.67 或更高版本并上报 IPv4 切换能力。"
+      : data ? "仅切换此设备。目标验证或切换失败时，设备会退回原节点。" : "");
+  const list = $(".node-switch-options", dialog);
+  const html = (data?.nodes || []).map(url => {
+    const here = url === current;
+    const ipv4 = controllerNodeIPv4(url.slice(8));
+    const label = here ? (ipv4 ? "IPv4 · " + last : last) : ipv4 ? (ipv4Ready ? "IPv4" : "IPv4 · 需 0.8.67") : "";
+    return `<label class="node-choice${here ? " current" : ""}">
+      <input type="radio" name="controllerNodeTarget" value="${escapeHtml(url)}"${!editable || here || ipv4Locked(url) ? " disabled" : ""}>
+      <span class="node-address">${escapeHtml(url.slice(8))}${label ? `<small>${label}</small>` : ""}</span>
+      <span class="node-latency" hidden></span>
+    </label>`;
+  }).join("");
+  // The drawer is rebuilt for each heartbeat. Keep the dialog and its radio
+  // focus independent of those redraws while the same device remains selected.
+  if (view.listMarkup !== html) {
+    view.target = "";
+    list.innerHTML = html;
+    view.listMarkup = html;
+    list.hidden = !html;
+  }
+  renderControllerLatency(view);
+  const submit = $("[data-node-submit]", dialog);
+  submit.hidden = !data || !!blocked || !!view.error || waiting;
+  submit.disabled = !editable || !view.target || Boolean(view.latency?.pending);
+  $("[data-node-refresh]", dialog).disabled = Boolean(view.busy || view.latency?.pending);
+}
+
+async function requestControllerNode(view, target = "") {
+  if (!controllerNodeSessionActive(view) || view.busy) return;
+  const previous = view.data?.switch;
+  if (target) {
+    const canSubmit = () => controllerNodeSessionActive(view) && !view.busy && !view.latency?.pending && !view.error && view.data
+      && target !== view.data.current && view.data.nodes.includes(target) && view.target === target
+      && !controllerNodeBlocker(state.selectedAgent, view.data, target);
+    if (!canSubmit()) return;
+    const name = String(state.selectedAgent.name).replace(/[\r\n]/g, " ");
+    if (!window.confirm(`确认只切换设备“${name}”的控制端节点？\n设备 ID：${view.agentId}\n当前：${view.data.current}\n目标：${target}\n\n切换失败时设备会退回原节点。`)) return;
+    if (!canSubmit()) return;
+  }
+  window.clearTimeout(view.timer);
+  view.busy = true;
+  view.sending = !!target;
+  view.error = "";
+  renderControllerNode(view);
+  try {
+    const reply = await api(`/api/agents/${encodeURIComponent(view.agentId)}/controller-node`, {
+      signal: view.abort.signal, cache: "no-store", redirect: "error",
+      ...(target ? {method: "POST", body: {url: target}} : {}),
+    });
+    if (!controllerNodeSessionActive(view)) return;
+    const next = controllerNodeSnapshot(reply);
+    if (!next || (target && (!next.switch || next.switch.url !== target || next.switch.id === previous?.id))) {
+      view.error = target ? "提交结果未确认，请刷新核对。" : "节点信息不完整，无法确认状态。";
+      return;
+    }
+    if (!target && previous?.status === "pending"
+        && (next.switch?.id !== previous.id || next.switch?.url !== previous.url)) {
+      view.error = "切换记录已变化，原请求结果未确认。";
+      view.data = null;
+      view.deadline = 0;
+      return;
+    }
+    view.data = next;
+    if (next.switch?.status === "pending") {
+      if (!view.deadline) view.deadline = Date.now() + 130000;
+    } else {
+      view.deadline = 0;
+      if (target || previous?.status === "pending") void refreshAll(true);
+    }
+  } catch (error) {
+    if (!controllerNodeSessionActive(view)) return;
+    if (error.status === 409) view.error = "设备状态冲突，可能已有节点切换、更新或其他任务正在进行。";
+    else if (error.status === 403) view.error = "当前账号没有切换权限。";
+    else if (error.status === 422) view.error = "节点或设备不符合切换条件。";
+    else view.error = target ? "提交结果未确认，请先刷新核对，避免重复下发。" : "读取节点状态失败。";
+  } finally {
+    if (controllerNodeSessionActive(view)) {
+      view.sending = view.busy = false;
+      if (view.data?.switch?.status === "pending") {
+        if (Date.now() < view.deadline) view.timer = window.setTimeout(() => requestControllerNode(view), 3000);
+        else view.error = "暂未确认设备回连，请稍后刷新状态。";
+      }
+      renderControllerNode(view);
+      // Opening or refreshing the dialog only reads the last record. A new
+      // measurement still requires an explicit click from the administrator.
+      if (!target && !view.error) measureControllerLatency(view, true);
+    }
+  }
+}
+
+function openControllerNodeDialog() {
+  const agent = state.selectedAgent;
+  if (!agent?.id || !state.token || state.controllerNodeView?.dialog.open) return;
+  const dialog = document.createElement("dialog");
+  dialog.id = "controllerNodeDialog";
+  dialog.className = "modal";
+  dialog.setAttribute("aria-labelledby", "controllerNodeTitle");
+  dialog.innerHTML = `<section class="modal-card">
+    <div class="modal-head"><div><h2 id="controllerNodeTitle">控制端节点</h2><p>${escapeHtml(agent.name)} · ${escapeHtml(agent.id)}</p></div>
+      <button class="icon-button" type="button" data-node-close aria-label="关闭节点设置">×</button></div>
+    <div class="node-status-bar">
+      <strong class="node-switch-current"></strong>
+      <button type="button" class="btn btn-secondary" data-node-latency aria-describedby="nodeLatencyNote" disabled>检测延迟</button>
+    </div>
+    <p class="node-latency-note" id="nodeLatencyNote" role="status"></p>
+    <p class="node-switch-status" role="status" hidden></p>
+    <div class="node-switch-options" role="radiogroup" aria-label="可用节点" aria-describedby="controllerNodeNote" hidden></div>
+    <p class="node-switch-note" id="controllerNodeNote"></p>
+    <div class="modal-actions"><button type="button" class="btn btn-secondary" data-node-refresh>刷新状态</button>
+      <button type="button" class="btn btn-primary" data-node-submit disabled hidden>确认切换</button></div>
+  </section>`;
+  const view = {
+    dialog, agentId: agent.id, authEpoch: state.authEpoch, token: state.token, abort: new AbortController(),
+    data: null, target: "", observed: agent.controller_node, status: agent.status, support: controllerNodeSupport(agent),
+    sync() {
+      if (!controllerNodeSessionActive(view)) return;
+      const updated = state.selectedAgent;
+      const support = controllerNodeSupport(updated);
+      const changed = view.observed !== updated.controller_node || view.status !== updated.status || view.support !== support;
+      view.observed = updated.controller_node;
+      view.status = updated.status;
+      view.support = support;
+      // A later heartbeat from the original node may report a rollback
+      // after the controller already saw the target's first heartbeat.
+      if (changed && !view.busy && view.data?.switch?.status !== "pending") void requestControllerNode(view);
+      else renderControllerNode(view);
+    },
+  };
+  state.controllerNodeView = view;
+  dialog.addEventListener("close", () => {
+    window.clearTimeout(view.timer);
+    discardControllerLatency(view);
+    view.abort.abort();
+    dialog.remove();
+    if (state.controllerNodeView === view) {
+      state.controllerNodeView = null;
+      if (state.selectedAgent?.id === agent.id) $("#openControllerNode")?.focus({preventScroll: true});
+    }
+  }, {once:true});
+  $("[data-node-close]", dialog).addEventListener("click", () => dialog.close());
+  $("[data-node-latency]", dialog).addEventListener("click", () => measureControllerLatency(view));
+  $("[data-node-refresh]", dialog).addEventListener("click", () => requestControllerNode(view));
+  $("[data-node-submit]", dialog).addEventListener("click", () => {
+    if (view.target) void requestControllerNode(view, view.target);
+  });
+  dialog.addEventListener("change", event => {
+    if (event.target.name !== "controllerNodeTarget" || event.target.disabled) return;
+    view.target = event.target.value;
+    renderControllerNode(view);
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+  void requestControllerNode(view);
+}
+
+function controllerNodeBatchBlocker(agent, entry, target) {
+  if (!agent || agent.name !== entry.name) return "设备信息已变化，请重新打开窗口。";
+  const blocked = controllerNodeBlocker(agent, entry.snapshot, target);
+  if (blocked) return blocked;
+  if (!entry.snapshot) return "未能读取节点，请重新打开窗口。";
+  if (entry.snapshot.current === target) return "已在目标节点";
+  if (target && !entry.snapshot.nodes.includes(target)) return "此设备不支持该节点";
+  if (entry.measuring) return "正在检测节点延迟";
+  return "";
+}
+
+// Limit in-flight requests without waiting for a device heartbeat in a worker.
+async function controllerNodeBatchEach(entries, active, operation) {
+  let cursor = 0;
+  async function worker() {
+    while (active() && cursor < entries.length) await operation(entries[cursor++]);
+  }
+  await Promise.all(Array.from({length: Math.min(4, entries.length)}, worker));
+}
+
+function controllerNodeBatchOutcome(entry, snapshot, target) {
+  const job = snapshot?.switch;
+  if (!job || job.url !== target || job.id === entry.snapshot.switch?.id || (entry.jobId && job.id !== entry.jobId)) {
+    return {kind: "unknown", text: "未确认 · 任务记录不匹配，请在设备概览核对。"};
+  }
+  if (job.status === "pending") return {kind: "waiting", text: "等待目标节点心跳", jobId: job.id};
+  const result = controllerNodeResult(snapshot);
+  if (result.kind === "success") return {kind: "accepted", text: "已切换 · 目标节点心跳已确认"};
+  return {kind: job.status === "failed" ? "failed" : "unknown", text: (job.status === "failed" ? "切换失败" : "未确认") + " · " + result.text};
+}
+
+async function openControllerNodeBatchDialog() {
+  const dialog = $("#controllerNodeBatchDialog");
+  if (!state.token || state.user?.role !== "admin" || dialog.open) return;
+  const form = $("#controllerNodeBatchForm");
+  const selector = $("#controllerNodeBatchTarget");
+  const list = $("#controllerNodeBatchAgents");
+  const results = $("#controllerNodeBatchResults");
+  const count = $("#controllerNodeBatchSelectedCount");
+  const hint = $("#controllerNodeBatchHint");
+  const submit = $("#controllerNodeBatchSubmitButton");
+  const heading = $("#controllerNodeBatchHeading");
+  const token = state.token, epoch = state.authEpoch;
+  const abort = new AbortController();
+  const {signal} = abort;
+  const active = () => !signal.aborted && dialog.open && state.controllerNodeBatch === view
+    && state.user?.role === "admin" && state.token === token && state.authEpoch === epoch;
+  const entries = [...filteredAgents()].sort((a,b) => a.name.localeCompare(b.name, "zh-CN"))
+    .map(agent => ({id: agent.id, name: agent.name, path: "/api/agents/" + encodeURIComponent(agent.id) + "/controller-node"}));
+  const view = {sync: null};
+  state.controllerNodeBatch = view;
+  let sent = false, timer;
+  const read = path => api(path, {signal, cache: "no-store", redirect: "error", timeoutMs: 10000});
+  const devices = () => new Map(filteredAgents().map(agent => [agent.id, agent]));
+  const chosen = () => entries.filter(row => row.input.checked && !row.input.disabled);
+  const summary = () => {
+    const total = chosen().length;
+    count.textContent = `已选择 ${total} 台`;
+    submit.disabled = !total || !selector.value || sent;
+  };
+  function sync(reset = false) {
+    if (!active() || sent) return;
+    const current = devices();
+    for (const row of entries) {
+      const agent = current.get(row.id);
+      const reason = controllerNodeBatchBlocker(agent, row, selector.value);
+      row.input.disabled = !selector.value || Boolean(reason);
+      if (reset || row.input.disabled) row.input.checked = false;
+      row.input.closest("label").classList.toggle("is-disabled", Boolean(reason));
+      row.detail.textContent = [agent?.controller_node || "节点未知", "Agent " + (agent?.agent_version || "未知"), reason].filter(Boolean).join(" · ");
+    }
+    summary();
+  }
+
+  form.reset();
+  heading.textContent = "选择设备";
+  selector.replaceChildren(new Option("正在读取节点…", ""));
+  selector.disabled = submit.disabled = true;
+  submit.classList.remove("hidden");
+  list.classList.remove("hidden");
+  results.classList.add("hidden");
+  results.replaceChildren();
+  count.textContent = "已选择 0 台";
+  hint.textContent = "仅显示当前筛选范围内的设备。先选择目标节点，再勾选设备。";
+  list.innerHTML = entries.length ? entries.map(row => `<label class="batch-choice">
+    <input type="checkbox" data-node-batch-agent="${escapeHtml(row.id)}" value="${escapeHtml(row.id)}" disabled>
+    <span><strong>${escapeHtml(row.name)}</strong><small>正在核对节点…</small></span></label>`).join("")
+    : '<div class="batch-choice-empty">当前筛选范围内没有设备。</div>';
+  $$("[data-node-batch-agent]", list).forEach((input, i) => {
+    entries[i].input = input;
+    entries[i].detail = $("small", input.closest("label"));
+  });
+  dialog.addEventListener("close", () => {
+    abort.abort();
+    window.clearTimeout(timer);
+    if (state.controllerNodeBatch === view) state.controllerNodeBatch = null;
+  }, {once:true});
+  dialog.showModal();
+  const initial = devices();
+  await controllerNodeBatchEach(entries, active, async row => {
+    const agent = initial.get(row.id);
+    if (controllerNodeBlocker(agent)) return;
+    try {
+      const snapshot = controllerNodeSnapshot(await read(row.path));
+      if (!active() || !snapshot) return;
+      if (agent.capabilities.includes("controller_node.latency.v1") && !controllerNodeBlocker(agent, snapshot)) {
+        const latency = await read(row.path + "/latency");
+        row.measuring = latency?.status === "pending";
+      }
+      row.snapshot = snapshot;
+    } catch { /* An unreadable device is ineligible, never an implicit target. */ }
+  });
+  if (!active()) return;
+  const nodes = [...new Set(entries.flatMap(row => row.snapshot?.nodes || []))];
+  selector.replaceChildren(new Option(nodes.length ? "请选择目标节点" : "暂无可用节点", ""),
+    ...nodes.map(url => new Option(url.slice(8), url)));
+  selector.disabled = !nodes.length;
+  view.sync = sync;
+  selector.addEventListener("change", () => sync(true), {signal});
+  list.addEventListener("change", summary, {signal});
+  sync();
+
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const target = selector.value;
+    if (!active() || sent || !nodes.includes(target)) return;
+    const selected = chosen();
+    sync();
+    if (!selected.length || selected.some(row => row.input.disabled)) return;
+    const names = selected.map(row => row.name + "（" + row.id + "）").join("\n");
+    if (!window.confirm(`确认将以下 ${selected.length} 台设备切换到 ${target}？\n\n${names}\n\n设备会先验证目标节点，切换失败时自动退回原节点。`)) return;
+    if (!active() || sent || target !== selector.value) return;
+    sent = true;
+    selector.disabled = submit.disabled = true;
+    submit.classList.add("hidden");
+    list.classList.add("hidden");
+    results.classList.remove("hidden");
+    heading.textContent = "切换结果";
+    hint.textContent = "关闭窗口会停止后续提交。已提交的切换仍会继续，可在设备概览查看。";
+    results.innerHTML = selected.map(row => `<div class="batch-result waiting"><span>…</span><div>
+      <strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.snapshot.current.slice(8))} → ${escapeHtml(target.slice(8))}</small>
+      <p>等待提交</p></div></div>`).join("");
+    selected.forEach((row, i) => { row.result = results.children[i]; });
+    function update(row, outcome) {
+      if (!active()) return;
+      row.jobId = outcome.jobId;
+      row.kind = outcome.kind;
+      row.result.className = "batch-result " + (["accepted", "waiting"].includes(row.kind) ? row.kind : "rejected");
+      $("span", row.result).textContent = row.kind === "waiting" ? "…" : row.kind === "accepted" ? "✓" : "×";
+      $("p", row.result).textContent = outcome.text;
+    }
+    await controllerNodeBatchEach(selected, active, async row => {
+      const reason = controllerNodeBatchBlocker(devices().get(row.id), row, target);
+      if (reason) return update(row, {kind: "rejected", text: "未提交 · " + reason});
+      try {
+        const reply = await api(row.path, {method: "POST", body: {url: target}, signal, redirect: "error", timeoutMs: 12000});
+        row.deadline = Date.now() + 130000;
+        update(row, controllerNodeBatchOutcome(row, controllerNodeSnapshot(reply), target));
+      } catch (err) {
+        const reason = {
+          403: "当前账号没有切换权限。", 404: "未找到该设备。", 409: "设备状态已改变或存在冲突任务，请核对设备概览。",
+          422: "设备或目标节点不符合切换条件。", 429: "请求过于频繁，请稍后再试。",
+        }[err.status];
+        update(row, reason ? {kind: "rejected", text: "未提交 · " + reason}
+          : {kind: "unknown", text: "未确认 · 请查看设备节点状态，勿重复提交。"});
+      }
+    });
+    function progress() {
+      if (!active()) return;
+      const pending = selected.filter(row => row.jobId);
+      const labels = {accepted: "已切换", waiting: "等待", failed: "切换失败", rejected: "未提交", unknown: "未确认"};
+      count.textContent = Object.entries(labels).map(([kind, label]) => {
+        const total = selected.filter(row => row.kind === kind).length;
+        return total ? `${label} ${total} 台` : "";
+      }).filter(Boolean).join(" · ");
+      hint.textContent = pending.length ? "正在等待设备心跳。关闭窗口不会取消已提交的切换。" : "仅在收到目标节点心跳后标记为已切换。";
+      if (!pending.length) { void refreshAll(true); return; }
+      timer = window.setTimeout(async () => {
+        await controllerNodeBatchEach(pending, active, async row => {
+          const timeout = {kind: "unknown", text: "未确认 · 等待超时，请查看设备概览。"};
+          if (Date.now() >= row.deadline) return update(row, timeout);
+          try {
+            update(row, controllerNodeBatchOutcome(row, controllerNodeSnapshot(await read(row.path)), target));
+          } catch (err) {
+            // Retry only status reads. Never resubmit after a lost response.
+            if (Date.now() >= row.deadline || (err.status && err.status < 500)) update(row, {kind:"unknown", text:"未确认 · 无法读取切换状态。"});
+          }
+        });
+        progress();
+      }, 3000);
+    }
+    progress();
+  }, {signal});
 }
 
 function gpuTextValue(value, fallback = "未知") {
@@ -5586,7 +6748,12 @@ async function clearDeviceGpuOcBatch() {
 function showPage(page) {
   if (["access", "agentReleases"].includes(page) && state.user?.role !== "admin") page = "dashboard";
   const changed = state.page !== page;
+  if (changed && state.fleetNodesVisible) {
+    state.fleetNodesVisible = false;
+    renderDevices();
+  }
   state.page = page;
+  $("#fleetNodeVisibility").hidden = page !== "devices";
   const titles = {
     dashboard: ["CONTROL CENTER", "设备总览"], devices: ["FLEET", "设备管理"],
     wallets: ["PAYOUT", "钱包管理"], pools: ["POOLS", "矿池"], miners: ["MINER PACKAGES", "矿工软件库"], flights: ["FLIGHT SHEETS", "飞行表"], workload: ["WORKLOAD", "工作量"],
@@ -5613,6 +6780,7 @@ function showPage(page) {
   });
   $("#pageKicker").textContent = titles[page][0];
   $("#pageTitle").textContent = titles[page][1];
+  state.syncGateSpot?.();
   if (changed && document.scrollingElement) document.scrollingElement.scrollTop = 0;
   if (workloadRefreshDue()) refreshWorkloadSummary();
 }
@@ -5680,7 +6848,9 @@ function refreshSelectedAgentDrawer(preserveInputs = true) {
 async function openAgent(agentId) {
   const agent = state.agents.find((item) => item.id === agentId);
   if (!agent) return;
+  state.controllerNodeView?.dialog.close();
   if ($("#minerCacheDialog")?.open) closeMinerCacheCleanup();
+  state.drawerNetworkAgentId = null;
   state.selectedAgent = agent;
   state.deviceDetailTab = Array.isArray(agent.metrics?.gpus) && agent.metrics.gpus.length ? "gpus" : "overview";
   state.deviceLogRequestId += 1;
@@ -6646,7 +7816,8 @@ async function cleanupMiningResidue(event) {
 
 function minerLogLineKind(line) {
   const text = String(line || "");
-  if (/\b(?:error|fatal|failed|failure|exception|panic|invalid|rejected|denied|crash(?:ed)?)\b|connection\s+(?:lost|closed)/i.test(text)) {
+  // Ignore labels inside hostnames such as pool.example.invalid.
+  if (/(?:^|[^\w.])(?:error|fatal|failed|failure|exception|panic|invalid|rejected|denied|crash(?:ed)?)\b(?!\.[\w-])|connection\s+(?:lost|closed)/i.test(text)) {
     return { name: "error", label: "ERROR" };
   }
   if (/\b(?:warn(?:ing)?|retry(?:ing)?|stale|timeout|unsupported|disabled)\b/i.test(text)) {
@@ -6742,38 +7913,65 @@ function liveMinerLogLineMarkup(entry, options) {
   const captured = new Date(entry.capturedAt);
   const time = Number.isNaN(captured.getTime())
     ? "--:--:--"
-    : captured.toLocaleTimeString("zh-CN", { hour12: false });
+    : opts.clock ? opts.clock.format(captured) : captured.toLocaleTimeString("zh-CN", { hour12: false });
   const roleBadge = opts.showRole
     ? `<span class="miner-live-role is-${escapeHtml(entry.role || "legacy")}" title="${escapeHtml(entry.role || "miner")} · ${escapeHtml(entry.source)}">${liveMinerLogRoleLabel(entry.role)}</span>`
     : "";
-  return `<div class="miner-live-line${opts.showRole ? " has-role" : ""} is-${kind.name}" data-log-sequence="${Number.isSafeInteger(entry.sequence) ? entry.sequence : ""}"><span class="miner-live-kind">${kind.label}</span><span class="miner-live-time">${time}</span>${roleBadge}<span class="miner-live-text">${liveMinerLogHighlight(escapeHtml(entry.line))}</span></div>`;
+  return `<div class="miner-live-line${opts.showRole ? " has-role" : ""} is-${kind.name}" data-log-sequence="${Number.isSafeInteger(entry.sequence) ? entry.sequence : ""}"><span class="miner-live-time" title="采集时间 · ${escapeHtml(entry.source)}">${time}</span><span class="miner-live-kind">${kind.label}</span>${roleBadge}<span class="miner-live-text">${liveMinerLogHighlight(escapeHtml(entry.line))}</span></div>`;
+}
+
+function updateLiveMinerLogPosition() {
+  const output = $("#liveMinerLogOutput");
+  const away = !state.liveMinerLog?.pausedLines && output.scrollHeight - output.scrollTop - output.clientHeight >= 32;
+  output.classList.toggle("has-earlier-rows", output.scrollTop > 4);
+  $("#latestLiveMinerLogsButton").hidden = !away;
+  $("#liveMinerLogTime").hidden = away;
+}
+
+function renderLiveMinerLogControls(session, count, total) {
+  const status = $("#liveMinerLogStatus");
+  const paused = !!session.pausedLines;
+  const retrying = !!session.retryError;
+  const message = retrying ? escapeHtml(session.retryError) : minerLogErrorMarkup(session.lastResult);
+  const label = retrying ? "重试中" : message ? "采集异常" : session.lastReceivedAt ? "接收中" : "连接中";
+  if (status.textContent !== label) status.textContent = label;
+  status.className = `miner-live-status${message ? " is-error" : session.lastReceivedAt ? " is-active" : ""}`;
+  const detail = $("#liveMinerLogDetail");
+  detail.textContent = detail.title = session.lastResult?.miner_type || "";
+  const notice = $("#liveMinerLogNotice");
+  if (notice.innerHTML !== message) notice.innerHTML = message;
+  notice.hidden = !message;
+
+  const pause = $("#pauseLiveMinerLogsButton");
+  pause.classList.toggle("is-paused", paused);
+  $("span", pause).textContent = paused ? "继续" : "暂停";
+  pause.setAttribute("aria-label", paused ? "继续显示并回到最新日志" : "暂停显示，仍接收新日志");
+  const summary = $("#liveMinerLogCount");
+  summary.textContent = count === total ? `共 ${total} 行` : `${count} / ${total} 行`;
+  summary.title = session.dropped ? `已移除最早的 ${session.dropped} 行，仅保留最近 2000 行` : "显示行数 / 窗口内的日志总行数";
+  const time = $("#liveMinerLogTime");
+  const last = new Date(session.lastReceivedAt);
+  if (paused) {
+    const pending = session.dropped + session.lines.length - session.pausedAt;
+    time.textContent = pending ? `已暂停 · 新增 ${pending} 行` : "已暂停显示";
+  } else {
+    time.textContent = session.lastReceivedAt && Number.isFinite(last.getTime())
+      ? `采集于 ${last.toLocaleTimeString("zh-CN", { hour12: false })}` : "";
+  }
+  time.classList.toggle("is-paused", paused);
+  updateLiveMinerLogPosition();
 }
 
 function renderLiveMinerLogs() {
   const session = state.liveMinerLog;
   const output = $("#liveMinerLogOutput");
   if (!session || !output) return;
-  const statusLabels = {
-    opening: "正在启动",
-    queueing: "正在请求日志",
-    waiting: "等待 Agent 返回",
-    receiving: "实时接收中",
-    retrying: "连接中断，正在重试",
-  };
-  const status = $("#liveMinerLogStatus");
-  const detail = $("#liveMinerLogDetail");
-  if (status) {
-    status.textContent = statusLabels[session.status] || "实时接收中";
-    status.className = `miner-live-status ${session.status === "retrying" ? "is-error" : "is-active"}`;
-  }
-  if (detail) {
-    const miner = String(session.lastResult?.miner_type || "等待识别矿工");
-    const last = session.lastReceivedAt ? formatTime(session.lastReceivedAt) : "尚未收到快照";
-    detail.textContent = `${miner} · ${session.lines.length} 行 · ${last}${session.dropped ? ` · 已丢弃最早 ${session.dropped} 行` : ""}`;
-  }
+  const oldHeight = output.clientHeight;
+  const nearBottom = output.scrollHeight - output.scrollTop - oldHeight < 32;
+  const lines = session.pausedLines || session.lines;
   // Tabs exist only when dual mining streams more than one leg; a single
   // miner keeps the view clean without any tab bar.
-  const roles = [...new Set(session.lines.map((entry) => entry.role || "legacy"))];
+  const roles = [...new Set(lines.map((entry) => entry.role || "legacy"))];
   const tabs = $("#liveMinerLogTabs");
   if (tabs) {
     if (roles.length > 1) {
@@ -6781,8 +7979,8 @@ function renderLiveMinerLogs() {
       const order = ["primary", "secondary", "legacy"];
       const sorted = roles.sort((a, b) => order.indexOf(a) - order.indexOf(b));
       const markup = [
-        `<button type="button" class="miner-live-tab${session.activeTab === "all" ? " is-active" : ""}" data-tab="all">全部</button>`,
-        ...sorted.map((role) => `<button type="button" class="miner-live-tab${session.activeTab === role ? " is-active" : ""}" data-tab="${escapeHtml(role)}">${liveMinerLogRoleLabel(role)}</button>`),
+        `<button type="button" class="miner-live-tab" data-tab="all" aria-pressed="${session.activeTab === "all"}">全部</button>`,
+        ...sorted.map((role) => `<button type="button" class="miner-live-tab" data-tab="${escapeHtml(role)}" aria-pressed="${session.activeTab === role}">${liveMinerLogRoleLabel(role)}</button>`),
       ].join("");
       if (tabs.innerHTML !== markup) {
         const focused = tabs.ownerDocument?.activeElement;
@@ -6801,35 +7999,57 @@ function renderLiveMinerLogs() {
     }
   }
   const activeTab = session.activeTab === "all" ? null : session.activeTab;
-  const visible = activeTab
-    ? session.lines.filter((entry) => (entry.role || "legacy") === activeTab)
-    : session.lines;
-  const prefix = minerLogErrorMarkup(session.lastResult);
-  const empty = visible.length ? "" : activeTab ? `${liveMinerLogRoleLabel(activeTab)}暂无日志，等待新行…` : session.message || "等待设备返回矿工日志…";
-  const view = {tab: session.activeTab, first: visible[0], last: visible.at(-1), prefix, empty};
+  const search = (session.search || "").trim().toLowerCase();
+  const kind = session.kind || "all";
+  const filtering = search || kind !== "all";
+  const visible = activeTab || filtering ? lines.filter((entry) =>
+    (!activeTab || (entry.role || "legacy") === activeTab)
+    && (!search || entry.line.toLowerCase().includes(search))
+    && (kind === "all" || minerLogLineKind(entry.line).name === kind)) : lines;
+  const empty = visible.length ? "" : filtering ? "没有匹配的日志，请调整关键词或类型"
+    : session.pausedLines ? "已暂停显示，点击继续查看新日志"
+    : session.lastReceivedAt ? "暂无日志，等待新行…"
+    : session.status === "waiting" ? "等待设备返回矿工日志…" : "正在请求矿工日志…";
+  const showRole = roles.length > 1 && !activeTab;
+  const view = {tab: session.activeTab, search, kind, showRole, first: visible[0], last: visible.at(-1), count: visible.length, empty};
   const previous = session.renderedView;
+  const sameFilter = previous && previous.tab === view.tab && previous.search === search && previous.kind === kind;
+  // The second miner can start reporting while someone is reading history.
+  // Redraw the role column without treating it as a user-requested tab change.
+  const sameLayout = sameFilter && previous.showRole === showRole;
+  if ($("#liveMinerLogStatus")) renderLiveMinerLogControls(session, visible.length, lines.length);
   // Lines only append or expire from the front. Queue/poll status changes
   // can update the header without replacing an unchanged log or its selection.
-  if (previous && previous.tab === view.tab && previous.first === view.first && previous.last === view.last
-      && previous.prefix === prefix && previous.empty === empty) return;
+  if (sameLayout && previous.first === view.first && previous.last === view.last && previous.empty === empty) {
+    if (nearBottom && !session.pausedLines && oldHeight !== output.clientHeight) output.scrollTop = output.scrollHeight;
+    return;
+  }
   // Follow the stream only when the user is already at the bottom, so
   // scrolling back through history is not hijacked by new lines.
-  const nearBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 32;
-  const keepPosition = !nearBottom && previous && previous.tab === view.tab && view.first
-    && (previous.first !== view.first || previous.prefix !== prefix);
-  const anchor = keepPosition ? `[data-log-sequence="${view.first.sequence}"]` : null;
+  const keepPosition = !nearBottom && sameFilter && view.first && (!sameLayout || previous.first !== view.first);
+  let anchor = keepPosition ? `[data-log-sequence="${view.first.sequence}"]` : null;
+  if (keepPosition && !sameLayout && output.ownerDocument) {
+    const rect = output.getBoundingClientRect();
+    const row = output.ownerDocument.elementFromPoint(rect.left + 8, rect.top + 2)?.closest("[data-log-sequence]");
+    if (row && output.contains(row)) anchor = `[data-log-sequence="${row.dataset.logSequence}"]`;
+  }
   const oldTop = anchor ? output.querySelector(anchor)?.getBoundingClientRect().top : null;
   if (visible.length) {
-    output.innerHTML = prefix
-      + visible.map((entry) => liveMinerLogLineMarkup(entry, { showRole: !activeTab })).join("");
-    if (nearBottom || previous?.tab !== view.tab) output.scrollTop = output.scrollHeight;
+    const options = { showRole, clock: new Intl.DateTimeFormat("zh-CN", { timeStyle: "medium", hour12: false }) };
+    if (sameLayout && previous.first === view.first && output.insertAdjacentHTML) {
+      const added = visible.slice(previous.count).map(entry => liveMinerLogLineMarkup(entry, options)).join("");
+      output.insertAdjacentHTML("beforeend", added);
+    } else {
+      output.innerHTML = visible.map(entry => liveMinerLogLineMarkup(entry, options)).join("");
+    }
+    if (nearBottom || !sameFilter) output.scrollTop = output.scrollHeight;
     else if (anchor) {
       const newTop = output.querySelector(anchor)?.getBoundingClientRect().top;
       output.scrollTop = Number.isFinite(oldTop) && Number.isFinite(newTop)
         ? output.scrollTop + newTop - oldTop : 0;
     }
   } else {
-    output.innerHTML = prefix + `<div class="miner-live-empty">${escapeHtml(empty)}</div>`;
+    output.innerHTML = `<div class="miner-live-empty">${escapeHtml(empty)}</div>`;
   }
   session.renderedView = view;
 }
@@ -6868,7 +8088,6 @@ async function requestLiveMinerLogSnapshot(session) {
   const unavailable = minerLogUnavailableReason(agent);
   if (unavailable) throw new Error(unavailable);
   session.status = "queueing";
-  session.message = "正在创建安全日志采集任务…";
   renderLiveMinerLogs();
   const queued = await api(`/api/agents/${encodeURIComponent(session.agentId)}/commands?live=true`, {
     method: "POST",
@@ -6881,7 +8100,6 @@ async function requestLiveMinerLogSnapshot(session) {
   }
   session.commandId = queued.id;
   session.status = "waiting";
-  session.message = "任务已下发，等待下一次 Agent 心跳…";
   renderLiveMinerLogs();
   const deadline = Date.now() + 45_000;
   while (Date.now() < deadline && liveMinerLogSessionActive(session)) {
@@ -6911,16 +8129,16 @@ async function runLiveMinerLogLoop(session) {
     try {
       const result = await requestLiveMinerLogSnapshot(session);
       if (!result || !liveMinerLogSessionActive(session)) return;
-      const appended = appendLiveMinerLogSnapshot(session, result);
+      appendLiveMinerLogSnapshot(session, result);
+      session.retryError = "";
       session.status = "receiving";
-      session.message = appended ? "" : "已连接；当前没有新的日志行。";
       renderLiveMinerLogs();
       await logPollingDelay(750, session.controller.signal);
     } catch (error) {
       if (error?.name === "AbortError" || !liveMinerLogSessionActive(session)) return;
       session.commandId = null;
       session.status = "retrying";
-      session.message = error.message;
+      session.retryError = error.message || "未能采集日志，正在重试";
       renderLiveMinerLogs();
       try {
         await logPollingDelay(3_000, session.controller.signal);
@@ -6957,7 +8175,6 @@ function openLiveMinerLogs() {
     agentName: agent.name,
     active: true,
     status: "opening",
-    message: "等待设备返回矿工日志…",
     commandId: null,
     controller: new AbortController(),
     previousBySource: new Map(),
@@ -6966,9 +8183,17 @@ function openLiveMinerLogs() {
     lastResult: null,
     lastReceivedAt: null,
     activeTab: "all",
+    search: "",
+    kind: "all",
+    pausedLines: null,
+    pausedAt: 0,
+    retryError: "",
   };
   state.liveMinerLog = session;
+  $("#liveMinerLogSearch").value = "";
+  $("#liveMinerLogKind").value = "all";
   $("#liveMinerLogAgentName").textContent = agent.name;
+  $("#liveMinerLogAgentName").title = agent.name;
   if (!dialog.open) dialog.showModal();
   renderLiveMinerLogs();
   void runLiveMinerLogLoop(session);
@@ -6979,8 +8204,26 @@ function clearLiveMinerLogs() {
   if (!session) return;
   session.lines = [];
   session.dropped = 0;
-  session.message = "已清空显示，等待新的日志行…";
+  session.pausedLines = null;
   renderLiveMinerLogs();
+}
+
+function toggleLiveMinerLogPause() {
+  const session = state.liveMinerLog;
+  if (!session) return;
+  // Freeze just the displayed rows. The bounded receive buffer and dedup
+  // cursors continue to advance even if the Agent repeats a snapshot.
+  if (session.pausedLines) {
+    session.pausedLines = null;
+  } else {
+    session.pausedLines = session.lines.slice();
+    session.pausedAt = session.dropped + session.lines.length;
+  }
+  renderLiveMinerLogs();
+  if (!session.pausedLines) {
+    const output = $("#liveMinerLogOutput");
+    output.scrollTop = output.scrollHeight;
+  }
 }
 
 function agentCpuModel(agent) {
@@ -7008,8 +8251,11 @@ function agentDiskSnapshot(agent) {
   const reportedFree = root?.free_bytes;
   const freeBytes = typeof reportedFree === "number" && Number.isFinite(reportedFree) && reportedFree >= 0
     ? reportedFree : null;
+  const total = root?.total_bytes;
   return {
     freeBytes,
+    freePercent: freeBytes !== null && Number.isFinite(total) && total > 0 && freeBytes <= total
+      ? freeBytes / total * 100 : null,
     mountpoint: String(root?.mountpoint || "").slice(0, 64),
     source: freeBytes === null ? "磁盘空间未上报" : agent?.status === "online" ? "最近心跳上报" : "离线上次上报",
   };
@@ -7025,7 +8271,8 @@ function minerCacheUnavailableReason(agent, preparationReason = "") {
 
 function deviceDiskMarkup(agent) {
   const disk = agentDiskSnapshot(agent);
-  return `<div class="metric-box device-disk-card"><span>磁盘可用空间</span><strong>${disk.freeBytes === null ? "—" : escapeHtml(formatBytes(disk.freeBytes))}</strong><small>${escapeHtml(disk.source)}${disk.mountpoint ? ` · ${escapeHtml(disk.mountpoint)}` : ""}</small></div>`;
+  const available = disk.freePercent === null ? disk.source : `可用 ${metric(disk.freePercent)}`;
+  return `<div class="metric-box device-disk-card"><span>磁盘可用空间</span><strong>${disk.freeBytes === null ? "—" : escapeHtml(formatBytes(disk.freeBytes))}</strong><small title="${escapeHtml(disk.source)}">${escapeHtml(available)}${disk.mountpoint ? ` · ${escapeHtml(disk.mountpoint)}` : ""}</small>${resourceMeterMarkup(agent, disk.freePercent)}</div>`;
 }
 
 async function forgetMissingDeviceGpuOc(gpuUuid, button = null) {
@@ -7137,6 +8384,7 @@ async function configureMiningAutostart(event) {
     if (updated) {
       state.agents = state.agents.map((item) => item.id === agent.id ? updated : item);
       state.selectedAgent = updated;
+      renderDevices();
       renderDrawer(updated);
     }
     toast(enabled ? "已开启开机自启挖矿" : "已关闭开机自启挖矿");
@@ -7275,6 +8523,7 @@ function deviceFlightSummaryMarkup(agent, canOperate, preparationReason) {
 function switchDeviceDetailTab(tab) {
   if (!["overview", "gpus", "logs"].includes(tab)) return;
   state.deviceDetailTab = tab;
+  setDrawerNetworkVisibility(tab === "overview" && state.drawerNetworkAgentId === state.selectedAgent?.id);
   $("#drawerContent").dataset.activeTab = tab;
   $$('[data-device-tab]').forEach((button) => {
     const active = button.dataset.deviceTab === tab;
@@ -7298,11 +8547,20 @@ function switchDeviceDetailTab(tab) {
   }
 }
 
+function resourceMeterMarkup(agent, value) {
+  const percent = gpuNumberValue(value);
+  if (agent.status !== "online" || percent === null || percent < 0 || percent > 100) return "";
+  return `<i class="resource-meter" style="--usage: ${percent}%" aria-hidden="true"></i>`;
+}
+
 function renderDrawer(agent, preserveInputs = true) {
   $("#drawerName").textContent = agent.name;
   const content = $("#drawerContent");
   const sameDevice = content.dataset.agentId === agent.id;
+  if (!sameDevice) state.drawerNetworkAgentId = null;
   const snapshot = sameDevice && preserveInputs ? captureDrawerState() : null;
+  const activity = snapshot ? captureDeviceActivity() : null;
+  const inspected = snapshot && state.deviceDetailTab === "overview" ? $("#telemetryChart")?.dataset.inspected : null;
   rememberDisclosures(content);
   content.dataset.agentId = agent.id;
   const os = osLabel(agent);
@@ -7330,10 +8588,10 @@ function renderDrawer(agent, preserveInputs = true) {
   $("#drawerContent").innerHTML = `
     <div class="device-hero"><div class="device-hero-copy"><div class="device-hero-title"><span class="status-pill ${escapeHtml(agent.status)}">${statusLabel(agent.status)}</span>${configurationRefreshBadge(agent, true)}${agentUpdateStatusMarkup(agent)}</div><p>${escapeHtml(agent.hostname)} · ${escapeHtml(agent.platform || agent.os_family)} · Agent ${escapeHtml(agent.agent_version)}${bootstrapLabel ? ` · ${escapeHtml(bootstrapLabel)}` : ""}</p></div><div class="device-hero-shortcuts"><button class="btn btn-secondary btn-small" type="button" data-device-tab="logs">日志</button><div class="device-hero-mining-controls">${miningControlButtons(agent)}</div></div></div>
     <div class="device-kpi-strip">
-      <div><span>当前算力</span>${deviceMiningColumnMarkup(deviceTableMiningSnapshot(agent), "hashrate")}</div>
-      <div><span>已上报 GPU 功耗</span><strong>${gpuTelemetry.powerCount ? overviewFormatPower(gpuTelemetry.powerW) : "—"}</strong><small>不含 CPU / 主机${gpuTelemetry.total > gpuTelemetry.powerCount ? ` · ${gpuTelemetry.total - gpuTelemetry.powerCount} 张未报` : ""}</small></div>
-      <div><span>显卡数量</span><strong>${gpus.length || "—"}</strong><small>${agent.status === "online" ? "设备当前上报" : "离线上次上报"}</small></div>
-      <div><span>平均 GPU 温度</span><strong>${averageGpuTemperature}</strong><small>${gpuTelemetry.temperatures.length ? `${gpuTelemetry.temperatures.length} 张在线卡已上报` : "温度未确认"}</small></div>
+      <div><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>当前算力</span>${deviceMiningColumnMarkup(deviceTableMiningSnapshot(agent), "hashrate")}</div>
+      <div><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 2 4 14h7l-1 8 10-12h-7Z"/></svg>已上报 GPU 功耗</span><strong>${gpuTelemetry.powerCount ? overviewFormatPower(gpuTelemetry.powerW) : "—"}</strong><small>不含 CPU / 主机${gpuTelemetry.total > gpuTelemetry.powerCount ? ` · ${gpuTelemetry.total - gpuTelemetry.powerCount} 张未报` : ""}</small></div>
+      <div><span><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="2"/><circle cx="10" cy="11" r="3"/><path d="M16 9h1m-1 4h1M6 17v3m4-3v3m4-3v3"/></svg>显卡数量</span><strong>${gpus.length || "—"}</strong><small>${agent.status === "online" ? "设备当前上报" : "离线上次上报"}</small></div>
+      <div><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 13V5a3 3 0 0 1 6 0v8a5 5 0 1 1-6 0ZM12 9v8"/></svg>平均 GPU 温度</span><strong>${averageGpuTemperature}</strong><small>${gpuTelemetry.temperatures.length ? `${gpuTelemetry.temperatures.length} 张在线卡已上报` : "温度未确认"}</small></div>
     </div>
     ${deviceFlightSummaryMarkup(agent, canOperate, preparationReason)}
     <div class="device-detail-tabs" role="group" aria-label="设备详情分类"><button type="button" data-device-tab="overview">概览</button><button type="button" data-device-tab="gpus">显卡</button><button type="button" data-device-tab="logs">运行日志</button></div>
@@ -7341,17 +8599,29 @@ function renderDrawer(agent, preserveInputs = true) {
     ${gpus.length ? `<section class="drawer-section device-detail-gpus"><section class="device-hashrate-panel"><h4>24 小时设备算力</h4><div id="deviceHashrateChart" aria-live="polite"><div class="device-hashrate-empty">正在读取此设备的历史…</div></div></section><div class="drawer-section-head"><div><h4>GPU 硬件监控</h4><small>按设备上报显示；NVIDIA 可用参数支持逐卡设置，AMD 显示只读监控</small></div>${deviceGpuDriversMarkup(gpus)}${canOperate ? `<button class="btn btn-secondary btn-small" type="button" data-device-gpu-oc-batch${agent.status === "online" && !preparationReason && agentVersionAtLeast(agent.agent_version, [0, 6, 16]) && batchDeviceGpuCandidates(agent).length ? "" : ` disabled title="${escapeHtml(preparationReason || (agent.status !== "online" ? "设备离线时不能下发 OC" : "需要 Agent 0.6.16+ 且至少上报一张带 UUID 的 NVIDIA GPU"))}"`}>批量 OC</button>` : ""}</div><p class="device-gpu-oc-note device-gpu-oc-common-note">保存、声明和最近成功下发记录均不等同于当前生效参数。</p><div class="table-wrap"><table class="device-table device-gpu-table"><thead><tr><th>显卡型号</th><th>算力</th><th>温度 / 风扇</th><th>负载 / 显存</th><th>频率</th><th>功耗 / PL</th><th>硬件身份</th><th>OC 记录</th><th>状态 / 操作</th></tr></thead><tbody>${gpus.map((gpu) => deviceDetailGpuRow(agent, gpu, canOperate)).join("")}</tbody></table></div></section>` : ""}
     <section class="drawer-section device-detail-mining"><div class="drawer-section-head"><div><h4>挖矿状态</h4><small>由 Agent 上报，异常时可安全扫描并修复旧进程记录</small></div>${canOperate ? `<div class="miner-log-actions"><button class="btn btn-secondary btn-small" type="button" data-agent-action="collect_diagnostics"${agent.status === "online" ? "" : ' disabled title="设备离线，无法采集诊断信息"'}>采集诊断</button><button class="btn btn-secondary btn-small" type="button" data-mining-residue-repair${residueRepairSupported ? "" : ` disabled title="${escapeHtml(residueRepairReason)}"`}>修复挖矿状态</button></div>` : ""}</div><div id="miningStatusContent">${miningStatusMarkup(agent)}</div></section>
     ${minerLogSectionMarkup(agent)}
-    <section class="drawer-section device-detail-resources"><div class="drawer-section-head"><div><h4>实时资源</h4>${canOperate && cacheCleanupReason ? `<small class="miner-cache-unavailable">${escapeHtml(cacheCleanupReason)}</small>` : ""}</div>${canOperate ? `<button class="btn btn-secondary btn-small" type="button" data-miner-cache-cleanup${cacheCleanupReason ? ` disabled title="${escapeHtml(cacheCleanupReason)}"` : ""}>清理旧矿工</button>` : ""}</div><div class="metric-grid">
-      <div class="metric-box resource-identity"><span>CPU</span><strong class="cpu-resource-summary">${metric(metrics.cpu_percent)}<em>· ${escapeHtml(cpuTemperatureLabel(metrics, "温度未上报"))}</em></strong><small title="${escapeHtml(agentCpuModel(agent))}">${escapeHtml(agentCpuModel(agent))}</small></div>
-      <div class="metric-box resource-identity"><span>内存</span><strong>${metric(metrics.memory_percent)}</strong><small>${escapeHtml(agentMemoryTotal(agent))}</small></div>
+    <section class="drawer-section device-detail-resources"><div class="drawer-section-head"><div><h4>${agent.status === "online" ? "实时资源" : "上次上报的资源"}</h4>${canOperate && cacheCleanupReason ? `<small class="miner-cache-unavailable">${escapeHtml(cacheCleanupReason)}</small>` : ""}</div>${canOperate ? `<button class="btn btn-secondary btn-small" type="button" data-miner-cache-cleanup${cacheCleanupReason ? ` disabled title="${escapeHtml(cacheCleanupReason)}"` : ""}>清理旧矿工</button>` : ""}</div><div class="metric-grid">
+      <div class="metric-box resource-identity"><span>CPU</span><strong class="cpu-resource-summary">${metric(metrics.cpu_percent)}<em>· ${escapeHtml(cpuTemperatureLabel(metrics, "温度未上报"))}</em></strong><small title="${escapeHtml(agentCpuModel(agent))}">${escapeHtml(agentCpuModel(agent))}</small>${resourceMeterMarkup(agent, metrics.cpu_percent)}</div>
+      <div class="metric-box resource-identity"><span>内存</span><strong>${metric(metrics.memory_percent)}</strong><small>${escapeHtml(agentMemoryTotal(agent))}</small>${resourceMeterMarkup(agent, metrics.memory_percent)}</div>
       ${deviceDiskMarkup(agent)}
-      <div class="metric-box"><span>GPU 利用率</span><strong>${gpuUtilizationMetric(gpus)}</strong></div>
+      <div class="metric-box"><span>GPU 利用率</span><strong>${gpuUtilizationMetric(gpus)}</strong>${resourceMeterMarkup(agent, averageGpuUtilization(gpus))}</div>
       <div class="metric-box"><span>运行时间</span><strong>${formatUptime(metrics.uptime_seconds)}</strong></div>
       <div class="metric-box"><span>GPU 数量</span><strong>${gpus.length || "—"}</strong></div>
       <div class="metric-box"><span>最后在线</span><strong>${escapeHtml(formatTime(agent.last_seen))}</strong></div>
     </div></section>
-    <section class="drawer-section device-detail-network"><h4>网络地址</h4>${deviceNetworkMarkup(agent, true)}</section>
-    <section class="drawer-section device-detail-telemetry"><h4>近 10 分钟 CPU / 内存</h4><div class="chart-box"><canvas id="telemetryChart"></canvas></div></section>
+    <section class="drawer-section device-detail-network"><h4>网络与节点</h4><div id="drawerNetwork">${deviceNetworkMarkup(agent, true)}</div></section>
+    <section class="drawer-section device-detail-telemetry">
+      <div class="telemetry-head">
+        <div><h4><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>资源趋势<span class="telemetry-count"></span></h4>
+          <div class="trend-caption"><div class="telemetry-range"></div></div>
+        </div>
+        <div class="telemetry-key"></div>
+      </div>
+      <div class="chart-box"><div class="trend-plot">
+        <canvas id="telemetryChart" tabindex="-1" role="img" aria-label="CPU 与内存使用率，方向键查看采样值"></canvas>
+        <div class="trend-marker" aria-hidden="true" hidden><i class="is-cpu"></i><i class="is-memory"></i></div>
+        <div class="trend-tooltip" aria-hidden="true" hidden></div>
+      </div></div>
+    </section>
     ${gpuMissingDesiredOcMarkup(agent, canOperate)}
     ${canOperate ? `<section class="drawer-section device-detail-config"><h4>配置下发</h4><div class="action-grid">
       <button class="action-button accent" data-agent-config="flight"${preparationReason ? ` disabled title="${escapeHtml(preparationReason)}"` : ""}><strong>应用飞行表</strong><span>${preparationReason ? escapeHtml(preparationReason) : "钱包、矿池与本地矿工模板"}</span></button>
@@ -7363,7 +8633,7 @@ function renderDrawer(agent, preserveInputs = true) {
       <button class="action-button danger" data-agent-action="shutdown"${preparationReason ? ` disabled title="${escapeHtml(preparationReason)}"` : ""}><strong>关闭主机</strong><span>短时任务 · 需要确认</span></button>
     </div></section>` : ""}
     ${isAdmin ? `<section class="drawer-section device-detail-identity"><div class="drawer-section-head"><h4>设备名称</h4><small>管理员可修改</small></div><form id="agentDetailsForm" class="agent-details-form"><label>显示名称<input id="agentDisplayName" maxlength="80" required value="${escapeHtml(agent.name)}"></label><button id="saveAgentDetailsButton" class="btn btn-secondary btn-small" type="submit">保存名称</button></form></section>` : ""}
-    <section class="drawer-section device-detail-info"><h4>设备信息</h4><div class="metric-box"><span>设备 ID</span><strong style="font-size:10px;word-break:break-all">${escapeHtml(agent.id)}</strong></div></section>`;
+    <section class="drawer-section device-detail-info"><h4>设备信息</h4><div class="metric-box"><span>设备 ID</span><strong>${escapeHtml(agent.id)}</strong></div></section>`;
   switchDeviceDetailTab(state.deviceDetailTab);
   $$('[data-device-tab]', $("#drawerContent")).forEach((button) => button.addEventListener("click", () => {
     switchDeviceDetailTab(button.dataset.deviceTab);
@@ -7384,7 +8654,10 @@ function renderDrawer(agent, preserveInputs = true) {
   $("[data-live-miner-logs]", $("#drawerContent"))?.addEventListener("click", openLiveMinerLogs);
   $("#agentDetailsForm")?.addEventListener("submit", saveAgentDetails);
   restoreDisclosures(content);
+  if (inspected) $("#telemetryChart").dataset.inspected = inspected;
   restoreDrawerState(snapshot);
+  restoreDeviceActivity(activity);
+  state.controllerNodeView?.sync();
 }
 
 function formatUptime(seconds) {
@@ -7395,38 +8668,227 @@ function formatUptime(seconds) {
   return `${Math.floor(value / 86400)} 天`;
 }
 
+function telemetryTrendModel(points) {
+  const percent = value => {
+    const number = gpuNumberValue(value);
+    return number !== null && number >= 0 && number <= 100 ? number : null;
+  };
+  const rows = (Array.isArray(points) ? points : []).map(point => ({
+    at: Date.parse(point?.recorded_at),
+    cpu: percent(point?.metrics?.cpu_percent),
+    memory: percent(point?.metrics?.memory_percent),
+  }));
+  const start = rows[0]?.at, end = rows.at(-1)?.at;
+  const timed = end > start && rows.every((row, i) => Number.isFinite(row.at) && (!i || row.at >= rows[i - 1].at));
+  rows.forEach((row, i) => {
+    row.position = timed ? (row.at - start) / (end - start) : rows.length === 1 ? 0.5 : i / (rows.length - 1);
+  });
+  const summary = key => {
+    const values = rows.map(row => row[key]).filter(value => value !== null);
+    return {
+      last: rows.at(-1)?.[key] ?? null,
+      mean: values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null,
+      peak: values.length ? Math.max(...values) : null,
+    };
+  };
+  return {rows, timed, cpu: summary("cpu"), memory: summary("memory")};
+}
+
 function drawTelemetry(points) {
   const canvas = $("#telemetryChart");
   if (!canvas) return;
-  const ratio = window.devicePixelRatio || 1;
-  const rect = canvas.getBoundingClientRect();
-  canvas.width = Math.max(1, rect.width * ratio);
-  canvas.height = Math.max(1, rect.height * ratio);
-  const context = canvas.getContext("2d");
-  context.scale(ratio, ratio);
-  const width = rect.width, height = rect.height, pad = 10;
-  context.clearRect(0, 0, width, height);
-  context.strokeStyle = themeColor("--chart-grid", "#263038");
-  context.lineWidth = 1;
-  [0.25, 0.5, 0.75].forEach((fraction) => { context.beginPath(); context.moveTo(pad, height * fraction); context.lineTo(width - pad, height * fraction); context.stroke(); });
-  if (!points?.length) {
-    context.fillStyle = themeColor("--chart-muted", "#65716f"); context.font = "10px Segoe UI"; context.fillText("等待指标数据", pad, height / 2); return;
-  }
-  const drawLine = (key, color) => {
-    context.beginPath(); context.strokeStyle = color; context.lineWidth = 2;
-    points.forEach((point, index) => {
-      const x = pad + (index / Math.max(1, points.length - 1)) * (width - pad * 2);
-      const y = height - pad - (clampPercent(point.metrics?.[key]) / 100) * (height - pad * 2);
-      if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
-    });
-    context.stroke();
+  const {width, height} = canvas.getBoundingClientRect();
+  if (width < 80 || height < 40) return;
+  const card = canvas.closest(".device-detail-telemetry");
+  const model = telemetryTrendModel(points);
+  const {rows, timed} = model;
+  const series = [
+    {key: "cpu", label: "CPU", color: themeColor("--chart-cpu", "#f5ad28")},
+    {key: "memory", label: "内存", color: themeColor("--chart-memory", "#70a9e6")},
+  ];
+  const clock = new Intl.DateTimeFormat("zh-CN", { timeStyle: "medium", hour12: false });
+  const day = new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit" });
+  const start = rows[0]?.at, end = rows.at(-1)?.at;
+  const stamp = at => `${day.format(at)} ${clock.format(at)}`;
+  const formatted = value => value === null ? "—" : `${Number(value.toFixed(1))}%`;
+  const hasData = series.some(({key}) => model[key].peak !== null);
+  const period = timed ? `${stamp(start)} – ${day.format(start) === day.format(end) ? clock.format(end) : stamp(end)}`
+    : Number.isFinite(end) ? `最后采样 ${stamp(end)}` : "";
+  const range = $(".telemetry-range", card);
+  range.textContent = hasData ? period : "暂无有效采样";
+  $(".telemetry-count", card).textContent = rows.length ? `${rows.length} 次采样` : "";
+  $(".telemetry-key", card).innerHTML = series.map(({key,label}) => {
+    const stats = model[key];
+    return `<div class="trend-stat is-${key}"><span>${label}</span><strong>${formatted(stats.last)}</strong>
+      <small><span>均值 ${formatted(stats.mean)}</span><i></i><span>峰值 ${formatted(stats.peak)}</span></small></div>`;
+  }).join("");
+  const tooltip = $(".trend-tooltip", card);
+  const marker = $(".trend-marker", card);
+  // On narrow plots, inspect the sample in the header instead of covering the curves.
+  const compact = width < 560;
+  const host = compact ? $(".trend-caption", card) : canvas.parentElement;
+  if (tooltip.parentElement !== host) host.append(tooltip);
+  const readout = row => {
+    for (const {key} of series) {
+      $(".trend-stat.is-" + key + " strong", card).textContent = formatted(row ? row[key] : model[key].last);
+    }
   };
-  drawLine("cpu_percent", themeColor("--chart-cpu", "#c9f24d"));
-  drawLine("memory_percent", themeColor("--chart-memory", "#6da7ff"));
+  const clear = () => {
+    tooltip.hidden = marker.hidden = true;
+    range.hidden = false;
+    if (compact) readout(null);
+    delete canvas.dataset.inspected;
+  };
+  const inspected = canvas.dataset.inspected;
+  clear();
+  canvas.onpointerdown = canvas.onpointermove = canvas.onpointerleave = null;
+  canvas.onfocus = canvas.onblur = canvas.onkeydown = null;
+  canvas.tabIndex = hasData ? 0 : -1;
+  canvas.setAttribute("role", hasData ? "slider" : "img");
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width * ratio);
+  canvas.height = Math.round(height * ratio);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(ratio, ratio);
+  const left = 42, right = width - 9, top = 12, bottom = height - 28;
+  const muted = themeColor("--chart-muted", "#939da8");
+  const x = pos => left + pos * (right - left);
+  const y = value => bottom - (bottom - top) * value / 100;
+  ctx.font = "11px system-ui, sans-serif";
+  ctx.fillStyle = muted;
+  ctx.textBaseline = "middle";
+  if (!hasData) {
+    for (const attr of ["aria-valuemin","aria-valuemax","aria-valuenow","aria-valuetext"]) canvas.removeAttribute(attr);
+    ctx.textAlign = "center";
+    ctx.fillText("等待设备上报 CPU 或内存数据", width / 2, height / 2);
+    return;
+  }
+  ctx.textAlign = "right";
+  ctx.strokeStyle = themeColor("--chart-grid", "#39414a");
+  for (const percent of [0, 25, 50, 75, 100]) {
+    const py = Math.round(y(percent)) + 0.5;
+    ctx.fillText(`${percent}%`, left - 9, py);
+    ctx.setLineDash(percent === 0 ? [] : [3, 5]);
+    ctx.beginPath();
+    ctx.moveTo(left, py);
+    ctx.lineTo(right, py);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  const ticks = Math.min(rows.length, Math.max(2, Math.min(7, Math.floor((right - left) / 108) + 1)));
+  for (let i = 0; i < ticks; i += 1) {
+    const ratio = ticks === 1 ? 0.5 : i / (ticks - 1);
+    const index = Math.round(ratio * (rows.length - 1));
+    const label = timed ? clock.format(start + (end - start) * ratio)
+      : rows.length === 1 && Number.isFinite(start) ? clock.format(start) : `#${index + 1}`;
+    ctx.textAlign = ticks === 1 ? "center" : i === 0 ? "left" : i === ticks - 1 ? "right" : "center";
+    ctx.fillText(label, x(timed ? ratio : rows[index].position), height - 9);
+  }
+  // Fill each uninterrupted segment separately. A missing metric is never a zero.
+  for (const {key, color} of series) {
+    const gradient = ctx.createLinearGradient(0, top, 0, bottom);
+    const stop = 1 - (model[key].peak || 0) / 100;
+    gradient.addColorStop(stop, color);
+    gradient.addColorStop(1, "transparent");
+    let first = null, last = null;
+    const finish = () => {
+      if (first === null) return;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2.2;
+      ctx.lineJoin = "round";
+      ctx.stroke();
+      ctx.lineTo(last, bottom);
+      ctx.lineTo(first, bottom);
+      ctx.closePath();
+      ctx.globalAlpha = 0.17;
+      ctx.fillStyle = gradient;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      first = null;
+    };
+    for (const row of rows) {
+      if (row[key] === null) { finish(); continue; }
+      last = x(row.position);
+      if (first === null) {
+        first = last;
+        ctx.beginPath();
+        ctx.moveTo(first, y(row[key]));
+        ctx.fillStyle = color;
+        ctx.fillRect(first - 1.5, y(row[key]) - 1.5, 3, 3);
+      } else ctx.lineTo(last, y(row[key]));
+    }
+    finish();
+    const latest = rows.at(-1);
+    if (latest[key] !== null) {
+      ctx.fillStyle = color;
+      for (const radius of [7, 3.5]) {
+        ctx.globalAlpha = radius === 7 ? 0.20 : 1;
+        ctx.beginPath();
+        ctx.arc(x(latest.position), y(latest[key]), radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+  // Read the closest real sample rather than interpolated values between reports.
+  let index = rows.length - 1;
+  const select = (next, visible = true) => {
+    index = Math.max(0, Math.min(next, rows.length - 1));
+    const row = rows[index];
+    const time = Number.isFinite(row.at) ? stamp(row.at) : `第 ${index + 1} 次采样`;
+    canvas.setAttribute("aria-valuenow", String(index + 1));
+    canvas.setAttribute("aria-valuetext", `${time}，CPU ${formatted(row.cpu)}，内存 ${formatted(row.memory)}`);
+    if (!visible) return;
+    canvas.dataset.inspected = String(row.at);
+    const px = x(row.position);
+    marker.hidden = tooltip.hidden = false;
+    marker.style.left = px + "px";
+    for (const {key} of series) {
+      const dot = $(".is-" + key, marker);
+      dot.hidden = row[key] === null;
+      if (!dot.hidden) dot.style.top = y(row[key]) + "px";
+    }
+    if (compact) {
+      range.hidden = true;
+      tooltip.textContent = `选中采样 · ${time}`;
+      readout(row);
+      return;
+    }
+    tooltip.innerHTML = `<strong>${time}</strong>` + series.map(({key, label}) =>
+      `<span class="is-${key}">${label}<b>${formatted(row[key])}</b></span>`).join("");
+    const w = tooltip.offsetWidth;
+    tooltip.style.left = Math.max(0, Math.min(width - w, px + w + 12 <= width ? px + 12 : px - w - 12)) + "px";
+  };
+  const point = event => {
+    const pointer = event.clientX - canvas.getBoundingClientRect().left;
+    const nearest = rows.reduce((best, row, i) =>
+      Math.abs(x(row.position) - pointer) <= Math.abs(x(rows[best].position) - pointer) ? i : best, 0);
+    if (tooltip.hidden || nearest !== index) select(nearest);
+  };
+  canvas.setAttribute("aria-valuemin", "1");
+  canvas.setAttribute("aria-valuemax", String(rows.length));
+  canvas.onpointermove = point;
+  canvas.onpointerdown = event => { canvas.focus({preventScroll:true}); point(event); };
+  canvas.onpointerleave = event => { if (event.pointerType !== "touch") clear(); };
+  canvas.onfocus = () => select(index);
+  canvas.onblur = clear;
+  canvas.onkeydown = event => {
+    if (event.key === "Escape" && !tooltip.hidden) {
+      event.stopPropagation();
+      clear();
+      return;
+    }
+    const positions = {ArrowLeft:index - 1, ArrowDown:index - 1, ArrowRight:index + 1, ArrowUp:index + 1, Home:0, End:rows.length - 1};
+    if (!Object.hasOwn(positions, event.key)) return;
+    event.preventDefault();
+    select(positions[event.key]);
+  };
+  const previous = rows.findIndex(row => row.at === Number(inspected));
+  select(previous >= 0 ? previous : index, previous >= 0 || document.activeElement === canvas);
 }
 
 function closeDrawer() {
   state.deviceTelemetryRequestId += 1;
+  state.controllerNodeView?.dialog.close();
   if ($("#minerCacheDialog")?.open) closeMinerCacheCleanup();
   if ($("#liveMinerLogDialog")?.open) $("#liveMinerLogDialog").close();
   if ($("#deviceGpuOcDialog")?.open) $("#deviceGpuOcDialog").close();
@@ -7438,6 +8900,7 @@ function closeDrawer() {
   state.deviceHashrateRequestId += 1;
   state.deviceHashrateHistory = null;
   state.deviceDetailTab = "gpus";
+  setDrawerNetworkVisibility(false);
   $("#deviceDrawer")?.classList.remove("open");
   $("#deviceDrawer")?.setAttribute("aria-hidden", "true");
   $("#backdrop")?.classList.add("hidden");
@@ -7721,6 +9184,7 @@ function openAgentReleaseDialog() {
   $("#agentReleaseError").textContent = "";
   syncAgentReleasePlatform();
   $("#agentReleaseDialog").showModal();
+  $("#agentReleaseForm").scrollTop = 0;
 }
 
 function syncAgentReleasePlatform() {
@@ -7728,6 +9192,7 @@ function syncAgentReleasePlatform() {
   const isLinux = platform === "linux";
   const file = $("#agentReleaseFile");
   file.value = "";
+  $("#agentReleaseFileName").textContent = "尚未选择文件";
   file.accept = isLinux
     ? ".tar.gz,application/gzip,application/x-gzip"
     : ".zip,application/zip,application/x-zip-compressed";
@@ -9220,6 +10685,13 @@ function openFlightDialog(sheetId = null) {
   $("#flightLegacyNotice").classList.add("hidden");
   $("#migrateFlightButton").classList.add("hidden");
   $("#flightDialogTitle").textContent = sheet ? "编辑飞行表" : "新建飞行表";
+  const syncNote = $("#flightSyncNote");
+  if (syncNote) {
+    const usage = Number.isSafeInteger(sheet?.configured_device_count) ? `已配置 ${sheet.configured_device_count} 台设备。` : "";
+    syncNote.textContent = sheet
+      ? `${usage}仅改名称不会下发。运行参数修改后，正在使用此表挖矿的设备会自动同步，其余设备上线并开始挖矿后同步。`
+      : "选择矿工、钱包和矿池。保存后可在设备详情中应用飞行表。";
+  }
   $("#createFlightButton").textContent = sheet ? "保存修改" : "保存飞行表";
   $("#flightWorker").value = "%WORKER_NAME%";
   $("#flightPoolPassword").value = "x";
@@ -9312,6 +10784,7 @@ function openFlightDialog(sheetId = null) {
   $("#flightSecondarySavedPool").value = "";
   populateSavedPoolSelectors();
   $("#flightDialog").showModal();
+  $("#flightForm").scrollTop = 0;
 }
 
 function parseDeviceIndices(selector, label) {
@@ -9540,12 +11013,19 @@ async function deleteResource(kind, id) {
   };
   const resource = resources[kind];
   if (!resource || !window.confirm(`确认删除此${resource.label}？`)) return;
+  const epoch = state.authEpoch, token = state.token;
+  const current = () => state.authEpoch === epoch && state.token === token;
   try {
-    await api(`${resource.path}/${encodeURIComponent(id)}`, { method: "DELETE" });
-    toast(`${resource.label}已删除`);
+    const result = await api(`${resource.path}/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (!current()) return;
+    if (kind === "minerPackage" && result?.status === "cleanup_pending") {
+      toast(result.detail || "矿工包已从列表移除，磁盘文件待清理。", "error");
+    } else {
+      toast(`${resource.label}已删除`);
+    }
     await refreshAll(true);
   } catch (error) {
-    toast(error.message, "error");
+    if (current()) toast(error.message, "error");
   }
 }
 
@@ -9621,14 +11101,32 @@ async function createUser() {
 }
 
 function bindEvents() {
-  $("#loginForm").addEventListener("submit", login);
   $("#logoutButton").addEventListener("click", () => logout());
+  $("#fleetNodeVisibility").addEventListener("click", () => {
+    if (state.page !== "devices" || !state.user) return;
+    state.fleetNodesVisible = !state.fleetNodesVisible;
+    renderDevices();
+  });
   $("#refreshButton").addEventListener("click", () => refreshAll());
   $("#clearAgentUpdateHistoryButton").addEventListener("click", clearAgentUpdateHistory);
   $("#drawerContent").addEventListener("input", (event) => {
     if (event.target.id === "agentDisplayName") event.target.dataset.dirty = "true";
   });
   $("#drawerContent").addEventListener("click", (event) => {
+    if (event.target.closest("[data-controller-node-open]")) {
+      openControllerNodeDialog();
+      return;
+    }
+    const filter = event.target.closest("[data-activity-filter]");
+    if (filter && state.deviceLog && state.deviceLog.agentId === state.selectedAgent?.id) {
+      state.deviceLog.filter = filter.dataset.activityFilter;
+      renderDeviceActivity(true);
+      return;
+    }
+    if (event.target.closest("#refreshDeviceLog")) {
+      loadDeviceActivity(state.selectedAgent?.id, {force:true});
+      return;
+    }
     const gpuButton = event.target.closest('[data-device-gpu-oc]');
     if (gpuButton && $("#drawerContent").contains(gpuButton)) {
       openDeviceGpuOc(Number(gpuButton.dataset.deviceGpuOc));
@@ -9640,9 +11138,6 @@ function bindEvents() {
     }
   });
   $$(".nav-item[data-page]").forEach((button) => button.addEventListener("click", () => showPage(button.dataset.page)));
-  $$('[data-page-link]').forEach((button) => button.addEventListener("click", () => showPage(button.dataset.pageLink)));
-  $$('[data-overview-os]').forEach((button) => button.addEventListener("click", () => { state.overviewOsFilter = button.dataset.overviewOs; renderOverviewDevices(); }));
-  $("#overviewDeviceSearch").addEventListener("input", renderOverviewDevices);
   $$('[data-open-enroll]').forEach((button) => button.addEventListener("click", openEnroll));
   $$('[data-close-dialog]').forEach((button) => button.addEventListener("click", () => button.closest("dialog")?.close()));
   $("#liveMinerLogDialog").addEventListener("close", stopLiveMinerLogs);
@@ -9668,6 +11163,23 @@ function bindEvents() {
   });
   $("#enrollDialog").addEventListener("close", clearEnrollmentSecrets);
   $("#clearLiveMinerLogsButton").addEventListener("click", clearLiveMinerLogs);
+  $("#pauseLiveMinerLogsButton").addEventListener("click", toggleLiveMinerLogPause);
+  $("#liveMinerLogSearch").addEventListener("input", (event) => {
+    if (!state.liveMinerLog) return;
+    state.liveMinerLog.search = event.target.value;
+    renderLiveMinerLogs();
+  });
+  $("#liveMinerLogKind").addEventListener("change", (event) => {
+    if (!state.liveMinerLog) return;
+    state.liveMinerLog.kind = event.target.value;
+    renderLiveMinerLogs();
+  });
+  $("#liveMinerLogOutput").addEventListener("scroll", updateLiveMinerLogPosition, { passive: true });
+  $("#latestLiveMinerLogsButton").addEventListener("click", () => {
+    const output = $("#liveMinerLogOutput");
+    output.scrollTop = output.scrollHeight;
+    output.focus({ preventScroll: true });
+  });
   $("#liveMinerLogTabs").addEventListener("click", (event) => {
     const tab = event.target.closest("[data-tab]");
     const session = state.liveMinerLog;
@@ -9686,7 +11198,12 @@ function bindEvents() {
   $("#minerPackageForm").addEventListener("submit", (event) => { event.preventDefault(); if (event.currentTarget.reportValidity()) createMinerPackage(); });
   $("#agentReleaseForm").addEventListener("submit", (event) => { event.preventDefault(); if (event.currentTarget.reportValidity()) uploadAgentRelease(); });
   $("#agentReleasePlatform").addEventListener("change", syncAgentReleasePlatform);
+  $("#agentReleaseFile").addEventListener("change", (event) => {
+    const file = event.currentTarget.files[0];
+    $("#agentReleaseFileName").textContent = file ? `${file.name} · ${formatBytes(file.size)}` : "尚未选择文件";
+  });
   $("#agentReleasePlatformFilter").addEventListener("change", renderAgentReleases);
+  $("#agentUpdateStatusFilter").addEventListener("change", renderAgentUpdates);
   $("#agentUpdateForm").addEventListener("submit", (event) => { event.preventDefault(); if (event.currentTarget.reportValidity()) deployAgentRelease(); });
   $("#agentUpdateAgent").addEventListener("change", syncAgentUpdateSelection);
   $("#openAgentBatchUpdateButton").addEventListener("click", openAgentBatchUpdateDialog);
@@ -9697,6 +11214,7 @@ function bindEvents() {
   $("#flightBatchApplyForm").addEventListener("submit", (event) => { event.preventDefault(); if (event.currentTarget.reportValidity()) applyFlightSheetBatch(); });
   $("#openMiningStopBatchButton").addEventListener("click", () => openMiningControlBatchDialog("stop_mining"));
   $("#openMiningRestartBatchButton").addEventListener("click", () => openMiningControlBatchDialog("restart_mining"));
+  $("#openControllerNodeBatchButton").addEventListener("click", openControllerNodeBatchDialog);
   $("#miningControlBatchForm").addEventListener("submit", (event) => { event.preventDefault(); if (event.currentTarget.reportValidity()) submitMiningControlBatch(); });
   $("#flightForm").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -9849,7 +11367,10 @@ function bindEvents() {
     setWorkloadPreset(Number(button.dataset.workloadPreset), true);
   }));
   for (const selector of ["#workloadFrom", "#workloadTo"]) {
-    $(selector).addEventListener("input", () => $$('[data-workload-preset]').forEach((button) => button.classList.remove("active")));
+    $(selector).addEventListener("input", () => {
+      state.workloadFollowSettlement = false;
+      $$('[data-workload-preset]').forEach((button) => button.classList.remove("active"));
+    });
   }
   $$('[data-workload-coin-mode]').forEach((button) => button.addEventListener("click", () => setWorkloadCoinMode(button.dataset.workloadCoinMode)));
   $("#workloadOwnerAdd")?.addEventListener("click", () => beginWorkloadOwnerEdit());
@@ -9870,7 +11391,7 @@ function bindEvents() {
     event.preventDefault();
     if (event.currentTarget.reportValidity()) saveWorkloadSettlementNote();
   });
-  setWorkloadPreset(24, false);
+  setWorkloadPreset(24, false, true);
   $("#deviceSearch").addEventListener("input", renderDevices);
   $("#fleetLayout").addEventListener("click", event => {
     const full = $("#devicesPage").classList.toggle("fleet-full");
@@ -9897,6 +11418,10 @@ function bindEvents() {
     renderDevices();
   }));
   $("#backdrop").addEventListener("click", closeDrawer);
+  $("#drawerNetworkVisibility").addEventListener("click", () => {
+    if (state.deviceDetailTab !== "overview" || !state.selectedAgent || !$("#deviceDrawer").classList.contains("open")) return;
+    setDrawerNetworkVisibility(state.drawerNetworkAgentId !== state.selectedAgent.id);
+  });
   $("[data-close-drawer]").addEventListener("click", closeDrawer);
   $("#copyTokenButton").addEventListener("click", copyToken);
   $("#addUserButton").addEventListener("click", () => {
@@ -9922,7 +11447,17 @@ function bindEvents() {
     event.preventDefault();
     if (!state.setupLoading && !state.setupSaving) void updateSetupState("later");
   });
-  document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeDrawer(); });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !$("#liveMinerLogDialog").open && !state.controllerNodeView?.dialog.open) closeDrawer();
+  });
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(updateLiveMinerLogPosition).observe($("#liveMinerLogOutput"));
+    new ResizeObserver(() => {
+      if (state.deviceDetailTab === "overview" && state.selectedAgent?.id === state.selectedAgentTelemetryId) {
+        drawTelemetry(state.selectedAgentTelemetry);
+      }
+    }).observe($("#drawerContent"));
+  }
 }
 
 async function boot() {
@@ -9938,22 +11473,21 @@ async function boot() {
   setInterval(refreshVisibleApp, 10000);
   document.addEventListener("visibilitychange", refreshVisibleApp);
   if (!state.token) { loginView(true); return; }
-  // The login form is initially visible while a stored session is restored.
-  // Keep that restoration and an interactive sign-in from racing each other.
-  const button = $("#loginForm button[type=submit]");
-  button.disabled = true;
+  const token = state.token;
+  const epoch = state.authEpoch;
   try {
     await enterApp();
   } catch {
-    logout(false);
-  } finally {
-    button.disabled = false;
+    if (token === state.token && epoch === state.authEpoch) window.rigpilotRecovery?.();
   }
 }
 
-document.addEventListener("DOMContentLoaded", boot);
+if (document.documentElement?.dataset?.consoleMounted !== "1") {
+  document.addEventListener("DOMContentLoaded", boot);
+}
 
 function installConsoleViews() {
+  installGateSpot();
 
 // Resource pages keep their existing tables, permissions, event handlers and edit dialogs.
 (() => {
@@ -10607,8 +12141,9 @@ function installConsoleViews() {
     const start = Date.parse(data?.from);
     const end = Date.parse(data?.to);
     const stamp = date => localDateTimeInputValue(new Date(date)).replace("T", " ");
+    const sinceSettlement = state.workloadFollowSettlement && start === Date.parse(state.settlementNote?.settlement_at);
     description.textContent = card && Number.isFinite(start) && Number.isFinite(end)
-      ? stamp(start) + " 至 " + stamp(end)
+      ? (sinceSettlement ? "自结算起 · " : "") + stamp(start) + " 至 " + stamp(end)
       : "按所选币种权重折算，原始积分保持不变";
     const presetButtons = toolbar.querySelectorAll("[data-workload-preset]");
     presetButtons.forEach(b => b.setAttribute("aria-pressed", String(b.classList.contains("active"))));
@@ -10653,4 +12188,10 @@ function installConsoleViews() {
 
 
 }
-document.addEventListener("DOMContentLoaded", installConsoleViews, {once:true});
+if (document.documentElement?.dataset?.consoleMounted === "1") {
+  document.documentElement.dataset.consoleReady = "1";
+  void boot();
+  installConsoleViews();
+} else {
+  document.addEventListener("DOMContentLoaded", installConsoleViews, {once:true});
+}

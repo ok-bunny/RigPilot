@@ -1204,7 +1204,10 @@ def test_portable_connection_check_is_short_safe_and_packaged():
     assert '"https://controller.example.invalid"' in checker
     assert 'GetEnvironmentVariable("RIGPILOT_CONTROLLER_URL")' in checker
     assert 'Set RIGPILOT_CONTROLLER_URL' in checker
-    assert "Resolve-DnsName" in checker
+    assert 'Get-PortableControllerNode "Active"' in checker
+    assert "ExistingConfig.server_url" not in checker
+    assert checker.index("[UriHostNameType]::IPv4") < checker.index("Resolve-DnsName")
+    assert "-MaximumRedirection 0" in checker
     assert "BeginConnect" in checker
     assert "WaitOne(3000" in checker
     assert '"/api/health"' in checker
@@ -1215,6 +1218,64 @@ def test_portable_connection_check_is_short_safe_and_packaged():
     assert "RIGPILOT_ENROLLMENT_TOKEN" not in checker
     assert '"%~dp0portable-entry.ps1" -Action CheckConnection' in batch
     assert '"Check-Connection.bat"' in builder
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows PowerShell and local .NET helper")
+def test_controller_node_helper_is_credential_free_and_rejects_bad_replies(tmp_path):
+    result = _run_source_harness(tmp_path, PORTABLE / "portable-agent.ps1", "helper", r'''
+foreach ($Name in @("Test-ControllerUrl", "Assert-NotReparsePoint", "Get-PortableControllerNode")) {
+    $Function = $Ast.EndBlock.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq $Name
+    }
+    . ([ScriptBlock]::Create($Function.Extent.Text))
+}
+$Folder = Join-Path $Workspace "synthetic helper"
+[void][IO.Directory]::CreateDirectory($Folder)
+$AgentExe = Join-Path $Folder "Fixture.exe"
+$ConfigPath = Join-Path $Folder "saved config.json"
+Add-Type -OutputAssembly $AgentExe -OutputType ConsoleApplication -TypeDefinition @'
+using System;
+using System.IO;
+public static class Fixture {
+    public static int Main(string[] args) {
+        foreach (string key in Environment.GetEnvironmentVariables().Keys)
+            if (key.StartsWith("RIGPILOT_", StringComparison.OrdinalIgnoreCase)) return 25;
+        if (Environment.GetEnvironmentVariable("PYINSTALLER_RESET_ENVIRONMENT") != "1") return 26;
+        if (args.Length == 3 && args[0] == "--active-controller-node" && args[1] == "--config" &&
+            args[2] == Path.Combine(Environment.CurrentDirectory, "saved config.json")) {
+            Console.WriteLine("http://127.0.0.1:20301"); return 0;
+        }
+        if (args.Length != 1 || args[0] != "--select-controller-node") return 27;
+        switch (File.ReadAllText("reply")) {
+            case "none": return 0;
+            case "failed": Console.WriteLine("https://192.0.2.70"); return 2;
+            case "two": Console.WriteLine("https://192.0.2.70\nhttps://192.0.2.71"); return 0;
+            case "http": Console.WriteLine("http://127.0.0.1:23000"); return 0;
+            case "path": Console.WriteLine("https://192.0.2.70/api"); return 0;
+            default: Console.WriteLine("https://192.0.2.70"); return 0;
+        }
+    }
+}
+'@
+$env:RIGPILOT_ENROLLMENT_TOKEN = "synthetic-code"
+$env:RIGPILOT_REPLACEMENT_TOKEN = "synthetic-code"
+$env:RIGPILOT_CUSTOM = "synthetic-other"
+$Reply = Join-Path $Folder "reply"
+[IO.File]::WriteAllText($Reply, "success")
+$Selected = Get-PortableControllerNode "Select"
+$Active = Get-PortableControllerNode "Active"
+$Rejected = @()
+foreach ($Scenario in @("none", "failed", "two", "http", "path")) {
+    [IO.File]::WriteAllText($Reply, $Scenario)
+    try { $null = Get-PortableControllerNode "Select" }
+    catch { $Rejected += $Scenario }
+}
+[pscustomobject]@{selected=$Selected; active=$Active; rejected=$Rejected} | ConvertTo-Json -Compress
+''')
+    assert result == {
+        "selected": "https://192.0.2.70", "active": "http://127.0.0.1:20301",
+        "rejected": ["none", "failed", "two", "http", "path"],
+    }
 
 
 def test_portable_update_uses_protected_version_slots_and_fixed_rollback_updater():

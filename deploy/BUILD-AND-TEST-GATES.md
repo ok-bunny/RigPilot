@@ -17,6 +17,12 @@ bash deploy/build-all-releases.sh --skip-linux
 
 The builder checks the wheel names and digests, adds the controller payload and writes the archive and checksum to `outputs/`. The [controller HTTP checks](CONTROLLER-HTTP-SMOKE.md) exercise the packaged application using a separate database and simulated devices.
 
+## Controller addresses
+
+By default, enter your own HTTPS controller URL at first contact. The public Agent ships with an empty `TRUSTED_ORIGINS` tuple in [agent/bootstrap_origins.py](../agent/bootstrap_origins.py).
+
+For a private build, you can set that tuple to distinct, lowercase HTTPS origins of a single controller before packaging. Use DNS names or canonical public IPv4 addresses with valid certificates. Omit ports, paths and trailing slashes. Keep the list private and consistent across upgrades. On first enrollment or replacement, the `auto` option tests those origins without credentials and uses the fastest verified response. If none qualify, enter the address manually or check the private build. A pending exchange keeps its address. Automatic failover after enrollment requires more than one trusted origin and an active address in that list.
+
 ## Linux Agent
 
 Build the x86_64 Agent on Ubuntu 22.04 amd64 with glibc 2.35 and a Python installation with `venv` support. The builder installs its pinned dependencies, runs the Agent suite and validates both archive layouts. Use a new output directory for a repeated build of the same version.
@@ -43,7 +49,7 @@ The builder runs the Windows contract tests, checks the frozen executable and ve
 After verifying the full ZIP, you can build a Chinese-language registration app with Windows PowerShell 5.1 and .NET Framework 4.8 on Windows x64. Use the actual ZIP version and its previously recorded SHA-256.
 
 ```powershell
-$version = '0.8.65'
+$version = '0.8.70'
 $full = ".\outputs\RigPilotAgent-$version-Windows-x64-Portable.zip"
 $pin = Read-Host 'SHA-256 of the verified full ZIP'
 .\deploy\windows\build-registration-app.ps1 -Package $full -ExpectedSha256 $pin -OutputDirectory .\outputs -Python (Get-Command python.exe).Source

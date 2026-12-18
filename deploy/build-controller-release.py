@@ -68,10 +68,15 @@ ALLOWED_FILES = (
     "server/static/favicon.svg",
     "server/static/app.js",
     "server/static/index.html",
+    "server/static/login.css",
+    "server/static/login.html",
+    "server/static/login.js",
     "server/static/pci-identity-data.js",
     "server/static/styles.css",
     "server/static/theme-init.js",
     "server/system_metrics.py",
+    "server/gate_market.py",
+    "server/pearl_market.py",
     "server/workload.py",
 )
 VERSION = re.compile(

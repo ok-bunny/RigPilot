@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import errno
 import hashlib
+import html
 import http.client
 import ipaddress
 import json
@@ -31,9 +34,8 @@ from typing import Any, Callable, Literal
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
-from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
@@ -44,8 +46,10 @@ from .auth import (
     verify_password,
     verify_session_token,
 )
-from .config import ControllerInstanceLock, Settings
+from .config import ControllerInstanceLock, Settings, controller_node_origin
 from .database import Database, INSTALLATION_SETUP_KEY, utcnow
+from .gate_market import GateMarket, MarketUnavailable, PAIR_PATTERN, UnknownPair
+from .pearl_market import PearlMarket, PearlUnavailable
 from .miner_adapters.workload import SUPPORTED_WORKLOAD_COINS, WORKLOAD_COIN_MAX_LENGTH, canonical_workload_coin
 from .workload import (
     WORKLOAD_RETENTION_DAYS,
@@ -304,6 +308,11 @@ class _RequestBodyTooLarge(Exception):
 AGENT_REQUEST_BODY_LIMIT_BYTES = 300_000
 
 
+def _streams_binary_package(path: str) -> bool:
+    return (path in {"/api/agent-releases/upload", "/api/miner-packages/upload"}
+            or re.fullmatch(r"/api/miner-packages/[^/]+/repair", path) is not None)
+
+
 class RequestBodyLimitMiddleware:
     """Enforce body ceilings while ASGI request chunks are being consumed."""
 
@@ -316,7 +325,7 @@ class RequestBodyLimitMiddleware:
             return None
         if path == "/api/agent-releases/upload":
             return max(1, self.settings.max_agent_release_bytes) + UPLOAD_REQUEST_OVERHEAD_BYTES
-        if path == "/api/miner-packages/upload":
+        if _streams_binary_package(path):
             return max(1, self.settings.max_miner_package_bytes) + UPLOAD_REQUEST_OVERHEAD_BYTES
         if path.startswith("/api/agent/"):
             return AGENT_REQUEST_BODY_LIMIT_BYTES
@@ -366,7 +375,7 @@ class RequestBodyLimitMiddleware:
                 return
 
         path = str(scope.get("path") or "")
-        if path not in {"/api/agent-releases/upload", "/api/miner-packages/upload"}:
+        if not _streams_binary_package(path):
             buffered: list[Message] = []
             consumed = 0
             while True:
@@ -578,6 +587,80 @@ def _package_https_target(value: str):
     return parsed, hostname, port
 
 
+# One controller process owns the data directory. Never reserve bytes already
+# flushed to disk: disk_usage.free already excludes those bytes.
+_PACKAGE_FREE_FLOOR = 256 * 1024**2
+_PACKAGE_DISK_LOCK = threading.Lock()
+_PACKAGE_OUTSTANDING: dict[int, int] = {}
+
+
+@contextmanager
+def _package_budget(root: Path):
+    """Reserve outstanding bytes on this volume, across all package types."""
+    outstanding = 0
+    device = root.stat().st_dev
+
+    def reserve(remaining: int) -> None:
+        nonlocal outstanding
+        with _PACKAGE_DISK_LOCK:
+            total = _PACKAGE_OUTSTANDING.get(device, 0) - outstanding + remaining
+            try:
+                free = shutil.disk_usage(root).free
+            except OSError as exc:
+                raise HTTPException(507, "无法核实包存储空间，请稍后重试") from exc
+            if free < _PACKAGE_FREE_FLOOR + total:
+                raise HTTPException(507, "磁盘空间不足，包传输需保留至少 256 MiB 可用空间")
+            _PACKAGE_OUTSTANDING[device] = total
+            outstanding = remaining
+
+    try:
+        yield reserve
+    except OSError as exc:
+        if getattr(exc, "errno", None) in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)) or getattr(exc, "winerror", None) == 112:
+            raise HTTPException(507, "写入包文件时磁盘空间不足") from exc
+        raise
+    finally:
+        with _PACKAGE_DISK_LOCK:
+            rest = _PACKAGE_OUTSTANDING.get(device, 0) - outstanding
+            if rest:
+                _PACKAGE_OUTSTANDING[device] = rest
+            else:
+                _PACKAGE_OUTSTANDING.pop(device, None)
+
+
+async def _receive_package(
+    request: Request, path: Path, maximum: int, declared: int | None, kind: str,
+) -> tuple[int, str]:
+    # Without a Content-Length, conservatively reserve the endpoint ceiling.
+    if declared is not None and not 0 <= declared <= maximum:
+        raise HTTPException(413, f"{kind} exceeds the upload limit")
+    budget = maximum if declared is None else declared
+    digest = hashlib.sha256()
+    size = 0
+    with _package_budget(path.parent) as reserve:
+        reserve(budget)
+        with path.open("xb") as stream:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                if size + len(chunk) > maximum:
+                    raise HTTPException(413, f"{kind} exceeds the upload limit")
+                if size + len(chunk) > budget:
+                    raise HTTPException(400, "Content-Length does not match the package body")
+                reserve(budget - size)
+                stream.write(chunk)
+                stream.flush()
+                digest.update(chunk)
+                size += len(chunk)
+                reserve(budget - size)
+            os.fsync(stream.fileno())
+        if declared is not None and size != declared:
+            raise HTTPException(400, "Content-Length does not match the package body")
+        if not size:
+            raise HTTPException(422, f"{kind} is empty")
+    return size, digest.hexdigest()
+
+
 def _download_https_package(
     download_url: str,
     destination: Path,
@@ -698,6 +781,11 @@ def _download_https_package(
                                 storage_check(max(len(chunk), storage_budget - size + len(chunk)))
                             checksum.update(chunk)
                             stream.write(chunk)
+                            if storage_check is not None:
+                                stream.flush()
+                                storage_check(storage_budget - size)
+                        stream.flush()
+                        os.fsync(stream.fileno())
                     if declared_size is not None and size != declared_size:
                         raise HTTPException(502, "package Content-Length does not match its body")
                     if size == 0:
@@ -709,6 +797,8 @@ def _download_https_package(
                 except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
                     if expired.is_set() or time.monotonic() >= deadline:
                         raise HTTPException(504, "miner package import timed out") from exc
+                    if getattr(exc, "errno", None) in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)) or getattr(exc, "winerror", None) == 112:
+                        raise HTTPException(507, "下载包文件时磁盘空间不足") from exc
                     last_error = exc
                     destination.unlink(missing_ok=True)
                 finally:
@@ -2161,7 +2251,9 @@ def _successful_mining_result_is_bound(
         return False
 
     if action == "restart_mining":
-        return result.get("restarted") is True
+        # Unlike stop/remove, a successful restart always has a saved sheet.
+        # Two missing IDs must not count as a match on an old in-flight task.
+        return expected is not None and result.get("restarted") is True
 
     if not isinstance(result.get("stopped"), bool):
         return False
@@ -3792,6 +3884,345 @@ def _reported_network_addresses(body: HeartbeatRequest) -> tuple[list[str], list
     return local, public
 
 
+_HEARTBEAT_NODE = "_controller_heartbeat_node_v1"
+_NODE_SWITCH_KEY = "controller_node_switch:"
+_NODE_FAILURES = ("probe", "heartbeat", "persist", "invalid")
+_NODE_LATENCY_KEY = "controller_node_latency:"
+_LATENCY_TTL = timedelta(seconds=90)
+_LATENCY_COOLDOWN = timedelta(seconds=10)
+_LATENCY_ERRORS = ("timeout", "tls", "connect", "invalid", "http")
+
+
+def _node_host(authority: Any) -> str | None:
+    """Return only a hostname from the HTTP Host seen at the controller."""
+    if not isinstance(authority, str) or not 1 <= len(authority) <= 260:
+        return None
+    if not re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\])(?::[0-9]{1,5})?", authority):
+        return None
+    try:
+        parsed = urlparse("//" + authority)
+        if parsed.port == 0:
+            return None
+        host = (parsed.hostname or "").removesuffix(".")
+        if ":" in host:
+            return str(ipaddress.IPv6Address(host))
+    except ValueError:
+        return None
+    if len(host) > 253 or not all(
+        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+        for label in host.split(".")
+    ):
+        return None
+    return host
+
+
+def _node_request_origin(request: Request) -> str | None:
+    # As with current_agent, scheme comes from ASGI (including the trusted
+    # reverse proxy). Never use a client-supplied X-Forwarded-Host.
+    hosts = request.headers.getlist("host")
+    if request.url.scheme != "https" or len(hosts) != 1 or not _node_host(hosts[0]):
+        return None
+    try:
+        return controller_node_origin("https://" + hosts[0].removesuffix(":443"))
+    except ValueError:
+        return None
+
+
+def _node_support(agent: sqlite3.Row, *origins: str | None) -> bool:
+    """Check both ends of a move using only normalized controller origins."""
+    capabilities = _json(agent["capabilities_json"], [])
+    value = agent["agent_version"]
+    version = _strict_agent_version(value) if value and value.isascii() else None
+    if (not version or version < (0, 8, 66) or not isinstance(capabilities, list)
+            or "controller_node.switch.v1" not in capabilities):
+        return False
+    # controller_node_origin allows a decimal final label only for IPv4.
+    if any(url and url.rsplit(".", 1)[-1].isdigit() for url in origins):
+        return version >= (0, 8, 67) and "controller_node.ipv4.v1" in capabilities
+    return True
+
+
+def _node_identity(agent: sqlite3.Row) -> str:
+    # A device replacement may reuse its predecessor's ID.
+    return hashlib.sha256(f"{agent['id']}:{agent['secret_hash']}".encode()).hexdigest()
+
+
+def _read_node_switch(
+    db: sqlite3.Connection, agent: sqlite3.Row, settings: Settings,
+) -> dict[str, Any] | None:
+    row = db.execute("SELECT value FROM controller_preferences WHERE key=?",
+                     (_NODE_SWITCH_KEY + agent["id"],)).fetchone()
+    state = _json(row["value"], None) if row else None
+    if (not isinstance(state, dict) or state.get("identity") != _node_identity(agent)
+            or state.get("from_url") not in settings.controller_nodes
+            or state.get("url") not in settings.controller_nodes
+            or state["from_url"] == state["url"]
+            or not isinstance(state.get("id"), str) or not re.fullmatch(r"[a-f0-9]{32}", state["id"])
+            or not isinstance(state.get("created_at"), str)
+            or state.get("status") not in ("pending", "succeeded", "failed")
+            or state.get("reason") not in (None, *_NODE_FAILURES)):
+        return None
+    if state["status"] == "pending":
+        if not isinstance(state.get("proof"), str) or not re.fullmatch(r"[a-f0-9]{64}", state["proof"]):
+            return None
+        created = _parse_time(state.get("created_at"))
+        expires = _parse_time(state.get("expires_at"))
+        if not created or not expires or not (
+            created <= datetime.now(timezone.utc) < expires
+            and expires - created <= timedelta(seconds=120)
+        ):
+            state["status"] = "expired"
+    return state
+
+
+def _save_node_request(
+    db: sqlite3.Connection, key: str, state: dict[str, Any], *, requested_by: int | None = None,
+) -> None:
+    value = json.dumps(state, separators=(",", ":"))
+    if requested_by is not None:
+        db.execute(
+            """INSERT INTO controller_preferences(key,value,updated_by,updated_at)
+               VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,
+                 updated_by=excluded.updated_by, updated_at=excluded.updated_at,
+                 revision=controller_preferences.revision+1""",
+            (key, value, requested_by, utcnow()),
+        )
+    else:
+        db.execute(
+            """UPDATE controller_preferences SET value=?,updated_at=?,revision=revision+1
+               WHERE key=?""", (value, utcnow(), key),
+        )
+
+
+def _clear_node_requests(db: sqlite3.Connection, agent_id: str) -> None:
+    db.execute("DELETE FROM controller_preferences WHERE key IN (?,?)",
+               (_NODE_SWITCH_KEY + agent_id, _NODE_LATENCY_KEY + agent_id))
+
+
+def _current_node(agent: sqlite3.Row) -> str | None:
+    inventory = _json(agent["inventory_json"], {})
+    stamp = inventory.get(_HEARTBEAT_NODE) if isinstance(inventory, dict) else None
+    if (_parse_time(agent["last_seen"]) and isinstance(stamp, dict) and stamp.get("received_at") == agent["last_seen"]
+            and stamp.get("https") is True and _node_host(stamp.get("authority"))):
+        with suppress(ValueError):
+            return controller_node_origin("https://" + stamp["authority"].removesuffix(":443"))
+    return None
+
+
+def _node_view(db: sqlite3.Connection, agent: sqlite3.Row, settings: Settings) -> dict[str, Any]:
+    state = _read_node_switch(db, agent, settings)
+    current = _current_node(agent)
+    seen = _parse_time(agent["last_seen"])
+    return {
+        "nodes": list(settings.controller_nodes),
+        "current": current,
+        "supported": _node_support(agent, current),
+        "online": bool(seen and agent["disabled_at"] is None and
+                       datetime.now(timezone.utc) - seen < timedelta(seconds=settings.agent_online_seconds)),
+        "switch": {k: state.get(k) for k in ("id", "url", "status", "reason")} if state else None,
+    }
+
+
+def _node_busy(db: sqlite3.Connection, agent_id: str) -> bool:
+    return db.execute(
+        """SELECT 1 FROM commands WHERE agent_id=? AND status IN ('queued','dispatched','running')
+           UNION ALL SELECT 1 FROM agent_update_jobs
+             WHERE agent_id=? AND status IN ('queued','dispatched','activating')
+           UNION ALL SELECT 1 FROM configuration_refreshes
+             WHERE agent_id=? AND status IN ('pending','preparing','queued','dispatched','running')
+           LIMIT 1""", (agent_id, agent_id, agent_id),
+    ).fetchone() is not None
+
+
+def _require_no_node_switch(db: sqlite3.Connection, agent: sqlite3.Row, settings: Settings) -> None:
+    if settings.controller_nodes:
+        state = _read_node_switch(db, agent, settings)
+        if state and state["status"] == "pending":
+            raise HTTPException(409, "该设备正在切换节点，请稍后再试")
+
+
+def _node_heartbeat_reply(
+    db: sqlite3.Connection, agent: sqlite3.Row, settings: Settings, *,
+    origin: str, result: Any, has_commands: bool,
+) -> dict[str, Any]:
+    if not _node_support(agent):
+        return {}
+    state = _read_node_switch(db, agent, settings)
+    if (not state or agent["last_seen"] < state["created_at"]
+            or not _node_support(agent, state["from_url"], state["url"])):
+        return {}
+    # A lost failure ACK can outlive the old request.
+    old_failure = (
+        isinstance(result, dict) and result.get("status") == "failed"
+        and result.get("reason") in _NODE_FAILURES and result.get("id") != state["id"]
+        and isinstance(result.get("id"), str) and re.fullmatch(r"[0-9a-f]{32}", result["id"])
+    )
+    # A -> B succeeded at the server, then B -> C was requested before
+    # the Agent could commit B. Only the exact predecessor's rollback at A
+    # can invalidate an undelivered B -> C. ACK A -> B, never B -> C.
+    if (old_failure and set(result) == {"id", "status", "reason"}
+            and not state.get("delivered_at") and origin != state["from_url"]
+            and state.get("predecessor") == {"id": result["id"], "from_url": origin}):
+        if state["status"] == "pending":
+            state.update(status="failed", reason="heartbeat")
+            state.pop("proof", None)
+            _save_node_request(db, _NODE_SWITCH_KEY + agent["id"], state)
+            Database.audit(db, actor="agent", action="controller_node_switch_failed",
+                           target_type="agent", target_id=agent["id"],
+                           details={"reason": "heartbeat", "rollback_reason": result["reason"]})
+        return {"node_switch_ack": {"id": result["id"], "status": "failed"}}
+    if result is None or old_failure:
+        if (has_commands or state["status"] != "pending" or origin != state["from_url"]
+                or state.get("probed_at") or _node_busy(db, agent["id"])):
+            return {}
+        if not state.get("delivered_at"):
+            state["delivered_at"] = agent["last_seen"]
+            _save_node_request(db, _NODE_SWITCH_KEY + agent["id"], state)
+        return {"node_switch": {key: state[key] for key in ("id", "from_url", "url", "proof")}}
+
+    if (not isinstance(result, dict) or result.get("id") != state["id"]
+            or not state.get("delivered_at")):
+        return {}
+    outcome = result.get("status")
+    reason = result.get("reason")
+    if outcome == "succeeded":
+        if (origin != state["url"] or not state.get("probed_at")
+                or agent["last_seen"] < state["probed_at"]
+                or state["status"] not in ("pending", "succeeded")
+                or set(result) != {"id", "status"}):
+            return {}
+    elif outcome == "failed":
+        if (origin != state["from_url"] or reason not in _NODE_FAILURES
+                or set(result) != {"id", "status", "reason"}):
+            return {}
+    else:
+        return {}
+    # A lost success response or a failed local commit sends the Agent back
+    # to its original origin. The inverse transition must never be accepted.
+    if state["status"] not in (outcome, "expired"):
+        if state["status"] == "succeeded" and outcome == "failed":
+            _interrupt_undelivered_node_latency(db, agent, settings)
+        state.update(status=outcome, reason=reason)
+        state.pop("proof", None)
+        _save_node_request(db, _NODE_SWITCH_KEY + agent["id"], state)
+        Database.audit(db, actor="agent", action=f"controller_node_switch_{outcome}",
+                       target_type="agent", target_id=agent["id"], details={"reason": reason})
+    return {"node_switch_ack": {"id": state["id"], "status": outcome}}
+
+
+def _supports_node_latency(agent: sqlite3.Row) -> bool:
+    value = agent["agent_version"]
+    version = _strict_agent_version(value) if value and value.isascii() else None
+    capabilities = _json(agent["capabilities_json"], [])
+    return bool(version and version >= (0, 8, 68) and isinstance(capabilities, list)
+                and "controller_node.latency.v1" in capabilities)
+
+
+def _valid_latency_results(results: Any, urls: list[str]) -> bool:
+    if not isinstance(results, list) or len(results) != len(urls):
+        return False
+    for item, url in zip(results, urls):
+        if not isinstance(item, dict) or set(item) != {"url", "ms", "error"} or item["url"] != url:
+            return False
+        elapsed, error = item["ms"], item["error"]
+        if error is None:
+            if type(elapsed) is not int or not 0 <= elapsed <= 60_000:
+                return False
+        elif elapsed is not None or error not in _LATENCY_ERRORS:
+            return False
+    return True
+
+
+def _read_node_latency(
+    db: sqlite3.Connection, agent: sqlite3.Row, settings: Settings,
+) -> dict[str, Any] | None:
+    row = db.execute("SELECT value FROM controller_preferences WHERE key=?",
+                     (_NODE_LATENCY_KEY + agent["id"],)).fetchone()
+    state = _json(row["value"], None) if row else None
+    if (not isinstance(state, dict) or state.get("identity") != _node_identity(agent)
+            or not isinstance(state.get("id"), str) or not re.fullmatch(r"[0-9a-f]{32}", state["id"])
+            or state.get("urls") != list(settings.controller_nodes)
+            or state.get("origin") not in settings.controller_nodes
+            or state.get("status") not in ("pending", "succeeded", "expired")):
+        return None
+    created = _parse_time(state.get("created_at"))
+    expires = _parse_time(state.get("expires_at"))
+    if not created or not expires or not (
+        created <= datetime.now(timezone.utc) < expires and expires - created <= _LATENCY_TTL
+    ):
+        state["status"] = "expired"
+    elif state["status"] == "succeeded" and not _valid_latency_results(state.get("results"), state["urls"]):
+        return None
+    return state
+
+
+def _latency_view(state: dict[str, Any] | None) -> dict[str, Any]:
+    if not state:
+        return {"id": None, "status": "idle", "results": []}
+    return {
+        "id": state["id"], "status": state["status"],
+        "results": state["results"] if state["status"] == "succeeded" else [],
+    }
+
+
+def _require_no_node_latency(db: sqlite3.Connection, agent: sqlite3.Row, settings: Settings) -> None:
+    state = _read_node_latency(db, agent, settings)
+    if state and state["status"] == "pending":
+        raise HTTPException(409, "该设备正在检测节点延迟，请稍后再试")
+
+
+def _interrupt_undelivered_node_latency(
+    db: sqlite3.Connection, agent: sqlite3.Row, settings: Settings,
+) -> None:
+    # Called inside the transaction that accepted a competing operation.
+    # Never delay a stop command. A dispatched probe may still return a
+    # result with the next heartbeat, even when that reply includes work.
+    if not settings.controller_nodes:
+        return
+    state = _read_node_latency(db, agent, settings)
+    if not state or state["status"] != "pending" or "delivered_at" in state:
+        return
+    state["status"] = "expired"
+    _save_node_request(db, _NODE_LATENCY_KEY + agent["id"], state)
+    Database.audit(db, actor="controller", action="controller_node_latency_interrupted",
+                   target_type="agent", target_id=agent["id"], details={})
+
+
+def _node_latency_reply(
+    db: sqlite3.Connection, agent: sqlite3.Row, settings: Settings, *,
+    origin: str, result: Any, has_commands: bool,
+) -> dict[str, Any]:
+    if not _supports_node_latency(agent):
+        return {}
+    state = _read_node_latency(db, agent, settings)
+    if (not state or state["status"] == "expired" or state["origin"] != origin
+            or agent["last_seen"] < state["created_at"]):
+        return {}
+    if "delivered_at" not in state:
+        if (state["status"] != "pending" or has_commands or _node_busy(db, agent["id"])
+                or (isinstance(result, dict) and result.get("id") == state["id"])):
+            return {}
+        # This transaction owns the accepted heartbeat token. Mark as delivered
+        # before sending the reply. A lost reply expires without another probe.
+        state["delivered_at"] = agent["last_seen"]
+        _save_node_request(db, _NODE_LATENCY_KEY + agent["id"], state)
+        return {"node_latency": {"id": state["id"], "urls": state["urls"]}}
+    if (not isinstance(result, dict) or set(result) != {"id", "results"}
+            or result["id"] != state["id"] or agent["last_seen"] <= state["delivered_at"]
+            or not _valid_latency_results(result["results"], state["urls"])):
+        return {}
+    if state["status"] == "pending":
+        state.update(status="succeeded", results=result["results"])
+        _save_node_request(db, _NODE_LATENCY_KEY + agent["id"], state)
+        Database.audit(db, actor="agent", action="controller_node_latency_completed",
+                       target_type="agent", target_id=agent["id"],
+                       details={"count": len(state["urls"]),
+                                "errors": sum(r["error"] is not None for r in state["results"])})
+    elif state["results"] != result["results"]:
+        return {}
+    return {"node_latency_ack": {"id": state["id"]}}
+
+
 def _serialize_agent(row: sqlite3.Row, settings: Settings) -> dict[str, Any]:
     last_seen = _parse_time(row["last_seen"])
     online = bool(
@@ -3800,6 +4231,12 @@ def _serialize_agent(row: sqlite3.Row, settings: Settings) -> dict[str, Any]:
         and datetime.now(timezone.utc) - last_seen < timedelta(seconds=settings.agent_online_seconds)
     )
     inventory = _json(row["inventory_json"], {})
+    # Keep server metadata out of inventory and never infer a node from a
+    # browser's request, an old device record or an unrelated sample.
+    ingress = inventory.pop(_HEARTBEAT_NODE, None) if isinstance(inventory, dict) else None
+    node = None
+    if last_seen and isinstance(ingress, dict) and ingress.get("received_at") == row["last_seen"]:
+        node = _node_host(ingress.get("authority"))
     stored_local = _network_ip_list(
         _json(_optional_row_value(row, "local_ip_addresses_json", "[]"), []),
         public=False,
@@ -3843,6 +4280,7 @@ def _serialize_agent(row: sqlite3.Row, settings: Settings) -> dict[str, Any]:
         "mining_autostart_last_boot_time": _optional_row_value(
             row, "mining_autostart_last_boot_time"
         ),
+        "controller_node": node,
         "last_ip": row["last_ip"],
         "public_ip": public_candidates[0] if public_candidates else None,
         "local_ip": stored_local[0] if stored_local else None,
@@ -5160,8 +5598,232 @@ def _miner_package_command_payload(
     return package
 
 
+_MINER_FILES_LOCK = threading.RLock()
+_RETIREMENT_PREFIX = "miner-retirement:"
+
+
+def _miner_root(settings: Settings) -> Path:
+    root = settings.data_dir / "miner-packages"
+    if root.is_symlink() or root.resolve() != root:
+        raise HTTPException(409, "矿工包目录异常，保留原文件并停止操作")
+    return root
+
+
+def _plain_entry(path: Path, *, directory: bool = False) -> list[int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (path.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400
+            or (not path.is_dir() if directory else not path.is_file() or info.st_nlink != 1)):
+        raise HTTPException(409, "矿工包存储类型或链接异常，已保留原文件")
+    if directory:
+        return [info.st_dev, info.st_ino]
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def _plain_component(value: Any) -> bool:
+    return (isinstance(value, str) and bool(value) and value not in (".", "..")
+            and not any(c in value for c in ("/", "\\", ":", "\x00")))
+
+
+def _miner_target(settings: Settings, package_id: str, filename: str) -> Path:
+    if not _plain_component(package_id) or package_id.startswith(".") or not _plain_component(filename):
+        raise HTTPException(409, "矿工包存储标识不合法")
+    folder = _miner_root(settings) / package_id
+    _plain_entry(folder, directory=True)
+    return folder / filename
+
+
+def _registered_miner_target(settings: Settings, row: sqlite3.Row) -> Path:
+    if row["source_type"] != "uploaded" or row["storage_key"] != f"{row['id']}/{row['original_filename']}":
+        raise HTTPException(409, "矿工包存储记录不一致")
+    return _miner_target(settings, row["id"], row["original_filename"])
+
+
+def _miner_missing(settings: Settings, row: sqlite3.Row) -> bool:
+    if row["source_type"] != "uploaded":
+        return False
+    try:
+        return _plain_entry(_registered_miner_target(settings, row)) is None
+    except (HTTPException, OSError):
+        # Do not offer a repair that could overwrite an existing but unsafe file.
+        return False
+
+
+@contextmanager
+def _miner_removal(database: Database, settings: Settings, owner: int):
+    """Commit the catalog removal and permission to unlink the isolated copy together."""
+    moved: list[tuple[Path, Path]] = []
+    with _MINER_FILES_LOCK:
+        try:
+            with database.connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+
+                def isolate(row: sqlite3.Row) -> str | None:
+                    if row["source_type"] != "uploaded" and not row["storage_key"]:
+                        return None
+                    target = _registered_miner_target(settings, row)
+                    folder = target.parent
+                    identity = _plain_entry(folder, directory=True)
+                    if identity is None:
+                        return None
+                    file_id = _plain_entry(target)
+                    if any(p != target for p in folder.iterdir()):
+                        raise HTTPException(409, "包目录中含其他文件，请先核实，未删除")
+                    key = _RETIREMENT_PREFIX + uuid.uuid4().hex
+                    quarantine = folder.with_name(".retired-" + key[len(_RETIREMENT_PREFIX):])
+                    if _plain_entry(quarantine, directory=True) is not None:
+                        raise HTTPException(409, "隔离目录已存在，请重试")
+                    if db.execute(
+                        "SELECT 1 FROM miner_packages WHERE id<>? AND storage_key=?",
+                        (row["id"], row["storage_key"]),
+                    ).fetchone():
+                        raise HTTPException(409, "矿工包仍有存储引用")
+                    db.execute(
+                        """INSERT INTO controller_preferences(key,value,updated_by,updated_at)
+                           VALUES(?,?,?,?)""",
+                        (key, json.dumps({"dir": identity, "file": file_id, "name": target.name}),
+                         owner, utcnow()),
+                    )
+                    try:
+                        folder.rename(quarantine)
+                    except OSError as exc:
+                        raise HTTPException(500, "无法隔离矿工包，已保留原登记") from exc
+                    moved.append((folder, quarantine))
+                    return key
+
+                yield db, isolate
+        except BaseException:
+            for folder, quarantine in reversed(moved):
+                try:
+                    if folder.is_symlink() or folder.exists() or quarantine.is_symlink():
+                        raise OSError("refusing to replace an unexpected package directory")
+                    quarantine.rename(folder)
+                except OSError as error:
+                    LOGGER.error("Miner package rollback needs manual recovery: %s", quarantine, exc_info=True)
+                    raise HTTPException(500, "未删除登记，隔离文件需人工核实后恢复") from error
+            raise
+
+
+def _finish_miner_retirement(database: Database, settings: Settings, key: str) -> bool:
+    """Only a committed, identity-bound ticket can remove a quarantined directory."""
+    if not re.fullmatch(_RETIREMENT_PREFIX + "[a-f0-9]{32}", key):
+        return False
+    try:
+        with _MINER_FILES_LOCK, database.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            ticket = db.execute("SELECT value FROM controller_preferences WHERE key=?", (key,)).fetchone()
+            if not ticket:
+                return True
+            state = _json(ticket["value"], None)
+            if not isinstance(state, dict) or not _plain_component(state.get("name")):
+                return False
+            folder = _miner_root(settings) / (".retired-" + key[len(_RETIREMENT_PREFIX):])
+            target = folder / state["name"]
+            current = _plain_entry(folder, directory=True)
+            if current is not None:
+                if current != state.get("dir") or any(p != target for p in folder.iterdir()):
+                    return False
+                if db.execute("SELECT 1 FROM miner_packages WHERE storage_key=?",
+                              (f"{folder.name}/{target.name}",)).fetchone():
+                    return False
+                identity = _plain_entry(target)
+                if identity is not None:
+                    if identity != state.get("file"):
+                        return False
+                    target.unlink()
+                folder.rmdir()
+            db.execute("DELETE FROM controller_preferences WHERE key=?", (key,))
+        return True
+    except (HTTPException, OSError, sqlite3.Error):
+        LOGGER.warning("Deferred miner package retirement failed: %s", key, exc_info=True)
+        return False
+
+
+def _retry_miner_retirements(database: Database, settings: Settings, *, limit: int = 8) -> int:
+    """Retry a bounded number of committed tickets, never sweep unrelated files."""
+    with database.connection() as db:
+        keys = db.execute(
+            """SELECT key FROM controller_preferences WHERE key GLOB ?
+               ORDER BY updated_at, key LIMIT ?""",
+            (_RETIREMENT_PREFIX + "*", min(32, max(0, limit))),
+        ).fetchall()
+    completed = 0
+    for item in keys:
+        if _finish_miner_retirement(database, settings, item["key"]):
+            completed += 1
+        else:
+            with database.connection() as db:
+                db.execute("UPDATE controller_preferences SET updated_at=? WHERE key=?",
+                           (utcnow(), item["key"]))
+    return completed
+
+
+@contextmanager
+def _publish_miner_payload(
+    database: Database, settings: Settings, staging: Path, package_id: str, filename: str,
+    size: int, checksum: str, *, repair: sqlite3.Row | None = None,
+):
+    """Publish once without clobbering another upload or unrelated residual files."""
+    with _MINER_FILES_LOCK:
+        target = _miner_target(settings, package_id, filename)
+        folder = target.parent
+        previous = _plain_entry(target)
+        source = _plain_entry(staging)
+        if source is None or source[2] != size or staging.parent != folder.parent:
+            raise HTTPException(409, "暂存包无效或已变化")
+        if folder.exists() and any(item != target for item in folder.iterdir()):
+            raise HTTPException(409, "目录存在其他文件，未覆盖，请核实遗留包")
+        if previous is not None:
+            if repair is not None:
+                raise HTTPException(409, "原文件已存在，无需补回")
+            # A crash after moving a deterministic managed package, before
+            # committing its row, can leave an orphan in the canonical slot.
+            with database.connection() as db:
+                if db.execute("SELECT 1 FROM miner_packages WHERE id=?", (package_id,)).fetchone():
+                    raise HTTPException(409, "该软件包已登记，请勿重复提交")
+            hasher = hashlib.sha256()
+            with target.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(PACKAGE_CHUNK_BYTES), b""):
+                    hasher.update(chunk)
+            if previous[2] != size or not secrets.compare_digest(hasher.hexdigest(), checksum):
+                raise HTTPException(409, "目录内的遗留文件与当前包不一致，未覆盖")
+        created = installed = False
+        try:
+            with database.connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                current = db.execute("SELECT * FROM miner_packages WHERE id=?", (package_id,)).fetchone()
+                if repair is None and current is not None:
+                    raise HTTPException(409, "该软件包已登记，请勿重复提交")
+                if repair is not None and (not current or dict(current) != dict(repair)):
+                    raise HTTPException(409, "包记录已变化，请刷新列表后重试")
+                if _plain_entry(target) != previous or _plain_entry(staging) != source:
+                    raise HTTPException(409, "包文件已变化，请刷新列表后重试")
+                if not folder.exists():
+                    folder.mkdir()
+                    created = True
+                _plain_entry(folder, directory=True)
+                if previous is None:
+                    # Both paths are on the same volume. link() refuses to
+                    # overwrite an existing file even if it appeared mid-call.
+                    os.link(staging, target)
+                    installed = True
+                staging.unlink()
+                yield db
+        except BaseException:
+            if installed:
+                with suppress(OSError):
+                    if target.lstat().st_ino == source[1] and not target.is_symlink():
+                        target.unlink()
+            if created:
+                with suppress(OSError):
+                    folder.rmdir()
+            raise
+
+
 def _package_storage_path(settings: Settings, storage_key: str) -> Path:
-    root = (settings.data_dir / "miner-packages").resolve()
+    root = _miner_root(settings)
     candidate = (root / storage_key).resolve()
     if candidate == root or root not in candidate.parents:
         raise HTTPException(500, "invalid miner package storage key")
@@ -5612,6 +6274,29 @@ def _validate_linux_agent_tar_gz(
         raise HTTPException(422, "Agent release file is not a valid TAR.GZ") from exc
 
 
+# Bearer signatures are stateless. Keep only the fingerprint of a signed-out
+# session until its original expiry, across process restarts. Other logins
+# for the same account keep their own independent session.
+_REVOKED_SESSION_PREFIX = "auth.revoked:"
+
+
+def _revocation_key(token: str) -> str:
+    return _REVOKED_SESSION_PREFIX + hash_api_secret(token)
+
+
+def _prune_revoked_sessions(db: sqlite3.Connection, now_epoch: int) -> int:
+    cursor = db.execute(
+        """DELETE FROM controller_preferences WHERE key IN (
+               SELECT key FROM controller_preferences
+               WHERE key GLOB ? AND value NOT GLOB '*[^0-9]*' AND value <> ''
+                 AND CAST(value AS INTEGER) <= ?
+               LIMIT 256
+           )""",
+        (_REVOKED_SESSION_PREFIX + "*", now_epoch),
+    )
+    return cursor.rowcount
+
+
 def _bearer(authorization: str | None) -> str:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Missing bearer token")
@@ -5819,6 +6504,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ),
             ),
         )
+        agent = db.execute("SELECT * FROM agents WHERE id=?", (job["agent_id"],)).fetchone()
+        if agent is not None:
+            _interrupt_undelivered_node_latency(db, agent, settings)
         Database.audit(
             db,
             actor=creator["username"],
@@ -6392,35 +7080,60 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             elif sheet is not None and (role == "primary" or sheet["secondary_coin"]):
                 checked_type(sheet["miner_type" if role == "primary" else "secondary_miner_type"] or "generic")
 
-    def reject_unsupported_queued_restarts(
+    def prepare_queued_restarts(
         db: sqlite3.Connection, *, agent: dict[str, Any], now: str,
-    ) -> None:
-        """Fail queued mining restarts whose saved miner became unsupported.
-
-        A restart queued before the local configuration or the editable sheet
-        changed must never be resent to the Agent.  Keep the command row as a
-        terminal receipt with the rejection reason (0.8.48: this replaces the
-        former HiveOS-specific variant; the supported-miner check is the same).
-        """
+        heartbeat: HeartbeatRequest,
+    ) -> bool:
+        """Bind first dispatch to this heartbeat. Return False to await a snapshot."""
         rows = db.execute(
-            """SELECT id FROM commands WHERE agent_id=? AND action='restart_mining' AND status='queued' AND expires_at>=?""",
+            """SELECT id, payload_json FROM commands
+               WHERE agent_id=? AND action='restart_mining' AND status='queued'
+                 AND dispatched_at IS NULL AND expires_at>=?""",
             (agent["id"], now),
         ).fetchall()
         if not rows:
-            return
+            return True
+        rejection = None
         try:
             require_supported_mining_restart(db, agent)
         except HTTPException as exc:
-            for row in rows:
+            rejection = str(exc.detail)
+        reported = _reported_agent_flight_sheet_id(agent)
+        if not rejection and reported is None:
+            if _agent_explicitly_reports_no_flight_sheet(agent):
+                rejection = "设备当前未配置飞行表，无法重启挖矿。"
+            elif MINING_RESULT_BINDING_CAPABILITY in heartbeat.capabilities or not heartbeat.metrics:
+                # A liveness-only heartbeat can omit capabilities as well as
+                # mining_status. Leave the original queue expiry untouched.
+                return False
+        marker = CONTROLLER_MINING_RESULT_BINDING_MARKER
+        for row in rows:
+            payload = _json(row["payload_json"], {})
+            reason = rejection
+            if not reason and reported and isinstance(payload, dict) and marker in payload:
+                if payload[marker] is None:
+                    # Private metadata only. Never bind from the result or
+                    # change a target after the first delivery.
+                    payload[marker] = reported
+                    db.execute(
+                        """UPDATE commands SET payload_json=? WHERE id=?
+                           AND status='queued' AND dispatched_at IS NULL""",
+                        (json.dumps(payload, separators=(",", ":")), row["id"]),
+                    )
+                elif payload[marker] != reported:
+                    reason = "排队期间设备的飞行表已变更，请确认后重新发起重启。"
+            if reason:
                 db.execute(
-                    """UPDATE commands SET status='failed',error=?,finished_at=? WHERE id=? AND status='queued'""",
-                    (str(exc.detail), now, row["id"]),
+                    """UPDATE commands SET status='failed',error=?,finished_at=?
+                       WHERE id=? AND status='queued' AND dispatched_at IS NULL""",
+                    (reason, now, row["id"]),
                 )
                 Database.audit(
                     db, actor="controller", action="mining_restart_dispatch_rejected",
                     target_type="agent", target_id=agent["id"],
-                    details={"command_id": row["id"], "reason": str(exc.detail)},
+                    details={"command_id": row["id"], "reason": reason},
                 )
+        return True
 
     async def maintenance_loop() -> None:
         next_telemetry_prune = time.monotonic() + 60
@@ -6454,9 +7167,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     next_history_prune = time.monotonic() + 3600
                 now = utcnow()
                 with database.connection() as db:
+                    _prune_revoked_sessions(db, int(time.time()))
                     expire_stale_agent_commands(db, now=now)
+                    database.prune_transient_logs(
+                        db, now=now, retention_minutes=LIVE_LOG_TRANSIENT_RETENTION_MINUTES,
+                    )
             except Exception:
                 LOGGER.exception("Controller maintenance iteration failed; will retry")
+            try:
+                await asyncio.to_thread(_retry_miner_retirements, database, settings)
+            except Exception:
+                LOGGER.exception("Miner package cleanup failed; will retry")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -6482,10 +7203,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 LOGGER.warning("First-run admin password for %s: %s", settings.admin_username, generated)
                 LOGGER.warning("Set RIGPILOT_ADMIN_PASSWORD before production deployment.")
                 LOGGER.warning("=" * 72)
+            app.state.gate_market = GateMarket()
+            app.state.pearl_market = PearlMarket()
             maintenance_task = asyncio.create_task(maintenance_loop())
             try:
                 yield
             finally:
+                app.state.gate_market.close()
+                app.state.pearl_market.close()
                 maintenance_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await maintenance_task
@@ -6495,10 +7220,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="RigPilot",
         version=__version__,
-        docs_url="/api/docs",
+        # Register the schema and documentation with the same session checks
+        # as the console. FastAPI's built-in endpoints are anonymous.
+        openapi_url=None,
+        docs_url=None,
         redoc_url=None,
         lifespan=lifespan,
     )
+    static_dir = Path(__file__).parent / "static"
+
+    def asset_path(name: str) -> Path:
+        # Names come exclusively from the fixed routes registered below.
+        path = static_dir / name
+        if static_dir.is_symlink() or path.is_symlink() or not path.is_file():
+            raise HTTPException(404, "Not found")
+        return path
+
+    def script_hash(name: str) -> str:
+        # Match fetch().text() with UTF-8 BOM removal and the loader's LF
+        # normalization. Hash only the exact scripts the console will run.
+        text = asset_path(name).read_text(encoding="utf-8-sig")
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        return "'sha256-" + base64.b64encode(digest).decode("ascii") + "'"
+
+    console_hashes = " ".join(script_hash(name) for name in ("pci-identity-data.js", "app.js"))
+
     @app.exception_handler(RequestValidationError)
     async def enrollment_validation_error(request: Request, exc: RequestValidationError):
         # Rejected input/ctx may contain credentials, private wallet material,
@@ -6534,22 +7280,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         sensitive_secret_response = bool(
             path in {
+                "/",
+                "/api/auth/login",
+                "/api/auth/logout",
+                "/api/docs",
+                "/openapi.json",
                 "/api/enrollment-tokens",
                 "/api/agent/enroll",
                 "/api/agent/replace",
+                "/api/agent/heartbeat",
                 "/api/workload-settlement-note",
                 "/api/auth/password",
             }
+            or path.startswith("/static/")
+            or path.startswith("/api/agent/controller-node/probe/")
             or (
                 path.startswith("/api/agents/")
-                and path.endswith("/replacement-token")
+                and path.endswith(("/replacement-token", "/controller-node", "/controller-node/latency"))
             )
         )
         if sensitive_secret_response:
             response.headers["Cache-Control"] = "private, no-store, max-age=0"
             response.headers["Pragma"] = "no-cache"
+        if path.startswith("/static/") or path in {"/api/docs", "/openapi.json"}:
+            response.headers.add_vary_header("Authorization")
+        script_sources = "'self' " + console_hashes if path == "/" else "'self'"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; "
+            f"default-src 'self'; style-src 'self' 'unsafe-inline'; script-src {script_sources}; "
             "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
             "form-action 'self'; frame-ancestors 'none'; object-src 'none'"
         )
@@ -6569,11 +7326,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired session")
         with database.connection() as db:
             row = db.execute(
-                "SELECT id, username, role, is_active, session_version FROM users WHERE id = ?",
-                (payload.get("uid"),),
+                """SELECT id, username, role, is_active, session_version
+                   FROM users WHERE id = ? AND NOT EXISTS (
+                     SELECT 1 FROM controller_preferences WHERE key = ?
+                   )""",
+                (payload.get("uid"), _revocation_key(token)),
             ).fetchone()
         if not row or not row["is_active"]:
-            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User is disabled")
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired session")
         if session_version != row["session_version"]:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired session")
         return dict(row)
@@ -6650,6 +7410,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ttl_seconds: int = 600,
         mining_autostart: dict[str, str] | None = None,
         gpu_oc_intent: dict[str, str] | None = None,
+        automatic_oc_reapply: bool = False,
     ) -> dict[str, Any]:
         if CONTROLLER_GPU_OC_INTENT_MARKER in payload:
             raise HTTPException(422, "Controller GPU OC intent is not a public payload field")
@@ -6707,6 +7468,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(404, "Agent not found")
         if agent["disabled_at"]:
             raise HTTPException(409, "Agent is disabled")
+        if (not automatic_oc_reapply and action != GPU_OC_STATE_MIGRATION_ACTION
+                and mining_autostart is None and not isinstance(automatic_reapply, dict)):
+            _require_no_node_switch(db, agent, settings)
         if action in DEVICE_STATE_TRANSITION_ACTIONS:
             active_cache = db.execute(
                 """SELECT id FROM commands WHERE agent_id=? AND action IN (?, ?)
@@ -6903,6 +7667,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 hard_expires_at,
             ),
         )
+        _interrupt_undelivered_node_latency(db, agent, settings)
         audit_details: dict[str, Any] = {
             "command_id": command_id,
             "action": action,
@@ -7487,6 +8252,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     payload=payload,
                     user=user,
                     gpu_oc_intent=_gpu_oc_intent_marker(entry),
+                    automatic_oc_reapply=True,
                 )
             )
         Database.audit(
@@ -8656,6 +9422,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "user": {"username": row["username"], "role": row["role"]},
         }
 
+    @app.post("/api/auth/logout")
+    def logout(
+        authorization: str | None = Header(default=None),
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, str]:
+        token = _bearer(authorization)
+        with database.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            signed = verify_session_token(token, settings.secret_key)
+            if not signed or signed.get("uid") != user["id"]:
+                raise HTTPException(401, "Invalid or expired session")
+            inserted = db.execute(
+                """INSERT INTO controller_preferences (key, value, updated_by, updated_at)
+                   SELECT ?, ?, id, ? FROM users
+                   WHERE id=? AND is_active=1 AND session_version=?
+                   ON CONFLICT(key) DO NOTHING""",
+                (_revocation_key(token), str(int(signed["exp"])), utcnow(),
+                 user["id"], user["session_version"]),
+            )
+            if inserted.rowcount != 1:
+                raise HTTPException(401, "Invalid or expired session")
+            Database.audit(
+                db, actor=user["username"], action="session_revoked", target_type="session",
+                target_id=None, details={},
+            )
+        return {"status": "ok"}
+
     @app.get("/api/auth/me")
     def me(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
         return {"username": user["username"], "role": user["role"]}
@@ -8802,6 +9595,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         password_change_rate_limiter.record_success(ip, user["username"])
         return {"changed": True, "reauthenticate": True}
 
+    @app.get("/api/market/pearl/metrics")
+    async def pearl_metrics(user: dict[str, Any] = Depends(current_user)) -> JSONResponse:
+        headers = {"Cache-Control": "private, no-store"}
+        try:
+            metrics = await app.state.pearl_market.metrics()
+        except PearlUnavailable:
+            raise HTTPException(503, "PearlFortune 收益参数暂不可用", headers=headers) from None
+        return JSONResponse(metrics, headers=headers)
+
+    @app.get("/api/market/gate/spot")
+    async def gate_spot(
+        currency_pair: str = Query(default="PEARL_USDT", max_length=49, pattern=PAIR_PATTERN),
+        user: dict[str, Any] = Depends(current_user),
+    ) -> JSONResponse:
+        headers = {"Cache-Control": "private, no-store"}
+        try:
+            ticker = await app.state.gate_market.quote(currency_pair)
+        except UnknownPair:
+            raise HTTPException(404, "Gate 不支持该现货交易对", headers=headers) from None
+        except MarketUnavailable:
+            raise HTTPException(503, "Gate 现货行情暂不可用", headers=headers) from None
+        return JSONResponse(ticker, headers=headers)
+
     @app.get("/api/summary")
     def summary(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
         del user
@@ -8873,6 +9689,161 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         item["configuration_refresh"] = serialize_configuration_refresh(refresh)
         return item
 
+    @app.get("/api/agents/{agent_id}/controller-node")
+    def get_controller_node(
+        agent_id: str, user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        with database.connection() as db:
+            db.execute("BEGIN")
+            agent = db.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
+            if not agent:
+                raise HTTPException(404, "Agent not found")
+            return _node_view(db, agent, settings)
+
+    def _node_admin_target(
+        db: sqlite3.Connection, agent_id: str, user: dict[str, Any],
+    ) -> sqlite3.Row:
+        if not db.execute(
+            """SELECT 1 FROM users WHERE id=? AND role='admin'
+               AND is_active=1 AND session_version=?""", (user["id"], user["session_version"]),
+        ).fetchone():
+            raise HTTPException(403, "Insufficient role")
+        agent = db.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
+        if not agent:
+            raise HTTPException(404, "Agent not found")
+        return agent
+
+    @app.get("/api/agents/{agent_id}/controller-node/latency")
+    def get_node_latency(
+        agent_id: str, user: dict[str, Any] = Depends(require_role("admin")),
+    ) -> dict[str, Any]:
+        with database.connection() as db:
+            db.execute("BEGIN")
+            agent = _node_admin_target(db, agent_id, user)
+            state = _read_node_latency(db, agent, settings)
+            current = _current_node(agent)
+            if state and state["origin"] != current and (current or state["status"] == "succeeded"):
+                return _latency_view(None)
+            return _latency_view(state)
+
+    @app.post("/api/agents/{agent_id}/controller-node/latency")
+    def measure_node_latency(
+        agent_id: str, body: dict[str, Any], request: Request,
+        user: dict[str, Any] = Depends(require_role("admin")),
+    ) -> dict[str, Any]:
+        if body or request.query_params:
+            raise HTTPException(422, "检测目标由控制端统一配置，不接受自定义参数")
+        with database.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            agent = _node_admin_target(db, agent_id, user)
+            view = _node_view(db, agent, settings)
+            if not view["online"] or not _supports_node_latency(agent):
+                raise HTTPException(409, "需要在线的 Agent 0.8.68 或更高版本并上报节点延迟检测能力")
+            if view["current"] not in settings.controller_nodes:
+                raise HTTPException(409, "设备当前节点不在可检测列表中")
+            if view["switch"] and view["switch"]["status"] == "pending":
+                raise HTTPException(409, "该设备正在切换节点，请稍后再试")
+            previous = _read_node_latency(db, agent, settings)
+            if previous and previous["status"] == "pending":
+                raise HTTPException(409, "该设备已有节点延迟检测在进行")
+            now = datetime.now(timezone.utc)
+            if previous and previous["status"] == "succeeded":
+                started = _parse_time(previous["created_at"])
+                if started and now - started < _LATENCY_COOLDOWN:
+                    raise HTTPException(429, "检测过于频繁，请稍后再试",
+                                        headers={"Retry-After": str(math.ceil(
+                                            (_LATENCY_COOLDOWN - (now - started)).total_seconds()
+                                        ))})
+            expire_stale_agent_commands(db, agent_id=agent_id, now=utcnow())
+            if _node_busy(db, agent_id):
+                raise HTTPException(409, "设备有未完成的指令或更新，请稍后再试")
+            state = {
+                "id": secrets.token_hex(16), "identity": _node_identity(agent),
+                "origin": view["current"], "urls": list(settings.controller_nodes),
+                "created_at": now.isoformat(timespec="microseconds"),
+                "expires_at": (now + _LATENCY_TTL).isoformat(timespec="microseconds"),
+                "status": "pending",
+            }
+            _save_node_request(db, _NODE_LATENCY_KEY + agent_id, state, requested_by=user["id"])
+            Database.audit(db, actor=user["username"], action="controller_node_latency_requested",
+                           target_type="agent", target_id=agent_id, details={"count": len(state["urls"])})
+            return _latency_view(state)
+
+    @app.post("/api/agents/{agent_id}/controller-node")
+    def switch_controller_node(
+        agent_id: str, body: dict[str, Any],
+        user: dict[str, Any] = Depends(require_role("admin")),
+    ) -> dict[str, Any]:
+        try:
+            target = controller_node_origin(body.get("url"))
+        except ValueError:
+            raise HTTPException(422, "请选择有效的 HTTPS 节点") from None
+        if set(body) != {"url"} or target not in settings.controller_nodes:
+            raise HTTPException(422, "请选择控制端已配置的节点")
+        with database.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            agent = _node_admin_target(db, agent_id, user)
+            view = _node_view(db, agent, settings)
+            if not view["online"] or not _node_support(agent):
+                raise HTTPException(409, "设备离线或当前 Agent 不支持切换节点")
+            if view["current"] not in settings.controller_nodes or target == view["current"]:
+                raise HTTPException(409, "当前节点未配置或与目标节点相同")
+            if not _node_support(agent, view["current"], target):
+                raise HTTPException(409, "切换 IPv4 节点需要 Agent 0.8.67 或更高版本并上报 IPv4 切换能力")
+            if view["switch"] and view["switch"]["status"] == "pending":
+                raise HTTPException(409, "该设备正在切换节点，请稍后再试")
+            _require_no_node_latency(db, agent, settings)
+            expire_stale_agent_commands(db, agent_id=agent_id, now=utcnow())
+            if _node_busy(db, agent_id):
+                raise HTTPException(409, "设备有未完成的指令或更新，请稍后再试")
+            created = datetime.now(timezone.utc)
+            state = {
+                "id": secrets.token_hex(16), "identity": _node_identity(agent),
+                "from_url": view["current"], "url": target, "proof": secrets.token_hex(32),
+                "created_at": created.isoformat(timespec="microseconds"),
+                "expires_at": (created + timedelta(seconds=120)).isoformat(timespec="microseconds"),
+                "status": "pending", "reason": None,
+            }
+            previous = _read_node_switch(db, agent, settings)
+            if previous and previous["status"] == "succeeded" and previous["url"] == view["current"]:
+                state["predecessor"] = {"id": previous["id"], "from_url": previous["from_url"]}
+            _save_node_request(db, _NODE_SWITCH_KEY + agent_id, state, requested_by=user["id"])
+            Database.audit(db, actor=user["username"], action="controller_node_switch_requested",
+                           target_type="agent", target_id=agent_id,
+                           details={"from_url": view["current"], "url": target})
+            return _node_view(db, agent, settings)
+
+    @app.get("/api/agent/controller-node/probe/{switch_id}")
+    def probe_controller_node(switch_id: str, request: Request) -> dict[str, str]:
+        origin = _node_request_origin(request)
+        missing = HTTPException(404, "Probe unavailable")
+        if origin not in settings.controller_nodes or not re.fullmatch(r"[0-9a-f]{32}", switch_id):
+            raise missing
+        with database.connection() as db:
+            # Reject unknown IDs before acquiring a writer lock. Recheck the
+            # request, origin and credential binding inside that lock.
+            row = db.execute(
+                """SELECT key FROM controller_preferences WHERE key GLOB ?
+                   AND CASE WHEN json_valid(value) THEN json_extract(value,'$.id') END=?""",
+                (_NODE_SWITCH_KEY + "*", switch_id),
+            ).fetchone()
+            if not row:
+                raise missing
+            db.execute("BEGIN IMMEDIATE")
+            agent_id = row["key"].removeprefix(_NODE_SWITCH_KEY)
+            agent = db.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
+            if not agent or agent["disabled_at"]:
+                raise missing
+            state = _read_node_switch(db, agent, settings)
+            if (not state or state["id"] != switch_id or state["status"] != "pending"
+                    or not _node_support(agent, state["from_url"], state["url"])
+                    or origin != state["url"] or not state.get("delivered_at")
+                    or state.get("probed_at") or _node_busy(db, agent_id)):
+                raise missing
+            state["probed_at"] = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            _save_node_request(db, _NODE_SWITCH_KEY + agent_id, state)
+            return {"id": switch_id, "proof": state["proof"]}
+
     @app.patch("/api/agents/{agent_id}")
     def update_agent(
         agent_id: str,
@@ -8911,6 +9882,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             disabling_now = body.disabled is True and not existing["disabled_at"]
             abandoned_commands: list[dict[str, str]] = []
             if disabling_now:
+                _clear_node_requests(db, agent_id)
                 abandoned_commands = _abandon_agent_commands(
                     db,
                     agent_id=agent_id,
@@ -9122,6 +10094,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                    WHERE agent_id=?""",
                 (agent_id,),
             ).fetchone()["count"]
+            _clear_node_requests(db, agent_id)
             db.execute("DELETE FROM agents WHERE id=?", (agent_id,))
             Database.audit(
                 db,
@@ -9917,6 +10890,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             inherited_agent_id,
                         ),
                     )
+                    _clear_node_requests(db, inherited_agent_id)
                     claimed = db.execute(
                         """UPDATE agent_replacement_tokens
                            SET used_at=?, request_id=?, replacement_secret_hash=?
@@ -10083,6 +11057,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # metrics key bypass the state/shape checks below.
         normalized_metrics.pop("hashrate_samples", None)
         normalized_metrics.pop("mining_state", None)
+        for reserved in ("controller_node_result", "node_switch", "node_switch_ack",
+                         "controller_node_latency_result", "node_latency", "node_latency_ack"):
+            normalized_metrics.pop(reserved, None)
         mining_inventory = body.inventory
         if not isinstance(mining_inventory.get("mining_status"), dict) and isinstance(
             body.metrics.get("mining_status"), dict
@@ -10143,7 +11120,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _validate_json_payload(normalized_metrics, "metrics")
         _validate_json_payload(body.capabilities, "capabilities", max_bytes=8_192)
         metrics_json = json.dumps(normalized_metrics, separators=(",", ":"), ensure_ascii=False)
-        inventory_json = json.dumps(body.inventory, separators=(",", ":"), ensure_ascii=False)
+        # Atomically store the ingress with the accepted last_seen. The
+        # guarded UPDATE below also rejects stale and superseded identities.
+        stamped_inventory = dict(body.inventory)
+        stamped_inventory.pop(_HEARTBEAT_NODE, None)
+        switch_result = stamped_inventory.pop("controller_node_result", None)
+        latency_result = stamped_inventory.pop("controller_node_latency_result", None)
+        stamped_inventory.pop("node_switch", None)
+        stamped_inventory.pop("node_switch_ack", None)
+        stamped_inventory.pop("node_latency", None)
+        stamped_inventory.pop("node_latency_ack", None)
+        # The Agent sampler can send sys.platform before its first inventory
+        # snapshot. Preserve just the previous OS description for this host.
+        # Runtime counter status may accompany even an empty sample.
+        os_family = body.os_family.lower()
+        minimal_platform = (
+            body.platform == {"linux": "linux", "windows": "win32", "darwin": "darwin"}.get(os_family)
+            and not body.metrics and not body.ip_addresses and not body.local_ip_addresses
+            and not body.public_ip_addresses and stamped_inventory.keys() <= {"workload_counter_status"}
+        )
+        origin = _node_request_origin(request)
+        authority = request.headers.get("host")
+        if len(request.headers.getlist("host")) == 1 and _node_host(authority):
+            stamped_inventory[_HEARTBEAT_NODE] = {
+                "received_at": now, "authority": authority, "https": origin is not None,
+            }
+        inventory_json = json.dumps(stamped_inventory, separators=(",", ":"), ensure_ascii=False)
         capabilities_json = json.dumps(body.capabilities, separators=(",", ":"))
         local_ip_addresses, reported_public_ips = _reported_network_addresses(body)
         remote_ip = _canonical_ip(request.client.host) if request.client else None
@@ -10154,7 +11156,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         local_ip_addresses_json = json.dumps(local_ip_addresses, separators=(",", ":"))
         with database.connection() as db:
             accepted = db.execute(
-                """UPDATE agents SET hostname=?, os_family=?, platform=?, agent_version=?,
+                """UPDATE agents SET hostname=?, os_family=?,
+                   platform=CASE WHEN ? AND lower(os_family)=? AND hostname=?
+                                     AND lower(platform) NOT IN ('', 'unknown', 'linux', 'win32', 'darwin')
+                                 THEN platform ELSE ? END,
+                   agent_version=?,
                    inventory_json=?, metrics_json=?, capabilities_json=?, last_ip=?,
                    public_ip=COALESCE(?, public_ip), local_ip_addresses_json=?,
                    last_seen=? WHERE id=? AND secret_hash=?
@@ -10162,7 +11168,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                      AND (last_seen IS NULL OR last_seen < ?)""",
                 (
                     body.hostname,
-                    body.os_family.lower(),
+                    os_family,
+                    minimal_platform,
+                    os_family,
+                    body.hostname,
                     body.platform,
                     body.agent_version,
                     inventory_json,
@@ -10519,8 +11528,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             reject_incompatible_queued_flight_sheet_commands(
                 db, agent_id=agent["id"], heartbeat=body, now=now,
             )
-            reject_unsupported_queued_restarts(
-                db, now=now, agent={
+            restart_ready = prepare_queued_restarts(
+                db, now=now, heartbeat=body, agent={
                     "id": agent["id"], "os_family": body.os_family,
                     "capabilities_json": capabilities_json,
                     "inventory_json": inventory_json, "metrics_json": metrics_json,
@@ -10530,6 +11539,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 f"""SELECT id, action, payload_json, created_at, expires_at FROM commands
                    WHERE agent_id=? AND status IN ('queued','dispatched','running')
                      AND action NOT IN (?, ?) AND expires_at >= ?
+                     AND (? OR action!='restart_mining' OR status!='queued')
                      AND NOT EXISTS (
                          SELECT 1 FROM agent_update_jobs j
                          WHERE j.command_id=commands.id AND j.status='activating'
@@ -10563,7 +11573,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                      END,
                      created_at, rowid
                    LIMIT ?""",
-                (agent["id"], *_RETIRED_WORKSPACE_ACTIONS, now, now, settings.command_batch_size),
+                (agent["id"], *_RETIRED_WORKSPACE_ACTIONS, now, restart_ready, now, settings.command_batch_size),
             ).fetchall()
             current_dispatch_agent = db.execute(
                 "SELECT * FROM agents WHERE id=?", (agent["id"],)
@@ -10614,7 +11624,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # unnecessary third heartbeat.  The last_seen predicate prevents an
         # older request from dispatching after a newer heartbeat won the CAS.
         remaining = max(0, settings.command_batch_size - len(commands))
-        if remaining:
+        node_reply = {}
+        if remaining or (
+            (switch_result is not None or latency_result is not None) and origin in settings.controller_nodes
+        ):
             with database.connection() as db:
                 db.execute("BEGIN IMMEDIATE")
                 reconciled_commands = db.execute(
@@ -10661,7 +11674,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         (now, *reconciled_ids),
                     )
                     commands = [*commands, *reconciled_commands]
+                if (origin and origin in settings.controller_nodes and current_dispatch_agent
+                        and current_dispatch_agent["last_seen"] == now
+                        and not current_dispatch_agent["disabled_at"]
+                        and current_dispatch_agent["secret_hash"] == agent["secret_hash"]):
+                    node_reply = _node_heartbeat_reply(
+                        db, current_dispatch_agent, settings, origin=origin,
+                        result=switch_result, has_commands=bool(commands),
+                    )
+                    node_reply.update(_node_latency_reply(
+                        db, current_dispatch_agent, settings, origin=origin,
+                        result=latency_result, has_commands=bool(commands or node_reply),
+                    ))
         return {
+            **node_reply,
             "workload_counter_acks": workload_counter_acks,
             "server_time": now,
             "heartbeat_interval": 10,
@@ -11990,6 +13016,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(404, "Agent not found")
         if agent["disabled_at"]:
             raise HTTPException(409, "Agent is disabled")
+        _require_no_node_switch(db, agent, settings)
+        _require_no_node_latency(db, agent, settings)
         serialized_agent = _serialize_agent(agent, settings)
         if serialized_agent["status"] != "online":
             raise HTTPException(409, "Agent update requires an online device")
@@ -12265,6 +13293,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "Agent release upload content type does not match its platform archive",
             )
         maximum = max(1, settings.max_agent_release_bytes)
+        declared_size = None
         content_length = request.headers.get("content-length")
         if content_length:
             try:
@@ -12280,25 +13309,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         storage_root.mkdir(parents=True, exist_ok=True)
         release_id = str(uuid.uuid4())
         staging_path = storage_root / f".{release_id}.uploading"
-        digest = hashlib.sha256()
-        file_size = 0
-        stream = staging_path.open("xb")
         try:
-            with stream:
-                async for chunk in request.stream():
-                    if not chunk:
-                        continue
-                    file_size += len(chunk)
-                    if file_size > maximum:
-                        raise HTTPException(
-                            413, "Agent release exceeds the upload limit"
-                        )
-                    digest.update(chunk)
-                    stream.write(chunk)
-                stream.flush()
-                os.fsync(stream.fileno())
-            if file_size == 0:
-                raise HTTPException(422, "Agent release is empty")
+            file_size, checksum = await _receive_package(
+                request, staging_path, maximum, declared_size, "Agent release"
+            )
             validator = (
                 _validate_windows_portable_zip
                 if normalized_platform == "windows"
@@ -12335,7 +13349,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 safe_file_name,
                                 storage_key,
                                 file_size,
-                                digest.hexdigest(),
+                                checksum,
                                 AGENT_UPDATE_CAPABILITY,
                                 notes.strip(),
                                 user["id"],
@@ -12377,7 +13391,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "architecture": normalized_architecture,
                 "file_name": safe_file_name,
                 "size": file_size,
-                "sha256": digest.hexdigest(),
+                "sha256": checksum,
                 "update_protocol": AGENT_UPDATE_CAPABILITY,
                 "deployable": True,
                 "notes": notes.strip(),
@@ -12618,13 +13632,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             or not isinstance(package["file_size"], int) or package["file_size"] <= 0
         ):
             raise HTTPException(error_status, "Selected Seine test package hosted metadata is invalid")
-        root = (settings.data_dir / "miner-packages").resolve()
+        root = _miner_root(settings)
         raw = root / storage_key
         if any(part.is_symlink() for part in (raw, *raw.parents) if part != root and root in part.parents):
             raise HTTPException(error_status, "Selected Seine test package storage must not use links")
         storage = _package_storage_path(settings, storage_key)
         try:
-            if not storage.is_file() or storage.stat().st_size != package["file_size"]:
+            if not storage.is_file():
+                raise HTTPException(error_status, "Selected Seine test package file is unavailable，请管理员在矿工软件库中补回原包")
+            if storage.stat().st_size != package["file_size"]:
                 raise HTTPException(error_status, "Selected Seine test package file is unavailable or its size changed")
             if verify_bytes:
                 digest = hashlib.sha256()
@@ -12642,7 +13658,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/miner-packages/limits")
     def miner_package_limits(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
         del user
-        storage_root = (settings.data_dir / "miner-packages").resolve()
+        storage_root = _miner_root(settings)
         try:
             free = shutil.disk_usage(storage_root if storage_root.exists() else settings.data_dir).free
         except OSError:
@@ -12674,6 +13690,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return [
             {
                 **(_serialize_miner_package(row) or {}),
+                "storage_missing": _miner_missing(settings, row),
                 **({"available": seine_availability[row["id"]]} if row["id"] in seine_availability else {}),
                 "created_by": row["created_by_name"],
                 "created_at": row["created_at"],
@@ -12954,73 +13971,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         managed_channel: str = "stable",
     ) -> dict[str, Any]:
         storage_key = f"{package_id}/{filename}"
-        destination = _package_storage_path(settings, storage_key)
-        destination.parent.mkdir(parents=True, exist_ok=False)
-        try:
-            staging_path.replace(destination)
-            now = utcnow()
-            download_url = f"/api/agent/miner-packages/{package_id}/download"
-            with database.connection() as db:
-                db.execute(
-                    """INSERT INTO miner_packages
-                       (id, name, version, download_url, sha256, archive_type, note,
-                        source_type, storage_key, original_filename, file_size,
-                        managed_miner_type, managed_os_family,
-                        managed_variant, managed_channel,
-                        created_by, created_at, updated_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        package_id,
-                        name.strip(),
-                        version,
-                        download_url,
-                        sha256,
-                        archive_type,
-                        note.strip(),
-                        "uploaded",
-                        storage_key,
-                        filename,
-                        file_size,
-                        managed_miner_type,
-                        managed_os_family,
-                        managed_variant,
-                        managed_channel,
-                        user["id"],
-                        now,
-                        now,
-                    ),
-                )
-                if registration_complete is not None:
-                    registration_complete(db, package_id)
-                details: dict[str, Any] = {
-                    "name": name.strip(),
-                    "version": version,
-                    "sha256": sha256,
-                    "archive_type": archive_type,
-                    "file_size": file_size,
-                    "source_type": "uploaded",
-                }
-                if imported_from_host:
-                    details["imported_from_host"] = imported_from_host
-                if managed_miner_type:
-                    details["managed_miner_type"] = managed_miner_type
-                    details["managed_os_family"] = managed_os_family
-                    details["managed_variant"] = managed_variant
-                    details["managed_channel"] = managed_channel
-                Database.audit(
-                    db,
-                    actor=user["username"],
-                    action="miner_package_created",
-                    target_type="miner_package",
-                    target_id=package_id,
-                    details=details,
-                )
-        except Exception:
-            staging_path.unlink(missing_ok=True)
-            destination.unlink(missing_ok=True)
-            with suppress(OSError):
-                destination.parent.rmdir()
-            raise
+        now = utcnow()
+        download_url = f"/api/agent/miner-packages/{package_id}/download"
+        with _publish_miner_payload(
+            database, settings, staging_path, package_id, filename, file_size, sha256,
+        ) as db:
+            db.execute(
+                """INSERT INTO miner_packages
+                   (id, name, version, download_url, sha256, archive_type, note,
+                    source_type, storage_key, original_filename, file_size,
+                    managed_miner_type, managed_os_family,
+                    managed_variant, managed_channel,
+                    created_by, created_at, updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    package_id,
+                    name.strip(),
+                    version,
+                    download_url,
+                    sha256,
+                    archive_type,
+                    note.strip(),
+                    "uploaded",
+                    storage_key,
+                    filename,
+                    file_size,
+                    managed_miner_type,
+                    managed_os_family,
+                    managed_variant,
+                    managed_channel,
+                    user["id"],
+                    now,
+                    now,
+                ),
+            )
+            if registration_complete is not None:
+                registration_complete(db, package_id)
+            details: dict[str, Any] = {
+                "name": name.strip(),
+                "version": version,
+                "sha256": sha256,
+                "archive_type": archive_type,
+                "file_size": file_size,
+                "source_type": "uploaded",
+            }
+            if imported_from_host:
+                details["imported_from_host"] = imported_from_host
+            if managed_miner_type:
+                details["managed_miner_type"] = managed_miner_type
+                details["managed_os_family"] = managed_os_family
+                details["managed_variant"] = managed_variant
+                details["managed_channel"] = managed_channel
+            Database.audit(
+                db,
+                actor=user["username"],
+                action="miner_package_created",
+                target_type="miner_package",
+                target_id=package_id,
+                details=details,
+            )
         return {
             "id": package_id,
             "name": name.strip(),
@@ -13093,22 +14102,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         for candidate in valid_rows[MANAGED_MINER_CACHE_VERSIONS:]:
             package_id = candidate["id"]
             version = candidate["version"]
-            storage_key = _optional_row_value(candidate, "storage_key")
-            stored_path = (
-                _package_storage_path(settings, storage_key) if storage_key else None
-            )
-            tombstone = (
-                stored_path.with_name(f".{stored_path.name}.deleting-{uuid.uuid4().hex}")
-                if stored_path is not None
-                else None
-            )
-            moved = False
-            deleted_committed = False
             try:
-                with database.connection() as db:
-                    db.execute("BEGIN IMMEDIATE")
+                with _miner_removal(database, settings, user["id"]) as (db, isolate):
                     current = db.execute(
-                        """SELECT id FROM miner_packages
+                        """SELECT * FROM miner_packages
                            WHERE id=? AND managed_miner_type=? AND managed_os_family=?""",
                         (package_id, miner_type, os_family),
                     ).fetchone()
@@ -13134,9 +14131,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         for command in commands
                     ):
                         continue
-                    if stored_path is not None and stored_path.is_file():
-                        stored_path.replace(tombstone)
-                        moved = True
+                    if (current["storage_key"] != candidate["storage_key"]
+                            or current["sha256"] != candidate["sha256"]):
+                        continue
+                    retirement = isolate(current)
                     db.execute(
                         """DELETE FROM miner_packages
                            WHERE id=? AND managed_miner_type=? AND managed_os_family=?""",
@@ -13155,21 +14153,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             "variant": variant,
                         },
                     )
-                deleted_committed = True
-                if moved and tombstone is not None:
-                    tombstone.unlink(missing_ok=True)
-                if stored_path is not None:
-                    with suppress(OSError):
-                        stored_path.parent.rmdir()
+                if retirement:
+                    _finish_miner_retirement(database, settings, retirement)
             except Exception:
-                if (
-                    moved
-                    and not deleted_committed
-                    and tombstone is not None
-                    and tombstone.exists()
-                ):
-                    with suppress(OSError):
-                        tombstone.replace(stored_path)
                 LOGGER.warning(
                     "Could not prune managed miner cache entry %s",
                     package_id,
@@ -13252,8 +14238,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ):
                     raise HTTPException(
                         409,
-                        "Cached official miner package does not match its approved "
-                        "SHA-256; delete the cache entry and apply again",
+                        "存储记录与官方矿工包的 SHA-256 不一致，请核实版本与来源后再操作。",
                     )
                 storage_key = _optional_row_value(existing, "storage_key")
                 if storage_key and _package_storage_path(settings, storage_key).is_file():
@@ -13266,8 +14251,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     return existing
                 raise HTTPException(
                     409,
-                    "Managed miner metadata exists but its cached archive is missing; "
-                    "delete that package record and apply again",
+                    "已登记的矿工原包缺失，请管理员在矿工软件库中补回原包后重试。",
                 )
 
             try:
@@ -13314,35 +14298,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     return local_test
                 raise HTTPException(
                     409,
-                    "Categorized test miner metadata exists but its cached archive is "
-                    "missing; delete that package record and register it again",
+                    "已登记的测试原包缺失，请管理员在矿工软件库中补回原包后重试。",
                 )
             if asset.download_url is None:
                 raise HTTPException(
                     409,
                     "This managed miner version has no downloadable official package",
                 )
-            storage_root = (settings.data_dir / "miner-packages").resolve()
+            storage_root = _miner_root(settings)
             storage_root.mkdir(parents=True, exist_ok=True)
-            staging_path = storage_root / f".{asset.package_id}.importing"
-            staging_path.unlink(missing_ok=True)
+            staging_path = storage_root / f".{asset.package_id}.{uuid.uuid4().hex}.importing"
             try:
-                file_size, digest = _download_https_package(
-                    asset.download_url,
-                    staging_path,
-                    max_bytes=max(1, settings.max_miner_package_bytes),
-                    timeout_seconds=max(
-                        1, settings.miner_package_import_timeout_seconds
-                    ),
-                    redirect_hosts=frozenset(
-                        {
-                            "github.com",
-                            "release-assets.githubusercontent.com",
-                            "objects.githubusercontent.com",
-                        }
-                    ),
-                    max_redirects=3,
-                )
+                with _package_budget(storage_root) as reserve:
+                    file_size, digest = _download_https_package(
+                        asset.download_url,
+                        staging_path,
+                        max_bytes=max(1, settings.max_miner_package_bytes),
+                        timeout_seconds=max(
+                            1, settings.miner_package_import_timeout_seconds
+                        ),
+                        redirect_hosts=frozenset(
+                            {
+                                "github.com",
+                                "release-assets.githubusercontent.com",
+                                "objects.githubusercontent.com",
+                            }
+                        ),
+                        max_redirects=3,
+                        storage_check=reserve,
+                    )
                 if asset.expected_sha256 is not None and not secrets.compare_digest(
                     digest, asset.expected_sha256
                 ):
@@ -13436,7 +14420,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if declared_size > maximum:
                 raise HTTPException(413, "miner package exceeds the upload limit")
 
-        storage_root = (settings.data_dir / "miner-packages").resolve()
+        storage_root = _miner_root(settings)
         storage_root.mkdir(parents=True, exist_ok=True)
         package_id = (
             managed_test_package_id(
@@ -13463,21 +14447,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # leave ``.<package_id>.uploading`` behind and permanently block every
         # retry, while concurrent requests would race for the same file.
         staging_path = storage_root / f".{package_id}.{uuid.uuid4().hex}.uploading"
-        digest = hashlib.sha256()
-        file_size = 0
         try:
-            with staging_path.open("xb") as stream:
-                async for chunk in request.stream():
-                    if not chunk:
-                        continue
-                    file_size += len(chunk)
-                    if file_size > maximum:
-                        raise HTTPException(413, "miner package exceeds the upload limit")
-                    digest.update(chunk)
-                    stream.write(chunk)
-            if file_size == 0:
-                raise HTTPException(422, "miner package is empty")
-            uploaded_sha256 = digest.hexdigest()
+            file_size, uploaded_sha256 = await _receive_package(
+                request, staging_path, maximum, declared_size, "miner package"
+            )
             return await asyncio.to_thread(
                 finalize_hosted_miner_package,
                 package_id=package_id,
@@ -13515,6 +14488,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             staging_path.unlink(missing_ok=True)
 
+    @app.post("/api/miner-packages/{package_id}/repair")
+    async def repair_miner_package(
+        package_id: str, request: Request, user: dict[str, Any] = Depends(require_role("admin")),
+    ) -> dict[str, Any]:
+        """Restore missing bytes by their original digest without replacing a flight sheet reference."""
+        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/octet-stream":
+            raise HTTPException(415, "请上传原始软件包文件")
+        with database.connection() as db:
+            row = db.execute("SELECT * FROM miner_packages WHERE id=?", (package_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "矿工包记录不存在")
+        if not _miner_missing(settings, row):
+            raise HTTPException(409, "仅可补回缺失的本地包，不能覆盖已有文件或外部链接")
+        size, checksum = row["file_size"], row["sha256"]
+        if (type(size) is not int or size <= 0 or not isinstance(checksum, str)
+                or not re.fullmatch("[a-f0-9]{64}", checksum)):
+            raise HTTPException(409, "缺少可信的原始文件大小或 SHA-256")
+        if size > settings.max_miner_package_bytes:
+            raise HTTPException(413, "原包超出当前上传上限")
+        if request.headers.get("content-length") is not None and int(request.headers["content-length"]) != size:
+            raise HTTPException(422, "补回的文件大小必须与登记原包一致")
+        folder = _miner_root(settings)
+        folder.mkdir(exist_ok=True)
+        staging = folder / f".{uuid.uuid4().hex}.repairing"
+        try:
+            actual_size, actual_hash = await _receive_package(request, staging, size, size, "miner package")
+            if actual_size != size or not secrets.compare_digest(actual_hash, checksum):
+                raise HTTPException(422, "补回的文件与原包 SHA-256 不一致")
+            def commit_repair() -> None:
+                with _publish_miner_payload(
+                    database, settings, staging, package_id, row["original_filename"], size, checksum, repair=row,
+                ) as db:
+                    Database.audit(db, actor=user["username"], action="miner_package_repaired",
+                                   target_type="miner_package", target_id=package_id,
+                                   details={"file_size": size, "sha256": checksum})
+            await asyncio.to_thread(commit_repair)
+        finally:
+            staging.unlink(missing_ok=True)
+        return {"status": "repaired", "id": package_id, "file_size": size, "sha256": checksum}
+
     @app.post("/api/miner-packages/import", status_code=201)
     def import_miner_package(
         body: MinerPackageImport,
@@ -13545,7 +14558,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             reject_managed_test_catalog_collision(managed_miner_type, body.version)
             name = MANAGED_MINER_DISPLAY_NAMES[managed_miner_type]
 
-        storage_root = (settings.data_dir / "miner-packages").resolve()
+        storage_root = _miner_root(settings)
         storage_root.mkdir(parents=True, exist_ok=True)
         package_id = (
             managed_test_package_id(
@@ -13577,12 +14590,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             candidate, body.archive_type, require_matching_extension=False
         )
         try:
-            file_size, sha256 = _download_https_package(
-                body.download_url,
-                staging_path,
-                max_bytes=settings.max_miner_package_bytes,
-                timeout_seconds=max(1, settings.miner_package_import_timeout_seconds),
-            )
+            with _package_budget(storage_root) as reserve:
+                file_size, sha256 = _download_https_package(
+                    body.download_url,
+                    staging_path,
+                    max_bytes=settings.max_miner_package_bytes,
+                    timeout_seconds=max(1, settings.miner_package_import_timeout_seconds),
+                    storage_check=reserve,
+                )
             return finalize_hosted_miner_package(
                 package_id=package_id,
                 staging_path=staging_path,
@@ -13696,9 +14711,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         package_id: str,
         user: dict[str, Any] = Depends(require_role("admin")),
     ) -> dict[str, str]:
-        storage_key: str | None = None
-        with database.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with _miner_removal(database, settings, user["id"]) as (db, isolate):
             package = db.execute(
                 "SELECT * FROM miner_packages WHERE id=?", (package_id,)
             ).fetchone()
@@ -13744,7 +14757,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     409,
                     "Miner package is used by an unfinished command",
                 )
-            storage_key = package["storage_key"]
+            retirement = isolate(package)
             try:
                 db.execute("DELETE FROM miner_packages WHERE id=?", (package_id,))
             except sqlite3.IntegrityError as exc:
@@ -13757,15 +14770,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 target_id=package_id,
                 details={"name": package["name"], "version": package["version"]},
             )
-        if storage_key:
-            stored_path = _package_storage_path(settings, storage_key)
-            try:
-                stored_path.unlink(missing_ok=True)
-                stored_path.parent.rmdir()
-            except OSError:
-                LOGGER.warning(
-                    "Could not remove stored miner package %s", package_id, exc_info=True
-                )
+        if retirement and not _finish_miner_retirement(database, settings, retirement):
+            with suppress(sqlite3.Error), database.connection() as db:
+                Database.audit(db, actor=user["username"], action="miner_package_cleanup_pending",
+                               target_type="miner_package", target_id=package_id, details={})
+            return {"status": "cleanup_pending",
+                    "detail": "矿工包已从列表移除，磁盘文件尚未清理，系统将自动重试。"}
         return {"status": "deleted"}
     @app.get("/api/flight-sheets")
     def list_flight_sheets(
@@ -16157,6 +17167,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(404, "Agent not found")
             if agent["disabled_at"]:
                 raise HTTPException(409, "Agent is disabled")
+            _require_no_node_switch(db, agent, settings)
             if body.action == "restart_mining":
                 require_supported_mining_restart(db, agent)
             if body.action in MINING_CONTROL_ACTIONS:
@@ -16534,23 +17545,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         reason="mining_stop_requested",
                     )
             if live:
-                cleanup_before = (
-                    datetime.now(timezone.utc)
-                    - timedelta(minutes=LIVE_LOG_TRANSIENT_RETENTION_MINUTES)
-                ).isoformat(timespec="seconds")
-                db.execute(
-                    """DELETE FROM commands
-                       WHERE is_transient=1
-                         AND status IN ('succeeded','failed','cancelled','expired')
-                         AND finished_at < ?""",
-                    (cleanup_before,),
+                database.prune_transient_logs(
+                    db, now=created_at, retention_minutes=LIVE_LOG_TRANSIENT_RETENTION_MINUTES,
                 )
                 db.execute(
                     """UPDATE commands SET status='expired', finished_at=?
-                       WHERE is_transient=1
+                       WHERE is_transient=1 AND agent_id=? AND created_by=?
                          AND status IN ('queued','dispatched','running')
                          AND expires_at <= ?""",
-                    (created_at, created_at),
+                    (created_at, agent_id, user["id"], created_at),
                 )
                 unfinished_live = db.execute(
                     """SELECT id FROM commands
@@ -16601,6 +17604,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     int(live),
                 ),
             )
+            _interrupt_undelivered_node_latency(db, agent, settings)
             if not live:
                 Database.audit(
                     db,
@@ -17126,19 +18130,53 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         return {"status": "deleted"}
 
-    static_dir = Path(__file__).parent / "static"
+    # Fixed filenames avoid a directory mount, file discovery and arbitrary
+    # path handling. No cache, conditional, or range handling precedes auth.
+    def asset_handler(filename: str) -> Callable[[], FileResponse]:
+        def serve() -> FileResponse:
+            return FileResponse(asset_path(filename))
+        return serve
 
-    @app.get("/", include_in_schema=False)
-    def index() -> FileResponse:
-        return FileResponse(
-            static_dir / "index.html",
-            headers={
-                "Cache-Control": "private, no-store, max-age=0",
-                "Pragma": "no-cache",
-            },
+    private_access = [Depends(current_user)]
+    for filename in (
+        "login.html", "login.js", "login.css", "favicon.svg",
+        "index.html", "theme-init.js", "styles.css", "pci-identity-data.js", "app.js",
+    ):
+        public = filename in {"login.html", "login.js", "login.css", "favicon.svg"}
+        app.add_api_route(
+            "/" if filename == "login.html" else "/static/" + filename,
+            asset_handler(filename), methods=["GET", "HEAD"], include_in_schema=False,
+            name="asset:" + filename, dependencies=[] if public else private_access,
         )
 
-    app.mount("/static", StaticFiles(directory=static_dir), name="static")
+    @app.api_route("/openapi.json", methods=["GET", "HEAD"], include_in_schema=False,
+                   dependencies=private_access)
+    def api_schema() -> JSONResponse:
+        return JSONResponse(app.openapi())
+
+    @app.api_route("/api/docs", methods=["GET", "HEAD"], include_in_schema=False,
+                   dependencies=private_access)
+    def api_docs() -> HTMLResponse:
+        # No third-party scripts or unauthenticated schema fetches. The same
+        # authenticated request supplies the entire read-only reference.
+        rows = []
+        for path, operations in sorted(app.openapi()["paths"].items()):
+            for method, operation in operations.items():
+                if method not in {"get", "put", "post", "delete", "patch", "options", "head", "trace"}:
+                    continue
+                rows.append(
+                    f"<tr><td>{method.upper()}</td><td><code>{html.escape(path)}</code></td>"
+                    f"<td>{html.escape(operation.get('summary', ''))}</td></tr>"
+                )
+        return HTMLResponse(
+            '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>RigPilot API</title><h1>RigPilot API</h1>'
+            '<p>完整接口定义可通过带有当前会话凭证的请求获取 <code>/openapi.json</code>。</p>'
+            '<table><thead><tr><th>方法</th><th>路径</th><th>说明</th></tr></thead><tbody>'
+            + "".join(rows) + "</tbody></table></html>"
+        )
+
     return app
 
 

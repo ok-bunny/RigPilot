@@ -16,14 +16,19 @@ Recommended system installation
    the matching code at the hidden prompt. A saved identity is reused without
    a registration choice.
 
+Use your own HTTPS controller URL. The public source includes no addresses.
+If your administrator configured trusted origins at build time, enter auto or
+leave the address blank at the prompt to select the fastest verified address.
+The installer checks those addresses without the code. It keeps the selected
+address for recovery. Only the initial selection compares response times.
+
 The controller must already support the current enrollment recovery protocol.
 An already-enrolled device keeps its identity and does not need to enroll again.
 For unattended first installation without config.json, supply exactly one of
 RIGPILOT_ENROLLMENT_TOKEN or RIGPILOT_REPLACEMENT_TOKEN in the protected Agent
 process environment, together with nonempty RIGPILOT_CONTROLLER_URL and
-RIGPILOT_DEVICE_NAME. The installer requires an explicit HTTPS Controller URL
-and visible name in this path; it will not choose the production default or
-wait for a prompt. An existing config.json is reused. Never place either code
+RIGPILOT_DEVICE_NAME. Only a build with trusted origins can use auto or omit
+the URL. An existing config.json is reused. Never place either code
 in command arguments, shell history, config.json, or logs.
 
 If registration is interrupted or its result cannot be saved, keep the same
@@ -93,6 +98,7 @@ the separate protected system installation paths described above.
 Unattended first contact requires exactly one of RIGPILOT_ENROLLMENT_TOKEN or
 RIGPILOT_REPLACEMENT_TOKEN. When configuration is absent, also provide an
 explicit HTTPS RIGPILOT_CONTROLLER_URL and visible RIGPILOT_DEVICE_NAME.
+A build with trusted origins can use auto or omit the URL as described above.
 Codes reach only the selected Agent --once request, not configuration helpers
 or the continuing foreground Agent. Do not put them in shell history or argv.
 

@@ -2,6 +2,8 @@
 
 `smoke-controller-release.py` 是可复用组合入口，`smoke-controller-target.py`
 保留已验收的账户、安装向导、旧数据库升级、未知矿工拒绝和静态资源 HTTP 场景。
+匿名访问只加载独立登录页及其资源。HTTP 验收会检查脚本安全策略、登录前与会话失效后的后台资源访问限制、
+退出单个会话后的持久性，以及已登录资源的缓存限制。
 当前修复场景另验证 workload snapshot 的完整 ACK、重复/冲突/退休 epoch、
 以及 disable/enable、继承/激活和删除后的身份一致性（0.8.48 起远程会话场景移除，
 身份守卫改由 agent_identity_lifecycle 场景承载）。并发 HTTP 检查不宣称复现了确定的线程交错；该部分由源码定向回归验证。

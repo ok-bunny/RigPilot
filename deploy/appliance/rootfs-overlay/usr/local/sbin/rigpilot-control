@@ -308,6 +308,8 @@ case "${1:-}" in
     enrollment)
         cat <<'EOF'
 在你自己的 RigPilot 控制端生成一次性设备注册码。
+首次注册或继承使用管理员在 /etc/rigpilotos-controller.env 中配置的 HTTPS 地址。
+配置了多个地址时，系统选择响应最快的可用地址。中断后保留原文件重试。
 开机后可直接运行：sudo rigpilot-control enroll
 如 U 盘根目录已有 rigpilot-enroll.json 或 rigpilot-replace.json，运行：
 sudo rigpilot-control enroll-media

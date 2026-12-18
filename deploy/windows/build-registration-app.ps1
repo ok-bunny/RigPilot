@@ -35,7 +35,19 @@ try {
     & (Join-Path $Src 'Build-FirstContact.ps1') -Package $Zip -OutputPath $FirstContact
     if (-not (Test-Path -LiteralPath $FirstContact -PathType Leaf)) { throw 'Missing registration adapter.' }
 
-    # The user supplies their own controller URL at enrollment.
+    # Keep the entry point's default identical to the verified delivery it installs.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $Archive = [IO.Compression.ZipFile]::OpenRead($Zip)
+    try {
+        $Item = $Archive.GetEntry('RigPilotAgent-Portable/portable-agent.ps1')
+        $Reader = New-Object IO.StreamReader($Item.Open())
+        try { $Launcher = $Reader.ReadToEnd() } finally { $Reader.Dispose() }
+    } finally { $Archive.Dispose() }
+    $Defaults = @([regex]::Matches($Launcher,'(?m)^\s*\$DefaultController\s*=\s*"([^"]+)"\s*$') |
+            ForEach-Object { $_.Groups[1].Value })
+    if ($Defaults.Count -ne 1 -or $Defaults[0] -cne 'auto') {
+        throw 'Expected an automatic controller default in the verified launcher.'
+    }
     $Generated = Join-Path $Work 'GeneratedBuild.cs'
     $GeneratedText = @"
 using System.Reflection;
@@ -48,6 +60,7 @@ namespace RigPilot.Registration {
     internal static class GeneratedBuild {
         internal const string AgentVersion = "$Version";
         internal const string FullZipSha256 = "$Pin";
+        internal const string DefaultController = "$($Defaults[0])";
     }
 }
 "@
