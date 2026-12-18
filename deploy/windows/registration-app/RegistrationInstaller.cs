@@ -214,17 +214,32 @@ namespace RigPilot.Registration
             catch (InvalidOperationException) { return false; }
         }
 
+        internal static bool ValidController(string url)
+        {
+            Uri uri;
+            return Uri.TryCreate(url, UriKind.Absolute, out uri) && !String.IsNullOrEmpty(uri.Host) &&
+                uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0 &&
+                !url.Contains("\\") && !url.Any(Char.IsControl) &&
+                (uri.Scheme == Uri.UriSchemeHttps || (uri.Scheme == Uri.UriSchemeHttp &&
+                    new[] {"localhost", "127.0.0.1", "::1"}.Contains(uri.DnsSafeHost, StringComparer.OrdinalIgnoreCase)));
+        }
+
+        internal static bool Automatic(string url)
+        {
+            return String.IsNullOrWhiteSpace(url) ||
+                String.Equals(url.Trim(), GeneratedBuild.DefaultController, StringComparison.OrdinalIgnoreCase);
+        }
+
         static void Validate(ref string url, ref string name, bool inherit, string token)
         {
-            url = (url ?? "").Trim().TrimEnd('/');
             name = (name ?? "").Trim();
-            Uri uri;
-            if (!Uri.TryCreate(url, UriKind.Absolute, out uri) || String.IsNullOrEmpty(uri.Host) ||
-                uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
-                url.Contains("\\") || url.Any(Char.IsControl) ||
-                (uri.Scheme != Uri.UriSchemeHttps && !(uri.Scheme == Uri.UriSchemeHttp &&
-                    new[] {"localhost", "127.0.0.1", "::1"}.Contains(uri.DnsSafeHost, StringComparer.OrdinalIgnoreCase))))
-                throw Problem("请输入有效的 HTTPS 控制端地址。HTTP 仅支持本机回环地址。");
+            if (Automatic(url)) url = GeneratedBuild.DefaultController;
+            else
+            {
+                url = url.Trim().TrimEnd('/');
+                if (!ValidController(url))
+                    throw Problem("请输入有效的 HTTPS 控制端地址。HTTP 仅支持本机回环地址。");
+            }
             if (name.Length < 1 || name.Length > 80 || name.Any(Char.IsControl))
                 throw Problem("设备名称应为 1 至 80 个字符，且不含换行或其他控制字符。");
             if (String.IsNullOrWhiteSpace(token) || token.Length < 20 || token.Length > 256 || token.Any(Char.IsWhiteSpace) ||
@@ -384,30 +399,53 @@ namespace RigPilot.Registration
             }
         }
 
-        static void CheckRetryConfig(string url, string name, bool inherit)
+        internal sealed class Contact
+        {
+            internal string Address;
+            internal string Name;
+        }
+
+        internal static Contact SavedContact()
+        {
+            CheckProgramData();
+            if (!Plain(Work, true) || !VerifyWorkspace() || !Plain(Package, true) || !Plain(Data, true)) return null;
+            string path = Path.Combine(Data, "config.json");
+            if (!Plain(path, false)) return null;
+            CheckWriteAccess(Directory.GetAccessControl(Package), ChangeContents, false);
+            CheckWriteAccess(Directory.GetAccessControl(Data), ChangeContents, false);
+            CheckWriteAccess(File.GetAccessControl(path), ChangeContents, false);
+            if (new FileInfo(path).Length > 4 * 1024 * 1024) throw Problem("注册工作区的配置超过大小上限。");
+            var parser = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
+            var config = parser.Deserialize<Dictionary<string, object>>(File.ReadAllText(path));
+            object server, device;
+            if (config == null || !config.TryGetValue("server_url", out server) || !config.TryGetValue("name", out device)
+                || !ValidController(server as string) || String.IsNullOrWhiteSpace(device as string))
+                throw Problem("注册工作区的原配置不完整，已保留。");
+            return new Contact { Address = (string)server, Name = (string)device };
+        }
+
+        static void CheckRetryConfig(ref string url, string name, bool inherit)
         {
             if (!Plain(Data, true)) return;
             bool enrollment = Plain(Path.Combine(Data, ".state.json.enrollment-pending"), false);
             bool replacement = Plain(Path.Combine(Data, ".state.json.replacement-pending"), false);
             if ((enrollment && inherit) || (replacement && !inherit))
                 throw Problem("上次接入尚待确认，请使用原接入方式、控制端和原接入码继续。");
-            string path = Path.Combine(Data, "config.json");
-            if (!Plain(path, false))
+            Contact saved = SavedContact();
+            if (saved == null)
             {
                 if (enrollment || replacement) throw Problem("待恢复接入缺少原配置。请保留工作区并交管理员检查。");
                 return;
             }
-            if (new FileInfo(path).Length > 4 * 1024 * 1024) throw Problem("注册工作区的配置超过大小上限。");
-            Dictionary<string, object> config = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(path));
-            object server, device;
-            if (config == null || !config.TryGetValue("server_url", out server) || !config.TryGetValue("name", out device))
-                throw Problem("注册工作区的原配置不完整，已保留。");
-            if (String.Equals(server as string, url, StringComparison.Ordinal) && String.Equals(device as string, name, StringComparison.Ordinal)) return;
+            // A retry with the default must keep the previous endpoint, even
+            // when the original request was rejected and its journal cleared.
+            if (Automatic(url)) url = saved.Address;
+            if (saved.Address == url && saved.Name == name) return;
             if (enrollment || replacement)
                 throw Problem("上次接入尚待确认，控制端地址和设备名必须与上次相同。请使用原接入码重试。");
             // Only our private, unregistered setup config is replaced. The stock
             // launcher recreates all settings using its current Windows defaults.
-            File.Delete(path);
+            File.Delete(Path.Combine(Data, "config.json"));
         }
 
         static int RunScript(string script, string arguments, string url, string name, bool inherit, string token)
@@ -495,6 +533,7 @@ namespace RigPilot.Registration
                         case 46: throw Problem("首次接入的本地权限或工作区检查未通过，请由管理员检查目录权限与链接。");
                         case 47: throw Problem("接入配置或身份记录与当前请求冲突，已保留原记录。" + attempt);
                         case 48: throw Problem("另一项接入仍在运行，或该请求已被后续操作替换。请稍后再试。");
+                        case 50: throw Problem("未配置信任列表或没有可用地址，接入码尚未提交。请手动填写自己的 HTTPS 地址。");
                         default: throw Problem("本机接入组件未完成，退出码 " + child.ExitCode +
                             "。请查看注册工作区 package\\data\\logs 中的 Agent 日志。" + attempt);
                     }
@@ -531,15 +570,19 @@ namespace RigPilot.Registration
                 string bridge = Path.Combine(Work, "FirstContact.ps1");
                 if (!prepared)
                 {
-                    CheckRetryConfig(url, name, inherit);
-                    progress(inherit ? "正在向控制端验证设备继承…" : "正在向控制端注册本机…");
+                    CheckRetryConfig(ref url, name, inherit);
+                    progress(Automatic(url) ? "正在测速，将通过延迟最低的可用节点接入…" :
+                        (inherit ? "正在向控制端验证设备继承…" : "正在向控制端注册本机…"));
                     int registration = RunScript(bridge, " -Ticket " + ticket, url, name, inherit, token);
                     token = null;
                     if (registration != 0 || !HasPreparedIdentity())
                         throw Problem("接入未完成。请检查控制端地址、网络、证书和接入码。若已有待确认请求，请保留工作区并使用原码重试。");
                 }
                 if (Inspect() != null) throw Problem("接入期间检测到已有安装。已保留暂存身份，请检查原安装。");
-                progress("身份已保存，正在安装并验证开机启动…");
+                Contact selected = SavedContact();
+                if (selected == null) throw Problem("接入配置缺失，请保留工作区并检查本地安装记录。");
+                string node = new Uri(selected.Address).GetLeftPart(UriPartial.Authority);
+                progress("已接入 " + node + "，正在安装并验证开机启动…");
                 if (RunScript(bridge, " -Ticket " + ticket + " -InstallOnly", null, null, false, null) != 0)
                     throw Problem("设备身份已保存，安装未完成。可重新打开本应用继续安装。详细原因见注册工作区 package\\data\\logs\\portable-migration.log。");
                 string targetState = Path.Combine(Target, @"data\state.json");
@@ -556,7 +599,7 @@ namespace RigPilot.Registration
                 catch (IOException) { return "注册与开机启动安装完成。私有暂存目录仍有文件，请由管理员检查。"; }
                 catch (UnauthorizedAccessException) { return "注册与开机启动安装完成。私有暂存目录仍有文件，请由管理员检查。"; }
                 catch (InvalidOperationException) { return "注册与开机启动安装完成。私有暂存目录的权限或内容已变化，请由管理员检查。"; }
-                return "注册与开机启动安装完成。请在所选控制端查看此设备的最新心跳。";
+                return "注册与开机启动安装完成。接入节点为 " + node + "。请在控制端查看此设备的最新心跳。";
             }
         }
     }

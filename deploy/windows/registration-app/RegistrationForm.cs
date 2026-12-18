@@ -40,7 +40,7 @@ namespace RigPilot.Registration
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(550, 430);
+            ClientSize = new Size(550, 465);
             MinimumSize = new Size(420, 340);
             BackColor = SystemColors.Window;
 
@@ -53,7 +53,7 @@ namespace RigPilot.Registration
             var heading = MakeLabel("安装 RigPilot Agent " + GeneratedBuild.AgentVersion);
             heading.Font = new Font(Font.FontFamily, 15F, FontStyle.Bold);
             AddRow(content, heading);
-            AddRow(content, MakeLabel("接入后，Agent 将随 Windows 启动。所填控制端的运维人员可管理这台设备、执行运维命令、重启或关机。"));
+            AddRow(content, MakeLabel("接入后，Agent 将随 Windows 启动。控制端的运维人员可管理这台设备、执行运维命令、重启或关机。"));
 
             fields.ColumnCount = 2;
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -66,6 +66,7 @@ namespace RigPilot.Registration
             ConfigureInput(accessCode, "accessCode", "一次性接入码", "");
             accessCode.UseSystemPasswordChar = true;
             AddField("控制端地址", controllerAddress);
+            AddField("", MakeLabel("填写自己的 HTTPS 地址。构建时已配置信任列表的安装包可填 auto 或留空自动测速。"));
             AddField("设备名称", deviceName);
 
             newDevice.Name = "newDevice";
@@ -211,7 +212,9 @@ namespace RigPilot.Registration
             try {
                 var inspection = await Task.Run(delegate {
                     string current = RegistrationInstaller.Inspect();
-                    return new { Current = current, Prepared = current == null && RegistrationInstaller.HasPreparedIdentity() };
+                    bool prepared = current == null && RegistrationInstaller.HasPreparedIdentity();
+                    return new { Current = current, Prepared = prepared,
+                        Saved = current == null && !prepared ? RegistrationInstaller.SavedContact() : null };
                 });
                 if (IsDisposed) return;
                 if (inspection.Current != null) {
@@ -224,7 +227,11 @@ namespace RigPilot.Registration
                     installButton.Focus();
                 } else {
                     SetState(FormState.Ready);
-                    SetStatus("", false);
+                    if (inspection.Saved != null) {
+                        controllerAddress.Text = inspection.Saved.Address;
+                        deviceName.Text = inspection.Saved.Name;
+                        SetStatus("已恢复上次接入的地址和设备名。重试会沿用该节点。", false);
+                    } else SetStatus("", false);
                 }
             } catch (Exception error) {
                 if (IsDisposed) return;
@@ -242,11 +249,7 @@ namespace RigPilot.Registration
 
         private bool ValidateEntry(string url, string name, string token)
         {
-            Uri parsed;
-            if (!Uri.TryCreate(url, UriKind.Absolute, out parsed) || String.IsNullOrEmpty(parsed.Host) ||
-                !String.IsNullOrEmpty(parsed.UserInfo) || !String.IsNullOrEmpty(parsed.Query) ||
-                !String.IsNullOrEmpty(parsed.Fragment) || (parsed.Scheme != Uri.UriSchemeHttps &&
-                !(parsed.Scheme == Uri.UriSchemeHttp && (parsed.Host == "localhost" || parsed.Host == "127.0.0.1" || parsed.Host == "[::1]"))))
+            if (!RegistrationInstaller.Automatic(url) && !RegistrationInstaller.ValidController(url))
                 return Reject(controllerAddress, "请填写控制端的 HTTPS 地址。本机回环地址也支持 HTTP。");
             if (name.Length == 0 || name.Length > 80)
                 return Reject(deviceName, "请填写 1 至 80 个字符的设备名称。");
