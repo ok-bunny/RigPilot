@@ -188,7 +188,7 @@ def test_ubuntu_package_assets_and_systemd_contract():
 
 def test_ubuntu_installer_preserves_identity_and_enables_fixed_updater():
     installer = (PORTABLE / "Install.sh").read_text(encoding="utf-8")
-    assert 'CONTROLLER_DEFAULT="https://controller.example.invalid"' in installer
+    assert 'CONTROLLER_DEFAULT="auto"' in installer
     assert 'STATE_FILE="${DATA_DIR}/state.json"' in installer
     assert 'if [[ ! -s "${STATE_FILE}" ]]' in installer
     assert 'RIGPILOT_ENROLLMENT_TOKEN="${ENROLLMENT_TOKEN}"' in installer

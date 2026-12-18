@@ -2107,3 +2107,213 @@ def test_srb_stats_bind_nullable_default_and_alias_without_changing_saved_wire(t
     assert detail["role"] == "primary" and detail["coin"] == coin
     assert detail["algorithm"] == actual
     assert config.flight_sheet_file.read_text() == saved
+
+
+@pytest.fixture
+def srb_restart(tmp_path):
+    from types import SimpleNamespace
+
+    config = managed_config(tmp_path)
+    write_process_record(config, "srbminer")
+    runtime = config.managed_miner_runtime_dir
+    state_file = runtime / "managed-miner-process.json"
+    original = json.loads(state_file.read_text())
+    binary = Path(original["executable"])
+    sheet = {
+        "flight_sheet_id": "sheet", "worker_name": "rig", "primary": {
+            "coin": "PEARL", "algorithm": "pearlhash", "miner_type": "srbminer",
+            "miner_profile": "default", "wallet_address": "synthetic-wallet",
+            "pool_url": "stratum+tcp://test.invalid:3456",
+            "pool_password": "test-password", "device_indices": [1, 3],
+            "miner_package": {"name": "SRBMiner", "version": "6.9.3", "id": binary.parent.name},
+            "extra_config": {"extra_args": "--pearl-k1 --gpu-power-tuner"},
+        },
+    }
+    config.flight_sheet_file.write_text(json.dumps(sheet))
+    write_status(config, "srbminer", flight_sheet_id="sheet", pid=4242, hashrate=9999)
+    argv = [
+        str(binary), "--algorithm", "pearlhash", "--pool", "test.invalid:3456",
+        "--wallet", "synthetic-wallet", "--worker", "rig", "--password", "test-password",
+        "--tls", "false", "--keepalive", "false", "--disable-cpu", "--gpu-id", "1,3",
+        "--api-enable", "--api-port", "23456", "--api-rig-name", "rig",
+        "--log-file", str(runtime / "srbminer.log"), "--log-file-mode", "1",
+        "--pearl-k1", "--gpu-power-tuner",
+    ]
+    original.update(version=2, api_port=23456, argv_sha256=managed_argv_fingerprint(argv))
+    state_file.write_text(json.dumps(original))
+    proc = RestartedProcess(4242, binary, LIVE_CREATED_AT, argv.copy())
+    address = SimpleNamespace(ip="127.0.0.1", port=23456)
+    proc.net_connections = lambda *, kind: [SimpleNamespace(status=psutil.CONN_LISTEN, laddr=address)]
+    processes = [proc]
+
+    def factory(pid):
+        if pid != proc.pid:
+            raise psutil.NoSuchProcess(pid)
+        return proc
+
+    def request(url, **kwargs):
+        assert url == "http://127.0.0.1:23456/" and not kwargs["allow_redirects"]
+        return FakeResponse({"algorithms": [{
+            "name": "pearlhash", "hashrate": {"1min": 230, "gpu": {"gpu1": 120, "gpu3": 110}},
+            "shares": {"accepted": 6, "rejected": 1},
+        }]})
+
+    def read(requester=request):
+        return collect_mining_status(
+            config, process_factory=factory, process_iter_factory=lambda: processes,
+            requester=requester,
+        )
+
+    return SimpleNamespace(
+        config=config, proc=proc, processes=processes, address=address, argv=argv,
+        state_file=state_file, original=original, read=read, request=request, factory=factory,
+    )
+
+
+@pytest.mark.parametrize("new_pid", [False, True])
+@pytest.mark.parametrize("consumed", ["--pearl-k1", "--gpu-power-tuner", "argv0"])
+def test_srb_restart_observation_reports_without_changing_control_identity(srb_restart, new_pid, consumed):
+    from agent.miner_logs import collect_managed_miner_logs
+    from agent.process_identity import managed_process_argv_matches_record
+
+    case = srb_restart
+    initial = case.read()
+    assert initial["state"] == "running"
+    proc = case.proc
+    if new_pid:
+        proc.pid += 1
+        proc.created += 10
+    proc.argv.remove(case.argv[0] if consumed == "argv0" else consumed)
+    observed = case.read()
+    assert observed["state"] == "running" and observed["process_verified"]
+    assert observed["error"] is None and observed["process_error"] is None
+    assert observed["hashrate"] == 230 and observed["shares"] == {"accepted": 6, "rejected": 1}
+    assert observed["stats_updated_at"] and observed["session_id"] != initial["session_id"]
+    assert case.read()["session_id"] == observed["session_id"]
+    assert observed["hashrate_details"][0]["hashrate"] == 230
+    assert observed["hashrate_details"][0]["coin"] == "PEARL"
+    logs = collect_managed_miner_logs(case.config, process_factory=case.factory,
+                                      process_iter_factory=lambda: case.processes)
+    assert logs["running"] is True
+    assert not managed_process_argv_matches_record(
+        proc, record=case.original, recorded_path=proc.executable,
+    )
+    assert json.loads(case.state_file.read_text()) == case.original
+    rendered = json.dumps([observed, logs, case.original])
+    assert "synthetic-wallet" not in rendered and "test-password" not in rendered
+
+
+@pytest.mark.parametrize("change", [
+    "--gpu-id", "--algorithm", "--pool", "--wallet", "--worker", "--password",
+    "--api-rig-name", "--api-port", "--log-file", "extra", "duplicate", "bad-tail",
+    "wrong-port", "no-permission", "different-flight", "conflicting-status",
+    "multiple", "reused-pid", "older-replacement", "unknown-flag",
+    "same-id-wallet", "same-id-pool", "same-id-algorithm", "same-id-devices",
+])
+def test_srb_restart_rejects_ambiguous_or_unrelated_process(srb_restart, change):
+    c = srb_restart
+    proc = c.proc
+    proc.argv.remove("--pearl-k1")
+    if change.startswith("--"):
+        proc.argv[proc.argv.index(change) + 1] = "different"
+    elif change == "extra":
+        proc.argv.append("--unrelated")
+    elif change == "duplicate":
+        proc.argv.append("--gpu-power-tuner")
+    elif change == "bad-tail":
+        proc.argv.append("--pearl-k1=1")
+    elif change == "wrong-port":
+        c.address.port += 1
+    elif change == "no-permission":
+        def denied(*, kind):
+            raise psutil.AccessDenied(proc.pid)
+        proc.net_connections = denied
+    elif change == "different-flight":
+        sheet = json.loads(c.config.flight_sheet_file.read_text())
+        sheet["flight_sheet_id"] = "another-sheet"
+        c.config.flight_sheet_file.write_text(json.dumps(sheet))
+    elif change.startswith("same-id-"):
+        sheet = json.loads(c.config.flight_sheet_file.read_text())
+        field, value = {
+            "same-id-wallet": ("wallet_address", "different-wallet"),
+            "same-id-pool": ("pool_url", "stratum+tcp://elsewhere.invalid:3456"),
+            "same-id-algorithm": ("algorithm", "randomx"),
+            "same-id-devices": ("device_indices", [1]),
+        }[change]
+        sheet["primary"][field] = value
+        c.config.flight_sheet_file.write_text(json.dumps(sheet))
+    elif change == "conflicting-status":
+        write_status(c.config, "srbminer", flight_sheet_id="sheet", api_port=23457)
+    elif change == "multiple":
+        c.processes.append(RestartedProcess(9876, proc.executable, proc.created + 1, proc.argv))
+    elif change == "reused-pid":
+        proc.created += 20
+    elif change == "older-replacement":
+        proc.pid += 1
+        proc.created -= 20
+    elif change == "unknown-flag":
+        c.original["argv_sha256"] = managed_argv_fingerprint(c.argv[:-2] + ["--other", "--gpu-power-tuner"])
+        c.state_file.write_text(json.dumps(c.original))
+    result = c.read(lambda *args, **kwargs: pytest.fail("Unverified API polled"))
+    assert result["state"] == "stale" and result["process_verified"] is False
+    assert result["hashrate"] is None and not result["shares"]
+    assert json.loads(c.state_file.read_text()) == c.original
+
+
+def test_srb_restart_discards_racing_sample_and_recovers_on_next_poll(srb_restart):
+    c = srb_restart
+    c.proc.argv.remove("--pearl-k1")
+
+    def interrupted(*args, **kwargs):
+        raise requests.Timeout()
+
+    gap = c.read(interrupted)
+    assert not gap["hashrate"] and not gap["shares"] and not gap["stats_updated_at"]
+    assert c.read()["hashrate"] == 230
+
+    def lost_listener(*args, **kwargs):
+        c.address.port += 1
+        return c.request(*args, **kwargs)
+
+    rejected = c.read(lost_listener)
+    assert rejected["state"] == "stale" and rejected["process_verified"] is False
+    assert rejected["hashrate"] is None and not rejected["hashrate_details"]
+    assert not rejected["session_id"] and not rejected["stats_updated_at"]
+    assert json.loads(c.state_file.read_text()) == c.original
+
+
+def test_srb_relaunch_rebuilds_the_auto_selection_from_the_saved_mapping(srb_restart):
+    case = srb_restart
+    sheet = json.loads(case.config.flight_sheet_file.read_text())
+    sheet["primary"]["device_indices"] = []
+    case.config.flight_sheet_file.write_text(json.dumps(sheet))
+    mapping = [
+        {"logical_index": slot, "miner_id": gpu, "vendor": "nvidia",
+         "name": "NVIDIA GeForce RTX 5060 Ti", "pci_bus_id": f"0000:0{gpu}:00.0"}
+        for slot, gpu in enumerate([1, 3])
+    ]
+    write_status(case.config, "srbminer", flight_sheet_id="sheet", gpu_mapping=mapping)
+    case.proc.argv = case.argv[:-2]
+    assert case.read()["hashrate"] == 230
+    mapping[0]["miner_id"] = 2
+    write_status(case.config, "srbminer", flight_sheet_id="sheet", gpu_mapping=mapping)
+    assert case.read()["state"] == "stale"
+
+
+@pytest.mark.parametrize("extra", [
+    ["--pearl-k1=1,3"],
+    ["--gpu-power-tuner", "1,3"],
+    ["--pearl-k1", "--pearl-k1"],
+    ["--unrelated-option"],
+])
+def test_srb_recovery_never_discards_valued_or_unrelated_arguments(srb_restart, extra):
+    c = srb_restart
+    sheet = json.loads(c.config.flight_sheet_file.read_text())
+    sheet["primary"]["extra_config"]["extra_args"] = " ".join(extra)
+    c.config.flight_sheet_file.write_text(json.dumps(sheet))
+    c.proc.argv = c.argv[:-2]
+    c.original["argv_sha256"] = managed_argv_fingerprint(c.proc.argv + extra)
+    c.state_file.write_text(json.dumps(c.original))
+    status = c.read(lambda *args, **kwargs: pytest.fail("Unexpected API request"))
+    assert status["state"] == "stale" and not status["process_verified"]
+    assert status["hashrate"] is None and not status["shares"]
