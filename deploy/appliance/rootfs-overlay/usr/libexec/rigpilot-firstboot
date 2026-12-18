@@ -9,23 +9,25 @@ token and an optional device name.
 
 from __future__ import annotations
 
-import json
 import hashlib
+import http.client
+import json
 import os
+import queue
 import re
 import secrets
+import ssl
 import stat
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
-import urllib.error
-import urllib.request
-from urllib.parse import urlsplit
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 
 ENROLLMENT_SCHEMA = "rigpilot.enrollment.v1"
@@ -42,9 +44,9 @@ REGISTRATION_JOURNAL = Path(
     "/var/lib/rigpilot-agent/firstboot-registration.json"
 )
 MAX_PROVISION_BYTES = 4096
-CONTROLLER_PROBE_ATTEMPTS = 6
-CONTROLLER_PROBE_TIMEOUT_SECONDS = 10
-CONTROLLER_PROBE_DELAY_SECONDS = 5
+CONTROLLER_PROBE_TIMEOUT_SECONDS = 6
+CONTROLLER_HEALTH_BYTES = 2048
+MAX_CONTROLLERS = 10
 # Bounded wait for the installed Agent service to reach its running state.
 # Since image 0.2.11 (Agent 0.8.58/0.8.59) the retired HiveOS preparation
 # loop and the Spark remote-session/local-web policy gate are gone; the
@@ -77,11 +79,13 @@ class EnrollmentNotCreated(ProvisionError):
 class Enrollment:
     token: str
     name: str | None
+    controller_url: str | None = None
 
 
 @dataclass(frozen=True)
 class Replacement:
     token: str
+    controller_url: str | None = None
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -218,30 +222,50 @@ def parse_registration() -> tuple[Enrollment | Replacement, Path]:
     raise FileNotFoundError(str(PROVISION_FILE))
 
 
-def controller_url() -> str:
-    """Load the operator's HTTPS endpoint from the root-owned service environment."""
-    url = os.environ.get("RIGPILOT_CONTROLLER_URL", "").strip()
-    try:
-        parts = urlsplit(url)
-        valid = (
-            parts.scheme == "https" and parts.hostname
-            and parts.username is None and parts.password is None
-            and not parts.query and not parts.fragment and parts.port != 0
-            and not any(char.isspace() or ord(char) < 32 for char in url)
-            and "\\" not in url
+def controller_nodes() -> tuple[str, ...]:
+    """Only the appliance administrator can supply trusted HTTPS endpoints."""
+    single = os.environ.get("RIGPILOT_CONTROLLER_URL", "").strip()
+    multiple = os.environ.get("RIGPILOT_CONTROLLER_URLS", "").split()
+    if bool(single) == bool(multiple) or len(multiple) > MAX_CONTROLLERS:
+        raise ProvisionError(
+            "Set either RIGPILOT_CONTROLLER_URL or RIGPILOT_CONTROLLER_URLS "
+            "in /etc/rigpilotos-controller.env"
         )
-    except ValueError:
-        valid = False
-    if not valid:
-        raise ProvisionError("Set RIGPILOT_CONTROLLER_URL to your HTTPS controller in /etc/rigpilotos-controller.env")
-    return url.rstrip("/")
+    nodes = []
+    for url in multiple or [single]:
+        try:
+            parts = urlsplit(url)
+            valid = (
+                url.startswith("https://") and parts.hostname and parts.port != 0
+                and parts.username is None and parts.password is None
+                and "?" not in url and "#" not in url and "\\" not in url
+                and url.isascii() and url.isprintable() and " " not in url
+                and len(url) <= 2048 and not parts.netloc.endswith(":")
+            )
+        except ValueError:
+            valid = False
+        normalized = url.rstrip("/")
+        if not valid or normalized in nodes:
+            raise ProvisionError("invalid or duplicate appliance HTTPS controller")
+        nodes.append(normalized)
+    return tuple(nodes)
 
 
-def agent_config(name: str | None) -> dict[str, Any]:
+def _trusted_controller(url: str | None) -> str:
+    """A legacy journal without a pin is safe only in single-address mode."""
+    nodes = controller_nodes()
+    if url is None and len(nodes) == 1:
+        return nodes[0]
+    if url not in nodes:
+        raise ProvisionError("controller is missing or no longer trusted")
+    return url
+
+
+def agent_config(name: str | None, controller_url: str | None = None) -> dict[str, Any]:
     """Return the same non-interactive Linux policy used by Install.sh."""
 
     return {
-        "server_url": controller_url(),
+        "server_url": _trusted_controller(controller_url),
         "state_file": str(STATE_FILE),
         "name": name,
         "heartbeat_interval": 30,
@@ -358,7 +382,7 @@ def _load_registration_journal() -> dict[str, str] | None:
         return None
     try:
         payload = _read_fixed_regular_file(REGISTRATION_JOURNAL, 4096)
-        document = json.loads(payload.decode("utf-8"))
+        document = json.loads(payload.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
     except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ProvisionError("first-boot registration journal is invalid") from exc
     if not isinstance(document, dict):
@@ -369,6 +393,11 @@ def _load_registration_journal() -> dict[str, str] | None:
         if phase == "exchange_started"
         else {"schema", "token_sha256", "phase", "agent_id"}
     )
+    if "controller_url" in document:
+        expected_keys.add("controller_url")
+        if not isinstance(document["controller_url"], str):
+            raise ProvisionError("invalid controller in first-boot registration journal")
+        _trusted_controller(document["controller_url"])
     if (
         set(document) != expected_keys
         or document.get("schema")
@@ -394,7 +423,8 @@ def _validate_registration_journal(
 ) -> None:
     schema, token_sha256 = _registration_journal_identity(registration)
     if not (
-        secrets.compare_digest(
+        _trusted_controller(journal.get("controller_url")) == registration.controller_url
+        and secrets.compare_digest(
             str(journal.get("schema") or "").encode("ascii"),
             schema.encode("ascii"),
         )
@@ -419,6 +449,7 @@ def _write_registration_journal(
         "schema": schema,
         "token_sha256": token_sha256,
         "phase": phase,
+        "controller_url": _trusted_controller(registration.controller_url),
     }
     if phase == "registered":
         if agent_id is None:
@@ -532,7 +563,8 @@ def _registration_config(
     """Return the only canonical config allowed for this registration file."""
 
     return agent_config(
-        registration.name if isinstance(registration, Enrollment) else None
+        registration.name if isinstance(registration, Enrollment) else None,
+        registration.controller_url,
     )
 
 
@@ -553,7 +585,9 @@ def _load_existing_config(path: Path | None = None) -> dict[str, Any]:
     return document
 
 
-def _validate_existing_config(path: Path | None = None) -> None:
+def _validate_existing_config(
+    path: Path | None = None, *, controller_url: str | None = None
+) -> None:
     """Validate an already-committed config when no media remains.
 
     The device name is the only registration-specific field unavailable after
@@ -571,7 +605,7 @@ def _validate_existing_config(path: Path | None = None) -> None:
         or any(unicodedata.category(character).startswith("C") for character in name)
     ):
         raise ProvisionError("Agent configuration violates appliance policy")
-    if document != agent_config(name):
+    if document != agent_config(name, controller_url):
         raise ProvisionError("Agent configuration violates appliance policy")
 
 
@@ -681,31 +715,93 @@ def _run_registration(binary: Path, registration: Enrollment | Replacement) -> N
         raise ProvisionRetry(f"Agent registration failed: {detail}")
 
 
-def _wait_for_controller() -> None:
-    """Require DNS, TLS certificate validation and an HTTP response.
+def _probe_controller(url: str, timeout: float, context: ssl.SSLContext) -> None:
+    """Use a fresh TLS connection without proxies, credentials, cookies or redirects."""
+    parts = urlsplit(url)
+    connection = http.client.HTTPSConnection(parts.netloc, timeout=timeout, context=context)
+    try:
+        connection.request(
+            "GET", parts.path + "/api/health",
+            headers={"Accept": "application/json", "Accept-Encoding": "identity",
+                     "Connection": "close", "User-Agent": "RigPilotOS/firstboot"},
+        )
+        with connection.getresponse() as response:
+            if response.status != 200 or response.getheader("Content-Encoding", "identity").lower() != "identity":
+                raise ValueError
+            size = response.length
+            if size is not None and size > CONTROLLER_HEALTH_BYTES:
+                raise ValueError
+            raw = response.read(CONTROLLER_HEALTH_BYTES + 1)
+            if len(raw) > CONTROLLER_HEALTH_BYTES or (size is not None and len(raw) != size):
+                raise ValueError
+            result = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+            if (not isinstance(result, dict) or result.get("status") != "ok"
+                    or result.get("enrollment_protocol") != "rigpilot.enrollment.v2"):
+                raise ValueError
+    finally:
+        connection.close()
 
-    The one-time token is deliberately not part of this request.  Exceptions
-    are collapsed to a fixed message so hostnames, proxy details and response
-    bodies cannot leak into the first-boot journal.
-    """
 
-    request = urllib.request.Request(
-        controller_url() + "/api/health",
-        headers={"Accept": "application/json", "User-Agent": "RigPilotOS/firstboot"},
-        method="GET",
-    )
-    for attempt in range(CONTROLLER_PROBE_ATTEMPTS):
+def _wait_for_controller(url: str | None = None) -> str:
+    """Measure one anonymous request per eligible entry, never retry within a round."""
+    nodes = controller_nodes()
+    if url is not None and url not in nodes:
+        raise ProvisionError("controller node is not trusted")
+    pending = [node for node in nodes if url is None or node == url]
+    try:
+        # Build the trust store once. Each worker still creates a distinct
+        # connection and checks the certificate against its own host or IP.
+        context = ssl.create_default_context()
+    except OSError as exc:
+        raise ProvisionRetry("controller TLS verification is unavailable") from exc
+    results: queue.Queue[tuple[str, int | None]] = queue.Queue()
+    deadline = time.monotonic() + CONTROLLER_PROBE_TIMEOUT_SECONDS
+
+    def measure(node: str) -> None:
+        elapsed = None
+        start = time.monotonic()
         try:
-            with urllib.request.urlopen(
-                request, timeout=CONTROLLER_PROBE_TIMEOUT_SECONDS
-            ) as response:
-                if 200 <= response.status < 500:
-                    return
-        except (OSError, urllib.error.URLError, ValueError):
+            if start < deadline:
+                _probe_controller(node, deadline - start, context)
+                end = time.monotonic()
+                if end <= deadline:
+                    elapsed = max(0, round((end - start) * 1000))
+        except (OSError, ValueError, http.client.HTTPException, ProvisionError, RecursionError):
             pass
-        if attempt + 1 < CONTROLLER_PROBE_ATTEMPTS:
-            time.sleep(CONTROLLER_PROBE_DELAY_SECONDS)
-    raise ProvisionRetry("controller network connection is not ready")
+        finally:
+            results.put((node, elapsed))
+
+    # Socket timeouts do not necessarily bound DNS or trickled responses.
+    # One-shot daemon workers never delay service exit beyond the common deadline.
+    for node in pending:
+        threading.Thread(target=measure, args=(node,), daemon=True).start()
+    valid: dict[str, int] = {}
+    for _ in pending:
+        try:
+            node, elapsed = results.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            break
+        if elapsed is not None:
+            valid[node] = elapsed
+    selected = min((n for n in nodes if n in valid), key=valid.get, default=None)
+    if not selected:
+        raise ProvisionRetry("no verified controller available, check wired network, time and certificates")
+    return selected
+
+
+def _bind_controller(
+    registration: Enrollment | Replacement, journal: dict[str, str] | None
+) -> tuple[Enrollment | Replacement, bool]:
+    """Do not change destinations once the first exchange may have started."""
+    if journal is not None:
+        pinned = _trusted_controller(journal.get("controller_url"))
+    elif CONFIG_FILE.exists() or CONFIG_FILE.is_symlink():
+        pinned = _trusted_controller(_load_existing_config().get("server_url"))
+    elif STATE_FILE.exists() or STATE_FILE.is_symlink():
+        raise ProvisionError("an Agent identity already exists without a matching first-boot journal")
+    else:
+        return replace(registration, controller_url=_wait_for_controller()), True
+    return replace(registration, controller_url=pinned), False
 
 
 def _run_installer(installer: Path) -> None:
@@ -860,7 +956,7 @@ def _resume_registered_journal_without_media(
             "first-boot registration media is missing; reconnect it to continue"
         )
     agent_id = _validate_state()
-    _validate_existing_config()
+    _validate_existing_config(controller_url=journal.get("controller_url"))
     if journal.get("agent_id") != agent_id:
         raise ProvisionError(
             "Agent identity does not match the first-boot registration journal"
@@ -884,6 +980,7 @@ def apply() -> int:
         _set_retry(False)
         return 0
     binary, installer = _validate_staged_package()
+    registration, probed = _bind_controller(registration, journal)
 
     if STATE_FILE.exists() or STATE_FILE.is_symlink():
         if journal is None:
@@ -892,7 +989,7 @@ def apply() -> int:
             )
         _validate_registration_journal(registration, journal)
         agent_id = _validate_state()
-        _validate_existing_config()
+        _validate_existing_config(controller_url=registration.controller_url)
         if journal["phase"] == "registered":
             if journal.get("agent_id") != agent_id:
                 raise ProvisionError(
@@ -953,7 +1050,8 @@ def apply() -> int:
                 CONFIG_FILE,
                 _registration_config(registration),
             )
-        _wait_for_controller()
+        if not probed:
+            _wait_for_controller(registration.controller_url)
         try:
             _run_registration(binary, registration)
         except EnrollmentNotCreated:
