@@ -9,6 +9,8 @@ Windows x64 支持两种接入方式。想用中文窗口完成首次注册，�
 3. 输入自己的 HTTPS 控制端地址和设备名称，选择「注册新设备」或「继承已有设备」，粘贴相应的一次性码，确认后安装。公开版没有预填的控制端地址。
 4. 在控制端检查设备的名称、在线状态及最近心跳。安装会启用开机自启。继承会轮换原设备凭据，请重新核对飞行表、驱动和设备参数。
 
+公开源码中的 `TRUSTED_ORIGINS` 默认为空。按[构建指南](../BUILD-AND-TEST-GATES.md#controller-addresses)配置了受信地址的私有包，可在首次注册或继承时将地址留空或输入 `auto`。应用只向这些地址匿名测速，通过证书与协议校验后选出最快的地址。没有合格地址时请手动填写。中断重试会恢复原地址和设备名。
+
 若已完成注册但安装中断，在同一机器重新打开原注册应用，选择「继续安装」。保留本机安装目录和已保存的身份信息。
 
 ## 使用便携 ZIP 接入
@@ -28,7 +30,8 @@ Windows x64 支持两种接入方式。想用中文窗口完成首次注册，�
 
 无人值守接入须由已提权的 PowerShell 进程提供且只提供一个接入码环境变量
 `RIGPILOT_ENROLLMENT_TOKEN` 或 `RIGPILOT_REPLACEMENT_TOKEN`。首次尚无 `config.json`
-时还须提供 `RIGPILOT_CONTROLLER_URL` 和 `RIGPILOT_DEVICE_NAME`，否则会在接入请求前失败。
+时还须提供 `RIGPILOT_DEVICE_NAME`。使用 `RIGPILOT_CONTROLLER_URL` 指明自己的 HTTPS 地址。
+仅已配置信任列表的私有包可省略地址或使用 `auto`。
 非管理员入口不会跨 UAC 传递接入码；该入口会直接拒绝，请勿把码写入命令行或历史。
 
 首次接入须从私有本机 NTFS 目录运行。分账户提权时，须由实际执行安装的管理员
@@ -80,7 +83,7 @@ ZIP 内全部文件、校验 manifest，并在项目 `outputs` 写出 ZIP 与 `.
 在装有 .NET Framework 4.8 和 Windows PowerShell 5.1 的 Windows x64 构建机上，从仓库根目录执行。将版本改为全量包的实际版本，并输入构建时独立记录的 ZIP SHA-256。
 
 ```powershell
-$version = '0.8.65'
+$version = '0.8.70'
 $full = ".\outputs\RigPilotAgent-$version-Windows-x64-Portable.zip"
 $pin = Read-Host 'SHA-256 of the verified full ZIP'
 .\deploy\windows\build-registration-app.ps1 -Package $full -ExpectedSha256 $pin -OutputDirectory .\outputs -Python (Get-Command python.exe).Source
