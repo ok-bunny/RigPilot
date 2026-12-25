@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import hashlib
 import logging
-import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -94,7 +93,6 @@ class _Sample:
     observed_at: datetime
     rate: Decimal
     session_id: str
-    sample_id: str | None = None
 
 
 @dataclass
@@ -133,7 +131,6 @@ class PearlWorkloadCounters:
         self._bound_state: AgentState | None = None
         self._counters: dict[tuple[str, str], _Counter] = {}
         self._previous: dict[tuple[str, str], _Sample] = {}
-        self._native_previous: dict[tuple[str, str], dict[tuple[str, str], _Sample]] = {}
         self._active: set[tuple[str, str]] = set()
         self._baselines: dict[tuple[str, str], dict[str, Any]] = {}
         self._acknowledged: dict[tuple[str, str], int] = {}
@@ -154,7 +151,6 @@ class PearlWorkloadCounters:
         # up while valid work is ignored, so every process starts fresh epochs.
         self._counters = {}
         self._previous = {}
-        self._native_previous = {}
         self._active.clear()
         self._baselines.clear()
         self._acknowledged.clear()
@@ -167,7 +163,6 @@ class PearlWorkloadCounters:
 
     def _clear_samples(self) -> None:
         self._previous.clear()
-        self._native_previous.clear()
         self._set_blocked_series_count(0)
         self._set_active(set())
 
@@ -181,7 +176,6 @@ class PearlWorkloadCounters:
                 self._acknowledged.pop(series, None)
                 self._inflight.pop(series, None)
                 self._previous.pop(series, None)
-                self._native_previous.pop(series, None)
 
     def _remember_retired_sample(self, series: tuple[str, str], observed_at: datetime) -> None:
         """Reject cached anchors after retirement without retaining all history."""
@@ -255,61 +249,6 @@ class PearlWorkloadCounters:
         self._retire_confirmed()
         self._publish_state()
 
-    def _observe_native_samples(
-        self,
-        series: tuple[str, str],
-        samples: list[tuple[tuple[str, str], _Sample, Decimal]],
-        counter: _Counter,
-        *,
-        new_counter: bool,
-    ) -> bool:
-        """Credit each owned role/session's source window once, never its display rate."""
-        before = self._native_previous.get(series, {})
-        current = {}
-        conflicting = set()
-        for source, sample, delta in samples:
-            existing = current.get(source)
-            if existing is not None and existing != (sample, delta):
-                conflicting.add(source)
-            current[source] = sample, delta
-        after = {source: previous for source, previous in before.items()
-                 if source in current and source not in conflicting}
-        increment, advanced = Decimal(0), False
-        observed_at = counter.observed_at
-        for source, (sample, delta) in current.items():
-            if source in conflicting:
-                continue
-            previous = before.get(source)
-            if previous is not None:
-                if (sample.sample_id == previous.sample_id
-                        or sample.observed_at <= previous.observed_at):
-                    continue
-                gap = _decimal_seconds((sample.observed_at-previous.observed_at).total_seconds())
-                if gap <= MAX_SAMPLE_GAP_SECONDS:
-                    increment += delta
-            elif not new_counter and sample.observed_at <= counter.observed_at:
-                # A lost source anchor cannot be restored by a cached row,
-                # even if another role has kept the aggregate heartbeat fresh.
-                continue
-            after[source] = sample
-            observed_at = max(observed_at, sample.observed_at)
-            advanced = True
-        try:
-            candidate_total = counter.total_work + increment
-            valid_total = candidate_total.is_finite() and 0 <= candidate_total <= _MAX_WORK_TOTAL
-        except (DecimalException, OverflowError):
-            valid_total = False
-        if not valid_total:
-            self._native_previous.pop(series, None)
-            return False
-        self._native_previous[series] = after
-        if not advanced:
-            return False
-        counter.total_work = candidate_total
-        counter.observed_at = observed_at
-        if not new_counter:
-            counter.snapshot_seq += 1
-        return True
     def _publish_state(self) -> None:
         if self._bound_state is None:
             return
@@ -366,6 +305,11 @@ class PearlWorkloadCounters:
         for detail in details[:MAX_SAMPLE_DETAILS]:
             if not isinstance(detail, dict) or detail.get("hashrate_unit") != "H/s":
                 continue
+            # Legacy per-window counters cannot be reinterpreted as an H/s
+            # integral. Inactive ledger entries keep their ordinary ACK path.
+            if (is_retired_miner(detail.get("miner_type"))
+                    or {"workload_source", "workload_sample_id", "workload_delta_work"}.intersection(detail)):
+                continue
             coin = canonical_workload_coin(
                 detail.get("coin"), allow_pearl_aliases=True,
             )
@@ -385,28 +329,13 @@ class PearlWorkloadCounters:
             series = (coin, algorithm)
             readings[series] = readings.get(series, Decimal(0)) + rate
             context = observations.setdefault(series, {
-                "observed_at": sample_time, "sessions": set(), "native_samples": [],
-                "native_only": True, "native_declared": False,
+                "observed_at": sample_time, "sessions": set(),
             })
             context["observed_at"] = min(context["observed_at"], sample_time)
             context["sessions"].add(sample_session)
-            native_sample = None
-            if detail.get("workload_source") == "seine_stats_window":
-                context["native_declared"] = True
-                sample_id = detail.get("workload_sample_id")
-                delta = _decimal_rate(detail.get("workload_delta_work"))
-                if (isinstance(sample_id, str) and re.fullmatch(r"[0-9a-f]{64}", sample_id)
-                        and delta is not None and delta <= _MAX_WORK_TOTAL):
-                    source = (_safe_text(detail.get("role"), 32) or "", sample_session)
-                    native_sample = source, _Sample(sample_time, rate, sample_session, sample_id), delta
-            else:
-                context["native_only"] = False
-            context["native_samples"].append(native_sample)
 
         for series in set(self._previous) - set(readings):
             self._previous.pop(series, None)
-        for series in set(self._native_previous) - set(readings):
-            self._native_previous.pop(series, None)
 
         self._set_active(set(readings))
         blocked = 0
@@ -417,7 +346,6 @@ class PearlWorkloadCounters:
             sessions = sorted(context["sessions"])
             session_id = (sessions[0] if len(sessions) == 1 else
                           hashlib.sha256("\n".join(sessions).encode()).hexdigest())
-            samples = context["native_samples"]
             counter = self._counters.get(series)
             new_counter = counter is None
             if counter is None:
@@ -440,17 +368,6 @@ class PearlWorkloadCounters:
                 self._counters[series] = counter
                 if self._ack_supported is not False:
                     self._baselines[series] = counter.report()
-            if context["native_declared"]:
-                self._previous.pop(series, None)
-                if context["native_only"]:
-                    self._observe_native_samples(
-                        series, [sample for sample in samples if sample is not None],
-                        counter, new_counter=new_counter,
-                    )
-                else:
-                    self._native_previous.pop(series, None)
-                continue
-            self._native_previous.pop(series, None)
             if not new_counter and observed_at <= counter.observed_at:
                 # A stopped or invalid series has no adjacent sample. Cached
                 # timestamps must not re-establish its integration anchor.

@@ -39,6 +39,7 @@ from .agent_updates import (
     resume_pending_agent_update_miner,
     reconcile_confirmed_release_root,
 )
+from .bootstrap_health import BootstrapHealth
 from .commands import (
     Command, CommandExecutor, CommandOutcome, CommandRejected,
 )
@@ -135,6 +136,9 @@ class AgentRuntime:
         )
         self.stop_event = threading.Event()
         self._signal_stop_requested = False
+        self._bootstrap_health = BootstrapHealth()
+        self._update_handoff = False
+        self._receipt_backoff: dict[tuple[str, str], float] = {}
         self.state: AgentState | None = None
         self._workload_counters = PearlWorkloadCounters()
         self._host_data_sampler = HostDataSampler(self._collect_host_data)
@@ -529,6 +533,27 @@ class AgentRuntime:
         save_state(self.config.state_file, state, self.config.command_history_limit)
         return api_result
 
+    def _exit_for_handoff(self, command_id: str, *, windows_v2: bool = False) -> None:
+        # The result is durable and the independent activator owns recovery.
+        # No further control requests, root sync or diagnostics may delay exit.
+        self._update_handoff = True
+        if windows_v2 is True:
+            # Guard shutdown of this process only. Never signal the launcher,
+            # a potentially recycled PID, the active miner or another service.
+            # Keep the daemon guard alive through interpreter teardown too.
+            try:
+                deadline = threading.Timer(25.0, os._exit, args=(0,))
+                deadline.daemon = True
+                deadline.start()
+            except RuntimeError:
+                LOGGER.warning("handoff exit deadline unavailable",
+                               extra={"event": "agent_update_exit_guard_unavailable"})
+        self.request_stop()
+        LOGGER.info("Agent handing off to verified updater", extra={
+            "event": "agent_update_exit_requested", "command_id": command_id,
+            "pid": os.getpid(), "windows_v2": windows_v2,
+        })
+
     def _finish_staged_activation(
         self,
         state: AgentState,
@@ -566,7 +591,7 @@ class AgentRuntime:
                     if arm_staged_agent_update(
                         self.config, state, command.command_id, response
                     ):
-                        self.request_stop()
+                        self._exit_for_handoff(command.command_id)
                 elif isinstance(result.get("activation_id"), str):
                     reason = (
                         f"controller rejected activation result: {report_error}"
@@ -582,36 +607,31 @@ class AgentRuntime:
             except AgentUpdateError as exc:
                 raise OSError(str(exc)) from exc
         else:
-            # Windows: the fixed v1 updater is already scheduled, so this
-            # process exiting is what keeps its 75s confirmation window
-            # alive.  ``running`` and the storage receipts ``queued`` /
-            # ``dispatched`` all mean the staged result is durably in the
-            # controller, matching the Linux arm/exit acceptance set; a
-            # terminal receipt is logged and left to the updater's rollback
-            # instead of silently blocking the activation path.
-            accepted = report_error is not None or accepted_status in {
-                "running",
-                "queued",
-                "dispatched",
+            if replayed:
+                # The result can belong to an already restored old instance.
+                return
+            # Only a definitively accepted stage can arm v2. A legacy helper
+            # already owns its activation on ambiguous transport loss.
+            accepted = report_error is None and accepted_status in {
+                "running", "queued", "dispatched",
             }
-            if (
-                report_error is None
-                and not accepted
-                and not replayed
-            ):
-                LOGGER.warning(
-                    "controller did not accept staged Agent activation",
-                    extra={
-                        "event": "agent_update_stage_rejected",
-                        "command_id": command.command_id,
-                        "status": accepted_status,
-                    },
+            try:
+                v2 = self.update_manager.finish_windows_handoff(
+                    state, command.command_id, response, accepted=accepted,
                 )
-            if not replayed and accepted:
-                # A cached Windows result may belong to an already restored
-                # old Agent. Only a newly staged updater may ask this
-                # process to exit.
-                self.request_stop()
+            except (OSError, AgentUpdateError) as exc:
+                raise OSError("Windows updater could not confirm handoff") from exc
+            if accepted or (not v2 and report_error is not None
+                            and _controller_result_response_is_ambiguous(report_error)):
+                self._exit_for_handoff(command.command_id, windows_v2=v2)
+            else:
+                LOGGER.warning("controller did not accept staged Agent activation",
+                               extra={"event": "agent_update_stage_rejected",
+                                      "command_id": command.command_id, "status": accepted_status})
+                if v2 and isinstance(result.get("activation_id"), str):
+                    resume_managed_miner_after_update(
+                        self.config, state, command.command_id, result["activation_id"]
+                    )
 
     def _post_command_response(
         self,
@@ -913,6 +933,9 @@ class AgentRuntime:
             # downloads and update activation have their own transactions.
             host = self._host_data()
             inventory = host.get("inventory")
+            monitor = getattr(self.executor, "oc", None)
+            if monitor is not None and isinstance(inventory, dict) and monitor.snapshot():
+                inventory["oc_manager"] = monitor.snapshot()
             self._workload_counters.observe(host, state)
             workload_counters = self._workload_counters.heartbeat_reports()
             if workload_counters:
@@ -928,13 +951,28 @@ class AgentRuntime:
             )
             self._merge_heartbeat_maintenance_hints(raw_hints)
             commands = self.client.heartbeat(state, host)
+            if getattr(self.client, "heartbeat_accepted", None) is False:
+                # Stale or empty success responses cannot attest to a slot or
+                # authorize commands from another session.
+                return 0
             self._adopt_controller_node()
+            if monitor is not None and self._allow_local_maintenance:
+                monitor.start()
+                if isinstance(inventory, dict) and isinstance(inventory.get("mining_status"), dict):
+                    monitor.feed(inventory["mining_status"])
             workload_acks = getattr(self.client, "workload_counter_acks", None)
             workload_ack_supported = getattr(self.client, "workload_ack_supported", None)
             if isinstance(workload_ack_supported, bool):
                 self._workload_counters.note_ack_support(workload_ack_supported)
             self._workload_counters.acknowledge(workload_acks)
             if self._allow_local_maintenance:
+                try:
+                    self._bootstrap_health.note(self.config, state)
+                except Exception as exc:
+                    LOGGER.warning("bootstrap confirmation deferred", extra={
+                        "event": "bootstrap_confirmation_deferred",
+                        "error_type": type(exc).__name__,
+                    })
                 pending_hint = (
                     self._heartbeat_maintenance_hints.get("pending_agent_update")
                     is True
@@ -1032,6 +1070,9 @@ class AgentRuntime:
             activation_id = response.get("result", {}).get("activation_id")
             if not isinstance(activation_id, str):
                 raise OSError("Agent update rollback receipt has no activation id")
+            key = (command_id, activation_id)
+            if time.monotonic() < self._receipt_backoff.get(key, 0.0):
+                continue
             # Best effort only: a locally stuck miner resume must never stop
             # the controller from learning that this device is back on the old
             # version.  The retained marker is retried every heartbeat by
@@ -1047,7 +1088,22 @@ class AgentRuntime:
                 )
             except AgentUpdateError as exc:
                 resume_error = exc
-            accepted_status = self.client.post_result(state, command_id, response)
+            try:
+                accepted_status = self.client.post_result(state, command_id, response)
+            except ControllerRequestError as exc:
+                if not exc.response_received or exc.http_status not in {404, 409}:
+                    raise
+                # An unresolved audit conflict is not proof of acceptance.
+                # Keep it for reconciliation without starving newer receipts.
+                if len(self._receipt_backoff) >= 128:
+                    self._receipt_backoff.pop(next(iter(self._receipt_backoff)))
+                self._receipt_backoff[key] = time.monotonic() + 900
+                LOGGER.warning("rollback receipt requires reconciliation", extra={
+                    "event": "agent_update_rollback_deferred",
+                    "command_id": command_id, "http_status": exc.http_status,
+                })
+                continue
+            self._receipt_backoff.pop(key, None)
             if accepted_status in {"succeeded", "cancelled", "expired"}:
                 # A late rollback receipt cannot change an already-terminal
                 # controller command.  Consume it so the stale local receipt
@@ -1277,6 +1333,7 @@ class AgentRuntime:
     def _stop_optional_services(self) -> None:
         services = (
             ("host_data", self._host_data_sampler.close),
+            ("oc_manager", getattr(getattr(self.executor, "oc", None), "close", lambda: None)),
         )
         for name, stop in services:
             try:
@@ -1355,7 +1412,11 @@ class AgentRuntime:
                 )
                 try:
                     count = self.heartbeat_once(state)
+                    if self._update_handoff:
+                        return
                 except Exception as exc:
+                    if self._update_handoff:
+                        return
                     failures += 1
                     LOGGER.error(
                         "heartbeat failed",
@@ -1451,7 +1512,7 @@ class AgentRuntime:
                     if failures == 0
                     else min(interval, MAX_HEARTBEAT_FAILURE_RETRY_SECONDS)
                 )
-                if self._fast_activation_window:
+                if self._fast_activation_window or self._bootstrap_health.waiting:
                     # Two authenticated heartbeats must confirm the running
                     # replacement well inside the fixed updater's rollback
                     # window; the normal cadence resumes once reported.

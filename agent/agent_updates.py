@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 
 import psutil
 
+from .bootstrap_pairs import BOOTSTRAP_V2_PAIRS
 from .config import AgentConfig
 from .fsutil import is_link_or_reparse
 from .external_process import external_process_environment
@@ -95,6 +96,10 @@ UPDATE_DISK_HEADROOM_SIZE_MULTIPLIER = 2.5
 # recovery: act only well after the trusted updater itself would have rolled
 # the activation back, so a live updater is never raced.
 LINUX_UPDATER_CONFIRMATION_SECONDS = 90.0
+# Advisory progress is only reusable by this Agent instance. A replacement
+# that dies after its first heartbeat cannot lend that beat to its successor.
+# No change to the durable confirmation or to either updater's wire format.
+_HEALTH_INSTANCE = uuid.uuid4().hex
 LINUX_UPDATER_PREPARE_SECONDS = 120.0
 LINUX_ACTIVATION_EXTRA_GRACE_SECONDS = 120.0
 PORTABLE_UPDATER_CONFIRMATION_SECONDS = 75.0
@@ -668,6 +673,10 @@ def _agent_update_readiness_error_code(exc: AgentUpdateError) -> str:
     """Classify a local update failure without exposing paths or ACL details."""
 
     message = str(exc).casefold()
+    if "bootstrap pair" in message:
+        return "bootstrap_pair_mismatch"
+    if "bootstrap maintenance" in message:
+        return "bootstrap_maintenance"
     if "autostart acl protection has not been installed" in message:
         return "marker_missing"
     if "acl marker" in message:
@@ -732,22 +741,50 @@ def _agent_update_bootstrap_metadata(
             raise AgentUpdateError(
                 "trusted bootstrap component could not be hashed"
             ) from exc
+    pair = (launcher_sha256, updater_sha256)
+    is_v2 = pair in BOOTSTRAP_V2_PAIRS.get(platform_name, ())
+    if not is_v2 and root is not None:
+        # Never label a damaged v2 pair as a healthy v1 installation. Legacy
+        # readers may inspect a v1 layout, but the frozen 0.9 Agent must not
+        # stage an update through an unpinned helper.
+        known = BOOTSTRAP_V2_PAIRS.get(platform_name, ())
+        if getattr(sys, "frozen", False) or any(
+            a == launcher_sha256 or b == updater_sha256 for a, b in known
+        ):
+            raise AgentUpdateError("protected Bootstrap pair does not match a trusted release")
     return {
-        "schema_version": AGENT_BOOTSTRAP_SCHEMA_VERSION,
-        "protocol": AGENT_BOOTSTRAP_PROTOCOL,
+        "schema_version": 2 if is_v2 else AGENT_BOOTSTRAP_SCHEMA_VERSION,
+        "protocol": "agent_bootstrap.v2" if is_v2 else AGENT_BOOTSTRAP_PROTOCOL,
         "platform": platform_name,
         "launcher": {
             "name": launcher_name,
-            "protocol_version": AGENT_LAUNCHER_PROTOCOL_VERSION,
+            "protocol_version": 2 if is_v2 else AGENT_LAUNCHER_PROTOCOL_VERSION,
             "sha256": launcher_sha256,
         },
         "updater": {
             "name": updater_name,
-            "protocol_version": AGENT_UPDATER_PROTOCOL_VERSION,
+            "protocol_version": 2 if is_v2 else AGENT_UPDATER_PROTOCOL_VERSION,
             "sha256": updater_sha256,
         },
         "immutable": True,
     }
+
+
+def _require_idle_bootstrap(data: Path) -> None:
+    # Do not race a local maintenance writer or rollback confirmation window.
+    markers = [data / "bootstrap-maintenance.json"]
+    if data == LINUX_DATA_ROOT:
+        markers.append(LINUX_PROGRAM_ROOT / ".bootstrap-maintenance")
+    else:
+        markers.append(data / "bootstrap-v2" / "transaction.json")
+    for marker in markers:
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise AgentUpdateError("cannot verify bootstrap maintenance status") from exc
+        raise AgentUpdateError("bootstrap maintenance is in progress")
 
 
 def agent_update_readiness(config: AgentConfig) -> dict[str, Any]:
@@ -772,6 +809,7 @@ def agent_update_readiness(config: AgentConfig) -> dict[str, Any]:
             system_name=system_name,
             root=root,
         )
+        _require_idle_bootstrap(config.state_file.parent)
     except AgentUpdateError as exc:
         return {
             "schema_version": AGENT_UPDATE_READINESS_SCHEMA_VERSION,
@@ -1922,6 +1960,7 @@ def arm_staged_agent_update(
     ):
         raise AgentUpdateError("Linux updater readiness marker does not match activation")
 
+    _require_idle_bootstrap(data_root)
     arm_path = job / "activation-arm.json"
     arm = {
         "schema_version": 1,
@@ -2075,6 +2114,8 @@ class AgentUpdateManager:
         self.popen_factory = popen_factory
         self.preflight_runner = preflight_runner
         self.process_factory = process_factory
+        # Volatile by design: replay after restart must never arm a stale job.
+        self._windows_handoff: tuple[Path, str, str, str, str, Any] | None = None
         self.managed_miner_factory = managed_miner_factory or (
             lambda agent_config: ManagedMinerManager(
                 agent_config,
@@ -2082,6 +2123,45 @@ class AgentUpdateManager:
                 system_name=self.system_name,
             )
         )
+
+    def finish_windows_handoff(
+        self, state: AgentState, command_id: str, response: Mapping[str, Any], *, accepted: bool
+    ) -> bool:
+        """Authorize the exact live helper that became ready in this process."""
+        pending = self._windows_handoff
+        if pending is None:
+            if getattr(sys, "frozen", False):
+                raise AgentUpdateError("no Windows updater owns this handoff")
+            return False
+        job, activation, command, agent_id, version, helper = pending
+        result = response.get("result")
+        if (not isinstance(result, dict) or response.get("status") != "succeeded"
+                or result.get("activation_scheduled") is not True
+                or result.get("activation_id") != activation or command_id != command
+                or state.agent_id != agent_id or result.get("version") != version
+                or state.command_history.get(command, {}).get("response") != response
+                or helper.poll() is not None):
+            raise AgentUpdateError("Windows handoff does not match the live staged activation")
+        root, _ = _portable_root(self.config)
+        _agent_update_bootstrap_metadata(system_name="Windows", root=root)
+        data = root / "data"
+        if accepted:
+            _require_idle_bootstrap(data)
+        expected = data / "agent-updates" / "staged" / activation
+        if job != expected or any(_is_link_or_reparse(p) or not p.is_dir()
+                                  for p in (expected.parent.parent, expected.parent, expected)):
+            raise AgentUpdateError("Windows handoff directory changed")
+        arm = job / "activation-arm.json"
+        abort = job / "activation-abort.json"
+        if os.path.lexists(arm) or os.path.lexists(abort):
+            raise AgentUpdateError("Windows handoff already decided")
+        _atomic_json(arm if accepted else abort, {
+            "schema_version": 1, "version": version, "activation_id": activation,
+            "command_id": command, "agent_id": agent_id,
+            "armed": accepted, "updater_pid": int(helper.pid),
+        })
+        self._windows_handoff = None
+        return True
 
     def _stage_linux(
         self,
@@ -2097,6 +2177,8 @@ class AgentUpdateManager:
             frozen=self.frozen,
             root_override=self.portable_root,
         )
+        _agent_update_bootstrap_metadata(system_name="Linux", root=root)
+        _require_idle_bootstrap(data_root)
         activation_id = uuid.uuid4().hex
         jobs_root = data_root / "agent-updates" / "staged"
         job = jobs_root / activation_id
@@ -2440,6 +2522,9 @@ class AgentUpdateManager:
             root_override=self.portable_root,
         )
 
+        boot = _agent_update_bootstrap_metadata(system_name="Windows", root=root)
+        _require_idle_bootstrap(root / "data")
+        require_arm = boot["protocol"] == "agent_bootstrap.v2"
         activation_id = uuid.uuid4().hex
         jobs_root = root / "data" / "agent-updates" / "staged"
         job = jobs_root / activation_id
@@ -2493,6 +2578,9 @@ class AgentUpdateManager:
 
             trusted_updater = root / UPDATE_SCRIPT_NAME
             shutil.copyfile(trusted_updater, updater_copy)
+            if _sha256_file(updater_copy) != boot["updater"]["sha256"]:
+                raise AgentUpdateError("fixed updater changed while staging")
+            _require_idle_bootstrap(root / "data")
             system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
             if not system_root:
                 raise AgentUpdateError("Windows SystemRoot is unavailable")
@@ -2526,6 +2614,8 @@ class AgentUpdateManager:
                 "-ReadyPath",
                 str(ready_path),
             ]
+            if require_arm:
+                argv.append("-RequireArm")
             # Windows PowerShell 5.1 can exit successfully without executing
             # its script when launched with DETACHED_PROCESS.  A new process
             # group plus job breakaway is sufficient for the updater to
@@ -2606,6 +2696,11 @@ class AgentUpdateManager:
                     )
                 time.sleep(0.1)
             updater_ready = True
+            if require_arm:
+                self._windows_handoff = (
+                    job, activation_id, command_id, state.agent_id,
+                    metadata["version"], updater_process,
+                )
         except Exception as stage_error:
             if updater_process is not None:
                 try:
@@ -2814,6 +2909,7 @@ def _linux_note_pending_agent_heartbeat(
             and type(previous.get("schema_version")) is int
             and previous.get("schema_version") == 1
             and previous.get("version") == metadata["version"]
+            and previous.get("instance") == _HEALTH_INSTANCE
             and previous.get("activation_id") == metadata["activation_id"]
             and previous.get("command_id") == metadata["command_id"]
             and previous.get("agent_id") == state.agent_id
@@ -2833,7 +2929,7 @@ def _linux_note_pending_agent_heartbeat(
     count = min(count + 1, 2)
     _atomic_json(
         progress_path,
-        {"schema_version": 1, **metadata, "health_heartbeats": count},
+        {"schema_version": 1, **metadata, "instance": _HEALTH_INSTANCE, "health_heartbeats": count},
         # Reconstructible progress: publish a complete file without waiting
         # for the filesystem journal. Final confirmation remains durable.
         durable_file=False,
@@ -2928,11 +3024,16 @@ def note_pending_agent_heartbeat(
         previous = json.loads(progress_path.read_text(encoding="utf-8"))
         if (
             isinstance(previous, dict)
+            and type(previous.get("schema_version")) is int
+            and previous.get("schema_version") == 1
+            and previous.get("version") == metadata["version"]
+            and previous.get("instance") == _HEALTH_INSTANCE
             and previous.get("activation_id") == metadata["activation_id"]
             and previous.get("command_id") == metadata["command_id"]
             and previous.get("agent_id") == state.agent_id
             and isinstance(previous.get("health_heartbeats"), int)
             and not isinstance(previous.get("health_heartbeats"), bool)
+            and 0 <= previous["health_heartbeats"] <= 2
         ):
             count = int(previous["health_heartbeats"])
     except FileNotFoundError:
@@ -2945,6 +3046,7 @@ def note_pending_agent_heartbeat(
         {
             "schema_version": 1,
             **metadata,
+            "instance": _HEALTH_INSTANCE,
             "health_heartbeats": count,
         },
     )

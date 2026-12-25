@@ -675,19 +675,35 @@ class NvmlGpuOcBackend:
 
     def validate_memory_locks(self, settings: list[dict[str, Any]]) -> None:
         """Preflight UUID-bound miner targets before changing a running flight."""
+        self.preflight_controls([
+            {
+                "index": setting["index"],
+                "_expected_gpu_uuid": setting.get("_expected_gpu_uuid"),
+                "memory_clock_lock_mhz": setting["memory_clock_lock_mhz"],
+            }
+            for setting in settings
+        ])
+
+    def preflight_controls(self, settings: list[dict[str, Any]]) -> None:
+        """Check all UUID-bound launch targets, including deferred controls."""
+        if not isinstance(settings, list) or len(settings) > 32:
+            raise GpuOcError("invalid GPU preflight targets")
         if not settings:
             return
+        indices, identities = set(), set()
+        for row in settings:
+            if not isinstance(row, dict):
+                raise GpuOcError("invalid GPU preflight entry")
+            index, uuid = row.get("index"), row.get("_expected_gpu_uuid")
+            self._validate_expected_uuid(index, uuid)
+            if index in indices or uuid in identities:
+                raise GpuOcError("ambiguous GPU preflight targets")
+            indices.add(index)
+            identities.add(uuid)
         self._check(self._init(), "initialize NVML")
         try:
             for setting in settings:
-                index = setting["index"]
-                uuid = setting.get("_expected_gpu_uuid")
-                self._validate_expected_uuid(index, uuid)
-                self._preflight({
-                    "index": index,
-                    "_expected_gpu_uuid": uuid,
-                    "memory_clock_lock_mhz": setting["memory_clock_lock_mhz"],
-                })
+                self._preflight(setting)
         finally:
             self._shutdown()
 
@@ -1062,6 +1078,7 @@ class NvmlGpuOcBackend:
                     failure_target={"index": index, "field": "power_limit_w", "operation": "query"},
                 )
             plan["power_mw"] = requested
+            plan["max_power_mw"] = maximum.value
             plan["set_power"] = self._required_function(
                 "nvmlDeviceSetPowerManagementLimit",
                 [ctypes.c_void_p, ctypes.c_uint],
@@ -1272,12 +1289,13 @@ class NvmlGpuOcBackend:
     def _read_oc_values(
         self, handle: ctypes.c_void_p, setting: dict[str, Any], *,
         plan: dict[str, Any] | None = None,
+        full_sample: bool = False,
     ) -> dict[str, int | float]:
         """Sample the configured limit and offsets, plus *operating* clocks and watts."""
         values: dict[str, int | float] = {}
         index = setting["index"]
         for field in _CLOCK_OFFSET_SPECS:
-            if field not in setting:
+            if not full_sample and field not in setting:
                 continue
             offset = (plan or {}).get(f"{field}_plan", {}).get("current")
             if offset is None:
@@ -1298,34 +1316,40 @@ class NvmlGpuOcBackend:
             code = int(query(*args, ctypes.byref(value)))
             if code in _NVML_HARDWARE_FAULT_CODES:
                 self._check(code, f"read GPU {index} {key}")
-            if code == 0 and value.value:
+            if code == 0 and (value.value or key == "power_w"):
                 values[key] = value.value if clock_type is not None else value.value / 1000
 
-        if "power_limit_w" in setting:
+        if full_sample or "power_limit_w" in setting:
             sample("nvmlDeviceGetPowerManagementLimit", "power_limit_w")
+        if full_sample:
+            sample("nvmlDeviceGetPowerManagementDefaultLimit", "default_power_limit_w")
+            sample("nvmlDeviceGetEnforcedPowerLimit", "enforced_power_limit_w")
         for field, key in _CLOCK_READINGS.items():
-            if field in setting:
+            if full_sample or field in setting:
                 sample("nvmlDeviceGetClockInfo", key, 0 if field == "core_clock_lock_mhz" else 2)
         if plan is None:
             sample("nvmlDeviceGetPowerUsage", "power_w")
         return values
 
-    def _manual_fans_match(self, plan: dict[str, Any], requested: int) -> bool:
-        """An auto fan can briefly run at the requested speed. Check policy too."""
+    def _manual_fan_target(self, plan: dict[str, Any]) -> int | None:
+        """Return the target only when every fan uses the same manual policy."""
         signature = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]
         policy = self._optional_function("nvmlDeviceGetFanControlPolicy_v2", signature, ctypes.c_int)
         target = self._optional_function("nvmlDeviceGetTargetFanSpeed", signature, ctypes.c_int)
         if policy is None or target is None or not plan.get("fan_count"):
-            return False
+            return None
+        common: int | None = None
         for fan in range(plan["fan_count"]):
-            for query, expected in ((policy, 1), (target, requested)):
+            for query, expected in ((policy, 1), (target, common)):
                 value = ctypes.c_uint()
                 code = int(query(plan["handle"], ctypes.c_uint(fan), ctypes.byref(value)))
                 if code in _NVML_HARDWARE_FAULT_CODES:
                     self._check(code, f"read GPU {plan['index']} fan {fan}")
-                if code != 0 or value.value != expected:
-                    return False
-        return True
+                if code != 0 or (expected is not None and value.value != expected):
+                    return None
+                if query is target:
+                    common = value.value
+        return common
 
     def _verified_fields(self, plan: dict[str, Any], setting: dict[str, Any]) -> set[str]:
         """Only skip a prior same-UUID setting with supporting live evidence."""
@@ -1333,7 +1357,7 @@ class NvmlGpuOcBackend:
             return set()
         values = self._read_oc_values(plan["handle"], setting, plan=plan)
         verified = set()
-        if "fan_percent" in setting and self._manual_fans_match(plan, setting["fan_percent"]):
+        if "fan_percent" in setting and self._manual_fan_target(plan) == setting["fan_percent"]:
             verified.add("fan_percent")
         for field in _GPU_OC_FIELDS:
             reading = values.get(_CLOCK_READINGS.get(field, field))
@@ -1429,6 +1453,45 @@ class NvmlGpuOcBackend:
                 states[field] = "mismatch"
         return states
 
+    def restore_power_limit(self, index: int, gpu_uuid: str, watts: float) -> None:
+        """Single downward correction after confirmed loss of a power cap.
+
+        Do not use apply() here. Its normal rollback would write the default
+        again if the first setter failed. The caller owns retries and readback.
+        """
+        self._validate_expected_uuid(index, gpu_uuid)
+        if type(watts) not in (float, int) or not 0 < watts < 2**32 / 1000:
+            raise GpuOcError("invalid power recovery target")
+        self._check(self._init(), "initialize NVML")
+        try:
+            plan = self._preflight({
+                "_expected_gpu_uuid": gpu_uuid, "index": index, "power_limit_w": watts,
+            })
+            handle, target = plan["handle"], plan["power_mw"]
+            limits = []
+            for name in (
+                "nvmlDeviceGetPowerManagementDefaultLimit",
+                "nvmlDeviceGetPowerManagementLimit",
+                "nvmlDeviceGetEnforcedPowerLimit",
+            ):
+                query = self._required_function(
+                    name, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)],
+                )
+                value = ctypes.c_uint()
+                self._check(query(handle, ctypes.byref(value)), f"read GPU {index} {name}")
+                limits.append(value.value)
+            if (not target or len(set(limits)) != 1
+                    or not target + 10 < limits[0] <= plan["max_power_mw"]):
+                raise GpuOcError("GPU power cap loss is no longer confirmed")
+            self._verify_handle_uuid(handle, index, gpu_uuid)
+            self._check(
+                plan["set_power"](handle, ctypes.c_uint(target)),
+                f"restore GPU {index} power limit", write_attempted=True,
+                failure_target={"index": index, "field": "power_limit_w", "operation": "apply"},
+            )
+        finally:
+            self._shutdown()
+
     def apply(self, settings: list[dict[str, Any]]) -> dict[str, Any]:
         self._check(self._init(), "initialize NVML")
         journal: list[dict[str, Any]] = []
@@ -1496,7 +1559,10 @@ class NvmlGpuOcBackend:
                                 f"set GPU {index} fan {fan}",
                                 write_attempted=True,
                             )
-                    except Exception:
+                    except Exception as fan_error:
+                        if getattr(fan_error, "hardware_fault", False):
+                            incomplete_fan_reset = True
+                            raise
                         reset_fans: list[int] = []
                         for fan in reversed(attempted_fans):
                             try:
@@ -1511,6 +1577,8 @@ class NvmlGpuOcBackend:
                                 reset_fans.append(fan)
                             except Exception as rollback_exc:
                                 rollback_errors.append(rollback_exc)
+                                if getattr(rollback_exc, "hardware_fault", False):
+                                    break
                         if len(reset_fans) == plan["fan_count"]:
                             confirmed.append(self._field_setting(setting, "fan_percent"))
                         else:
@@ -1543,6 +1611,49 @@ class NvmlGpuOcBackend:
                 self._shutdown()
             except Exception:
                 pass
+
+    def _fan_reset_plan(self, handle: ctypes.c_void_p, index: int) -> dict[str, Any]:
+        get_count = self._required_function(
+            "nvmlDeviceGetNumFans", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)],
+        )
+        count = ctypes.c_uint()
+        self._check(get_count(handle, ctypes.byref(count)), f"query GPU {index} fans")
+        if not 1 <= count.value <= 32:
+            raise GpuOcError(f"GPU {index} reported an invalid controllable fan count")
+        return {
+            "fan_count": count.value,
+            "reset_fan": self._required_function(
+                "nvmlDeviceSetDefaultFanSpeed_v2", [ctypes.c_void_p, ctypes.c_uint],
+            ),
+        }
+
+    def release_fan_control(self, index: int, expected_uuid: str) -> None:
+        """Hand all owned fans back to firmware, even if speed reads have failed.
+
+        Unlike a failed user profile transition, a thermal safety release must
+        never restore an earlier manual speed on fans already released.
+        """
+        self._validate_expected_uuid(index, expected_uuid)
+        self._check(self._init(), "initialize NVML")
+        try:
+            handle = self._device(index)
+            self._verify_handle_uuid(handle, index, expected_uuid)
+            plan = self._fan_reset_plan(handle, index)
+            errors: list[GpuOcError] = []
+            for fan in range(plan["fan_count"]):
+                try:
+                    self._check(
+                        plan["reset_fan"](handle, ctypes.c_uint(fan)),
+                        f"reset GPU {index} fan {fan}", write_attempted=True,
+                    )
+                except GpuOcError as exc:
+                    errors.append(exc)
+                    if exc.hardware_fault:
+                        break
+            if errors:
+                raise self._recovery_error(errors[0], [], errors[1:], "failed")
+        finally:
+            self._shutdown()
 
     def reset(self, settings: list[dict[str, Any]]) -> dict[str, Any]:
         """Return only settings previously owned by RigPilot to driver defaults."""
@@ -1600,24 +1711,7 @@ class NvmlGpuOcBackend:
                         "nvmlDeviceResetMemoryLockedClocks", [ctypes.c_void_p]
                     )
                 if "fan_percent" in setting:
-                    get_num_fans = self._required_function(
-                        "nvmlDeviceGetNumFans",
-                        [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)],
-                    )
-                    fan_count = ctypes.c_uint()
-                    self._check(
-                        get_num_fans(handle, ctypes.byref(fan_count)),
-                        f"query GPU {index} fans",
-                    )
-                    if not 1 <= fan_count.value <= 32:
-                        raise GpuOcError(
-                            f"GPU {index} reported an invalid controllable fan count"
-                        )
-                    plan["fan_count"] = int(fan_count.value)
-                    plan["reset_fan"] = self._required_function(
-                        "nvmlDeviceSetDefaultFanSpeed_v2",
-                        [ctypes.c_void_p, ctypes.c_uint],
-                    )
+                    plan.update(self._fan_reset_plan(handle, index))
                     plan["set_fan"] = self._required_function(
                         "nvmlDeviceSetFanSpeed_v2",
                         [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint],

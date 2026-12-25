@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import re
 import secrets
 import tempfile
@@ -14,6 +15,9 @@ from pathlib import Path
 from typing import Any, Mapping
 from server.miner_adapters.validation import normalize_extra_args, parse_pool_endpoint
 from server.miner_adapters import is_retired_miner
+from server.miner_adapters.imported import (
+    POOL_SCHEMES as IMPORT_SCHEMES, validate_binding, validate_preset_pool, validate_values,
+)
 
 from .config import AgentConfig
 from .managed_miners import (
@@ -27,6 +31,7 @@ from .managed_miners import (
     validate_srb_dual_configuration,
 )
 from .miner_packages import (
+    controller_package_download_url,
     MinerPackageError,
     validate_package_metadata,
 )
@@ -68,10 +73,11 @@ def _text(
     return value
 
 
-def _validate_json(value: Any, label: str, *, max_bytes: int = 16_384, allow_extra_args: bool = False) -> None:
+def _validate_json(value: Any, label: str, *, max_bytes: int = 16_384,
+                   allow_extra_args: bool = False, allow_preset_args: bool = False) -> None:
     nodes = 0
 
-    def walk(item: Any, depth: int = 0, key_name: str | None = None) -> None:
+    def walk(item: Any, depth: int = 0, key_name: str | None = None, parent: str | None = None) -> None:
         nonlocal nodes
         nodes += 1
         if nodes > 512 or depth > 5:
@@ -82,14 +88,17 @@ def _validate_json(value: Any, label: str, *, max_bytes: int = 16_384, allow_ext
             for key, nested in item.items():
                 if not isinstance(key, str) or not 1 <= len(key) <= 64:
                     raise MiningCommandError(f"{label} has an invalid key")
-                walk(nested, depth + 1, key)
+                walk(nested, depth + 1, key, key_name)
         elif isinstance(item, list):
             if len(item) > 64:
                 raise MiningCommandError(f"{label} has too many items")
             for nested in item:
                 walk(nested, depth + 1)
         elif isinstance(item, str):
-            if allow_extra_args and depth == 1 and key_name == "extra_args":
+            if key_name == "extra_args" and (
+                (allow_extra_args and depth == 1)
+                or (allow_preset_args and depth == 2 and parent == "preset_options")
+            ):
                 try:
                     normalize_extra_args(item)
                 except ValueError as exc:
@@ -108,14 +117,41 @@ def _validate_json(value: Any, label: str, *, max_bytes: int = 16_384, allow_ext
         # The separately bounded native text field allows 4096 Unicode
         # characters. Do not charge JSON's ASCII escaping against the legacy
         # option envelope; all other values keep the existing byte limit.
-        envelope = dict(value) if allow_extra_args and isinstance(value, dict) else value
+        envelope = dict(value) if (allow_extra_args or allow_preset_args) and isinstance(value, dict) else value
         if allow_extra_args and isinstance(envelope, dict) and "extra_args" in envelope:
             envelope["extra_args"] = ""
+        if allow_preset_args and isinstance(envelope, dict):
+            options = envelope.get("preset_options")
+            if isinstance(options, dict) and "extra_args" in options:
+                envelope["preset_options"] = {**options, "extra_args": ""}
         encoded = json.dumps(envelope, allow_nan=False, separators=(",", ":")).encode()
     except (TypeError, ValueError) as exc:
         raise MiningCommandError(f"{label} is not valid JSON") from exc
     if len(encoded) > max_bytes:
         raise MiningCommandError(f"{label} is too large")
+
+
+def _flight_script_extra(value: dict, label: str) -> dict:
+    """Permit multiline source only for the four independently recompiled members."""
+    try:
+        extra = validate_managed_extra_config("imported", value, label)
+        adapter = extra["adapter"]
+        sources = adapter["scripts"]
+        if (not isinstance(sources, dict) or set(sources) != {
+                "h-manifest.conf", "h-config.py", "h-run.py", "h-stats.py"}
+                or not all(isinstance(body, str) for body in sources.values())):
+            raise ValueError("invalid flight script files")
+        sizes = [len(body.encode("utf-8")) for body in sources.values()]
+        if max(sizes) > 4096 or sum(sizes) > 8192:
+            raise ValueError("oversized flight script")
+        # Charge the UTF-8 wire bytes, including escaped newlines. All other
+        # fields retain the existing scalar, depth and object size checks.
+        charge = len(json.dumps(sources, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) - 2
+        projected = {**extra, "adapter": {**adapter, "scripts": {}}}
+        _validate_json(projected, label, max_bytes=16_384 - charge, allow_preset_args=True)
+    except (ManagedMinerError, TypeError, KeyError, ValueError, RecursionError) as exc:
+        raise MiningCommandError(f"{label} has invalid flight script data") from exc
+    return extra
 
 
 def _pool_url(
@@ -205,7 +241,8 @@ def _mining_leg(
             f"{label}.miner_type must be a canonical string or null"
         )
     adapter = MINER_ADAPTERS.get(miner_type) if miner_type is not None else None
-    if miner_type is not None and adapter is None:
+    imported = miner_type == "imported"
+    if miner_type is not None and adapter is None and not imported:
         if is_retired_miner(miner_type):
             raise MiningCommandError(f"{label}.{miner_type} is retired; select an active miner")
         raise MiningCommandError(f"{label}.miner_type is unsupported")
@@ -236,7 +273,7 @@ def _mining_leg(
         allowed_schemes=(
             frozenset(adapter.pool_schemes)
             if adapter is not None
-            else frozenset(_POOL_SCHEMES)
+            else frozenset(IMPORT_SCHEMES) if imported else frozenset(_POOL_SCHEMES)
         ),
     )
     profile = _text(
@@ -282,7 +319,10 @@ def _mining_leg(
     extra = raw["extra_config"]
     if not isinstance(extra, dict):
         raise MiningCommandError(f"{label}.extra_config must be an object")
-    _validate_json(extra, f"{label}.extra_config", allow_extra_args=miner_type is not None)
+    if imported:
+        extra = _flight_script_extra(extra, f"{label}.extra_config")
+    else:
+        _validate_json(extra, f"{label}.extra_config", allow_extra_args=miner_type is not None)
     if miner_type is None:
         unknown_keys = set(extra) - config.flight_sheet_extra_key_allowlist
         if unknown_keys:
@@ -290,7 +330,7 @@ def _mining_leg(
                 f"{label}.extra_config keys are not locally allowed: "
                 + ", ".join(sorted(unknown_keys))
             )
-    else:
+    elif not imported:
         try:
             extra = validate_managed_extra_config(
                 miner_type, extra, f"{label}.extra_config"
@@ -313,6 +353,23 @@ def _mining_leg(
                 f"{label}.miner_package.id must identify a controller-managed "
                 f"{miner_type} official or test package"
             )
+    if imported:
+        from .imported_runtime import check_script_support
+        try:
+            spec = validate_binding(extra, package, algorithm, profile)
+            check_script_support(spec)
+            if coin.upper() not in spec["coins"]:
+                raise MiningCommandError("unsupported coin for this flight script")
+            validate_preset_pool(spec, pool, coin)
+            if (platform.system().lower() != spec["platform"] or execution_mode != "native"
+                    or devices or label != "primary"
+                    or not controller_package_download_url(package["download_url"], config, package["id"])):
+                raise MiningCommandError("imported miner requires the intended native platform and controller")
+            if "password" not in spec["launch"]["flags"] and password:
+                raise MiningCommandError("imported miner does not use pool passwords")
+        except (ValueError, MinerPackageError) as exc:
+            raise MiningCommandError(str(exc)) from exc
+    elif miner_type is not None:
         required_capability = "wsl_gpu" if execution_mode == "wsl" else "native"
         assert adapter is not None
         if required_capability not in adapter.capabilities:
@@ -365,6 +422,7 @@ def validate_flight_sheet(
     base_fields = {"flight_sheet_id", "name", "worker_name", "primary", "secondary"}
     allowed_fields = base_fields | {
         "gpu_oc",
+        "oc_plan",
         "secondary_mode",
         FLIGHT_RUNTIME_FINGERPRINT_FIELD,
     }
@@ -421,6 +479,10 @@ def validate_flight_sheet(
         secondary = _mining_leg(raw_secondary, config, label="secondary")
     else:
         raise MiningCommandError("secondary must be an object or null")
+    if primary.get("miner_type") == "imported" and (
+        secondary is not None or payload.get("gpu_oc") is not None
+    ):
+        raise MiningCommandError("imported miner supports a single primary without CLI OC")
     if secondary is None and secondary_mode != "integrated":
         raise MiningCommandError(
             "independent secondary_mode requires a secondary mining leg"
@@ -491,6 +553,12 @@ def validate_flight_sheet(
                     "or two GPU legs with disjoint device indices"
                 )
     raw_gpu_oc = payload.get("gpu_oc")
+    if primary.get("miner_type") == "imported":
+        try:
+            validate_values(primary["wallet_address"], worker_name, primary["pool_password"],
+                            primary["extra_config"]["adapter"])
+        except ValueError as exc:
+            raise MiningCommandError(str(exc)) from exc
     if raw_gpu_oc is None:
         gpu_oc = None
     else:
@@ -587,6 +655,17 @@ def validate_flight_sheet(
         result["secondary_mode"] = secondary_mode
     if isinstance(runtime_fingerprint, str):
         result[FLIGHT_RUNTIME_FINGERPRINT_FIELD] = runtime_fingerprint
+    if "oc_plan" in payload:
+        if gpu_oc is not None:
+            raise MiningCommandError("OC manager and miner OC cannot share a flight")
+        validate_oc_plan(payload["oc_plan"], config)
+        if payload["oc_plan"] and not any(
+            leg and leg.get("miner_type") and leg_effective_resource(leg) == "gpu"
+            for leg in (primary, secondary)
+        ):
+            raise MiningCommandError("OC plan requires a managed GPU miner")
+        # Keep the plan outside the miner's persisted arguments. A future
+        # restart must receive fresh UUID bindings from the controller.
     return result
 
 
@@ -697,6 +776,10 @@ def validate_gpu_profile(
     if is_device_patch:
         mode = payload.get("mode")
         protocol_fields = {"mode", "expected_gpu_uuid"}
+        if "oc_manager" in payload:
+            if mode != "replace_one":
+                raise MiningCommandError("OC manager requires a per-device replacement")
+            protocol_fields.add("oc_manager")
         if mode in {"replace_one", "reset_one"}:
             protocol_fields.add("previous_index")
         _exact(payload, base_fields | protocol_fields)
@@ -785,4 +868,70 @@ def validate_gpu_profile(
         raise MiningCommandError(
             "GPU OC rows cannot mix legacy indices and model matchers"
         )
+    if "oc_manager" in payload:
+        validate_oc_options(payload["oc_manager"], settings[0], config)
     return vendor, settings
+
+
+def validate_oc_options(value: Any, setting: Mapping[str, Any], config: AgentConfig) -> None:
+    required = {"intent_id", "source", "policy", "manual"}
+    if (not isinstance(value, dict) or not required <= value.keys()
+            or value.keys() - required - {"power_only"}
+            or not isinstance(value["intent_id"], str)
+            or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", value["intent_id"])
+            or value["source"] not in ("device", "algorithm", "flight", "default")
+            or type(value["manual"]) is not bool
+            or type(value.get("power_only", False)) is not bool):
+        raise MiningCommandError("invalid OC manager request")
+    if value.get("power_only") and (not value["manual"] or set(setting) != {"index", "power_limit_w"}):
+        raise MiningCommandError("power recovery accepts only the requested power limit")
+    policy = value["policy"]
+    if not isinstance(policy, dict) or set(policy) - {
+        "delay_seconds", "wait_for_load", "recover_power", "fan"
+    }:
+        raise MiningCommandError("unknown OC policy")
+    delay = policy.get("delay_seconds", 0)
+    if type(delay) is not int or (delay != 0 and not 10 <= delay <= 300):
+        raise MiningCommandError("OC delay must be 0 or 10 to 300 seconds")
+    for option in ("wait_for_load", "recover_power"):
+        if type(policy.get(option, False)) is not bool:
+            raise MiningCommandError(f"{option} must be boolean")
+    fan = policy.get("fan")
+    if fan is None:
+        return
+    required_fan = {"target_c", "min_percent", "max_percent"}
+    if ("fan_percent" in setting or not isinstance(fan, dict) or not required_fan <= fan.keys()
+            or fan.keys() - required_fan - {"memory_target_c"}):
+        raise MiningCommandError("automatic fan requires a separate bounded temperature policy")
+    def bounded(key: str, lo: int, hi: int) -> None:
+        if type(fan[key]) is not int or not lo <= fan[key] <= hi:
+            raise MiningCommandError(f"automatic fan {key} is outside the local range")
+    bounded("target_c", 40, 85)
+    if fan.get("memory_target_c") is not None:
+        bounded("memory_target_c", 50, 100)
+    bounded("min_percent", max(30, config.gpu_fan_min_percent), 100)
+    bounded("max_percent", fan["min_percent"], min(100, config.gpu_fan_max_percent))
+
+
+def validate_oc_plan(plan: Any, config: AgentConfig) -> None:
+    if (not config.allow_gpu_oc or not config.managed_mining_enabled
+            or not isinstance(plan, list) or len(plan) > 32):
+        raise MiningCommandError("invalid or disabled OC plan")
+    uuids: set[str] = set()
+    indices: set[int] = set()
+    for row in plan:
+        if not isinstance(row, dict) or set(row) != {"expected_gpu_uuid", "setting", "oc_manager"}:
+            raise MiningCommandError("invalid OC plan row")
+        uid = row["expected_gpu_uuid"]
+        _, settings = validate_gpu_profile({
+            "gpu_profile_id": "device-oc-plan", "name": "OC", "vendor": "nvidia",
+            "mode": "replace_one", "previous_index": 0, "expected_gpu_uuid": uid,
+            "settings": [row["setting"]], "oc_manager": row["oc_manager"],
+        }, config)
+        opts = row["oc_manager"]
+        index = settings[0]["index"]
+        if (opts["manual"] or opts.get("power_only") or uid != uid.strip()
+                or uid.casefold() in uuids or index in indices):
+            raise MiningCommandError("OC plan must have distinct targets without manual overrides")
+        uuids.add(uid.casefold())
+        indices.add(index)

@@ -453,6 +453,7 @@ class RigPilotClient:
 
     def heartbeat(self, state: AgentState, host: dict[str, Any]) -> list[Any]:
         # A failed request or a legacy/empty response cannot reuse an earlier ACK.
+        self.heartbeat_accepted = False
         self.workload_counter_acks = None
         self.workload_ack_supported = None
         self.restore_controller_node(state)
@@ -538,6 +539,24 @@ class RigPilotClient:
             "inventory": inventory,
             "workload_counters": workload_counters,
         }
+        if "oc_manager" in inventory:
+            # Account for requests' default JSON encoding and retain liveness
+            # on very large rigs. History is optional, identity and commands
+            # are not. Never mutate the worker's published observation.
+            try:
+                report = inventory["oc_manager"]
+                size = len(json.dumps(body, allow_nan=False))
+                if size > 290_000 or len(json.dumps(report, allow_nan=False)) > 96 * 1024:
+                    trimmed = {"version": 1, "rows": [
+                        {k: v for k, v in row.items() if k not in ("stable", "events", "policy")}
+                        for row in report["rows"]
+                    ]}
+                    inventory["oc_manager"] = trimmed
+                    if (len(json.dumps(body, allow_nan=False)) > 290_000
+                            or len(json.dumps(trimmed, allow_nan=False)) > 96 * 1024):
+                        inventory.pop("oc_manager")
+            except (TypeError, ValueError, KeyError, AttributeError):
+                inventory.pop("oc_manager", None)
         try:
             # The host-data worker already performs this check.  Repeat it on
             # the final body because readiness/capability metadata is added on
@@ -609,6 +628,7 @@ class RigPilotClient:
             self.nodes.abort_trial()
             return commands
         if response.status_code == 200:
+            self.heartbeat_accepted = True
             self.nodes.received(
                 data, verify=self._tls_verify, proxies=self.session.proxies,
                 timeout=float(self.config.request_timeout),

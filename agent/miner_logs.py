@@ -59,7 +59,7 @@ _EXPECTED_EXECUTABLES = {
     )
     for adapter in MINER_ADAPTERS.list()
 }
-if frozenset(_EXPECTED_EXECUTABLES) != _MINER_TYPES:
+if frozenset(_EXPECTED_EXECUTABLES) | {"imported"} != _MINER_TYPES:
     raise RuntimeError("managed miner log executable allowlist is incomplete")
 _ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -214,14 +214,18 @@ def _is_running(
             info = recorded.lstat()
             if _link_or_reparse(info) or not stat.S_ISREG(info.st_mode):
                 return False
-            if recorded.name not in _EXPECTED_EXECUTABLES[record["miner_type"]]:
+            if record["miner_type"] == "imported":
+                from .imported_runtime import verify_record
+                if recorded != verify_record(record, packages, runtime=runtime):
+                    return False
+            elif recorded.name not in _EXPECTED_EXECUTABLES[record["miner_type"]]:
                 return False
 
         def try_rebind() -> bool:
             # A different wsl.exe PID could be an unrelated distro command.
             # Version-three records therefore fail closed instead of scanning
             # or rebinding host wrapper processes.
-            if wsl_record:
+            if wsl_record or record["miner_type"] == "imported":
                 return False
             return observe_miner_replacement(
                 config=config,
@@ -249,7 +253,7 @@ def _is_running(
             if not managed_process_argv_matches_record(
                 process,
                 record=record,
-                recorded_path=recorded,
+                recorded_path=recorded, config=config,
             ):
                 return try_rebind()
             return True
@@ -569,6 +573,30 @@ def collect_managed_miner_logs(
         ("miner", runtime / f"{miner_type}.log", runtime),
         ("launcher", runtime / "managed-miner-launcher.log", runtime),
     )
+    private_values = []
+    if miner_type == "imported":
+        # Imported programs may echo raw arguments and have no standard
+        # labels. Never mix a previous launcher's log into this response.
+        sheet = _read_small_json(config.flight_sheet_file) if config.flight_sheet_file else None
+        primary = (sheet or {}).get("primary")
+        if not result["running"] or not isinstance(primary, dict) or not record:
+            return result
+        extra = primary.get("extra_config")
+        if not isinstance(extra, dict) or extra.get("adapter_sha256") != record.get("adapter_sha256"):
+            return result
+        private_values = [s for s in (primary.get("wallet_address"), primary.get("pool_password"))
+                          if isinstance(s, str) and s]
+        sources = sources[:1]
+        if "adapter" in extra:
+            from .imported_runtime import preset
+            from .imported_telemetry import bound_spec
+            try:
+                spec = bound_spec(sheet, record, "Windows" if os.name == "nt" else "Linux",
+                                  config.miner_packages_dir, runtime=runtime)
+            except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+                return result
+            if preset(spec) in ("xmrig", "srbminer"):
+                sources += (("launcher", runtime / "imported-launcher.log", runtime),)
     remaining_lines = MAX_LINES
     remaining_chars = MAX_TEXT_CHARS
     entries: list[dict[str, Any]] = []
@@ -581,6 +609,8 @@ def collect_managed_miner_logs(
         accepted: list[str] = []
         limited = False
         for line in recent:
+            for secret in private_values:
+                line = line.replace(secret, "[REDACTED]")
             # Bound individual records as well as the aggregate response.
             if len(line) > 4096:
                 line = line[:4096] + "…"
