@@ -607,7 +607,6 @@ def _validate_release_source(source: ReleaseSource) -> None:
         "github.xmrig.v1": ("xmrig", "xmrig"),
         "github.srbminer.v1": ("doktor83", "SRBMiner-Multi"),
         "github.pearlminer.v1": ("pearlfortune", "pearl-miner"),
-        "github.seine.v1": ("zpalmtree", "seine"),
     }
     if source.resolver_id not in trusted_resolvers:
         raise ValueError("miner adapter release resolver is unsupported")

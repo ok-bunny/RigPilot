@@ -431,6 +431,21 @@ input:focus, select:focus { border-color: var(--lime); box-shadow: 0 0 0 3px var
 .fleet-device-table :is(.device-mining-coin, .device-mining-miner, .device-mining-hashrate) { box-sizing: border-box; height: 48px; min-height: 48px; min-width: 0; grid-template-rows: 18px 18px; align-content: start; gap: 2px; }
 .fleet-device-table :is(.device-mining-coin, .device-mining-miner) strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 18px; }
 .fleet-device-table .device-mining-coin strong { color: var(--text); font-weight: 750; }
+.fleet-device-table .device-mining-flight {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lime-hover);
+  font-size: 12px;
+  font-weight: 680;
+  line-height: 20px;
+}
+/* Keep the coin and rate level with each miner, including dual mining. */
+.fleet-device-table tr:has(.device-mining-flight) :is(.fleet-col-coin, .fleet-col-hashrate) > :first-child {
+  margin-top: 20px;
+}
+.fleet-device-table .device-mining-empty { display: block; }
 .fleet-device-table .device-mining-miner strong { color: var(--code-text); font-weight: 650; }
 .fleet-device-table .device-mining-miner-version { display: flex; min-width: 0; flex-wrap: nowrap; align-items: center; gap: 3px; color: var(--muted); font-size: 8px; line-height: 18px; }
 .fleet-device-table .device-mining-miner-version > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1866,6 +1881,7 @@ label { gap: 6px; margin: 14px 0; font-size: 12px; }
 .device-flight-summary strong { display: block; min-width: 0; color: var(--text); font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; }
 .device-flight-summary small { display: flex; min-width: 0; align-items: center; flex-wrap: wrap; gap: 5px; margin-top: 4px; color: var(--muted); font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
 .device-flight-summary .hiveos-badge { font-size: 9px; }
+.device-flight-summary small + strong { margin-top: 6px; }
 .device-flight-environment strong.is-ready { color: var(--green); }
 .device-flight-environment strong.is-pending { color: var(--amber); }
 .device-flight-summary > button { margin: 0 12px; white-space: nowrap; }
@@ -2475,6 +2491,7 @@ label { gap: 6px; margin: 14px 0; font-size: 12px; }
 .fleet-state-short { display: none; }
 /* Compact device list. Keep a single set of rows, controls, and update notices for both views. */
 #devicesPage :is(.fleet-mobile-toggle, .fleet-card-more, .fleet-card-metrics) { display: none; }
+.fleet-device-table .fleet-card-flight { display: none; }
 @media (max-width: 680px) {
   #devicesPage .toolbar {
     display: grid;
@@ -2528,6 +2545,18 @@ label { gap: 6px; margin: 14px 0; font-size: 12px; }
     & tr td.fleet-col-device { display: block; grid-area: name; }
     & .device-ident { flex-direction: row; gap: 8px; align-items: center; }
     & .device-ident strong { font-size: 15px; font-weight: 680; overflow-wrap: anywhere; }
+    & .fleet-card-flight {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      overflow: hidden;
+      overflow-wrap: anywhere;
+      white-space: normal;
+      color: var(--lime-hover);
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1.4;
+    }
     & .device-ident .os-badge { height: 26px; width: 26px; flex-basis: 26px; border-radius: 7px; }
     & :is(td.fleet-col-actions, td.fleet-col-gpu, .table-row-actions) { display: contents; }
     & .fleet-col-gpu > :is(.gpu-utilization-list, .gpu-utilization-placeholder),
@@ -3395,14 +3424,14 @@ label { gap: 6px; margin: 14px 0; font-size: 12px; }
 .prl-table { table-layout: fixed; border-collapse: separate; border-spacing: 0; width: 100%; align-self: center; line-height: 1.4; font-size: 14px; }
 .prl-table :is(th, td) { padding: 8px 13px; text-align: right; overflow-wrap: anywhere; }
 .prl-table th { color: var(--muted); font-weight: 520; font-size: 12px; }
-.prl-table th:first-child { text-align: left; width: 20%; }
+.prl-table th:first-child { text-align: left; width: 16%; }
 .prl-table thead th { background: var(--panel-inset); }
 .prl-table tr > :first-child { border-radius: 6px 0 0 6px; }
 .prl-table tr > :last-child { border-radius: 0 6px 6px 0; }
 .prl-table tbody td:first-of-type { color: var(--muted); }
 .prl-table .prl-day > * { background: var(--accent-surface); font-weight: 700; }
 .prl-table .prl-day th, .prl-table .prl-day td:nth-child(3) { color: var(--lime-hover); }
-.prl-table td:last-child { color: #b1dd86; font-weight: 650; }
+.prl-table td:nth-last-child(-n+2) { color: #b1dd86; font-weight: 650; }
 .prl-table td.prl-missing { color: var(--muted-2); }
 .prl-table small { font-size: 11px; white-space: nowrap; }
 .prl-footer {
@@ -3434,7 +3463,8 @@ label { gap: 6px; margin: 14px 0; font-size: 12px; }
   .prl-table, .prl-table th { font-size: 12px; }
   .prl-table :is(th,td) { padding: 8px 4px; }
   .prl-table thead th { font-size: 11px; }
-  .prl-table th:first-child { width: 18%; }
+  .prl-table { table-layout: auto; }
+  .prl-table th:first-child { width: 14%; white-space: nowrap; }
   .prl-table th span, .prl-table small { display: block; font-size: 10px; color: var(--muted-2); }
   .prl-footer { padding: 10px 13px; font-size: 11px; gap: 4px 10px; }
 }
@@ -4236,3 +4266,321 @@ label { gap: 6px; margin: 14px 0; font-size: 12px; }
 #controllerNodeBatchDialog .batch-result.accepted p { color: var(--green); }
 #controllerNodeBatchDialog .batch-result.rejected p { color: var(--red); }
 #controllerNodeBatchDialog select { min-width: 0; max-width: 100%; }
+
+/* Only the original package list is used. Review matching metadata in place. */
+#minersPage .package-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#minersPage .package-actions .btn { white-space: nowrap; }
+@media (max-width: 860px) {
+  #minersPage .resource-head { flex-wrap: wrap; }
+  #minersPage .resource-head .library-query { flex: 1 1 100%; order: 3; }
+}
+@media (max-width: 680px) {
+  #minersPage .resource-head:has(#uploadMinerScript:not(.hidden)) { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; }
+  #minersPage .resource-head:has(#uploadMinerScript:not(.hidden)) .library-query { grid-row: 3; }
+  #minersPage .package-actions .btn { flex: 1; min-height: 40px; font-size: 13px; padding: 9px; }
+}
+
+/* Keep the detailed history in the OC dialog, outside both GPU layouts. */
+#deviceGpuOcDialog .device-gpu-oc-target { flex-wrap: wrap; gap: 6px 12px; }
+#deviceGpuOcTarget { min-width: 0; overflow-wrap: anywhere; }
+#deviceGpuOcReport { margin-inline-start: auto; min-height: 36px; padding-inline: 6px; font-size: 13px; }
+#deviceGpuOcReport span { color: inherit; font-size: 16px; }
+.device-gpu-status-actions .oc-history-link { min-height: 32px; padding: 4px; font-size: 12px; }
+.oc-line, .oc-inline-actions, .oc-thermal {
+  display: flex; gap: 7px; align-items: center; justify-content: space-between; flex-wrap: wrap;
+}
+.oc-state { display: inline-flex; align-items: center; gap: 5px; font-weight: 700; }
+.oc-state::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.oc-state-good { color: var(--green); }
+.oc-state-warn { color: var(--log-error); }
+.oc-warning { margin: 0 0 9px; padding: 8px 10px; color: var(--log-error); background: var(--red-soft); font-size: 12px; border-radius: 7px; }
+.oc-state-pending { color: var(--blue); }
+.oc-state-unknown { color: var(--muted); }
+.oc-power { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 8px 6px; font-variant-numeric: tabular-nums; }
+.oc-power > span { display: grid; min-width: 0; gap: 4px; align-content: start; }
+.oc-power small { font-size: 11px; color: var(--muted); }
+.oc-power b { font-weight: 650; color: var(--text); font-size: 12px; overflow-wrap: anywhere; }
+.oc-power > span:first-child b { color: var(--lime-hover); }
+.oc-power > span > b.oc-limit-over { color: var(--log-error); }
+/* Device policy, template editor and live report share compact, keyboard-accessible controls. */
+.oc-policy fieldset, .oc-modal fieldset { border: none; padding: 0; margin: 0; min-width: 0; }
+.oc-policy:empty, .oc-modal .form-error:empty, .oc-modal .oc-note:empty { display: none; }
+.oc-policy, .oc-modal { overflow-wrap: anywhere; line-height: 1.5; }
+.oc-policy { margin-block: 14px; background: var(--panel-inset); border-radius: 10px; border: 1px solid var(--line); }
+.oc-policy summary { display: flex; gap: 6px; align-items: center; padding: 12px; font-size: 14px; font-weight: 680; cursor: pointer; }
+.oc-policy summary small { margin-left: auto; color: var(--lime-hover); font-size: 12px; font-weight: 500; }
+.oc-policy summary::-webkit-details-marker { display: none; }
+.oc-policy summary::after { content: ""; width: 7px; height: 7px; border: solid var(--muted); border-width: 0 2px 2px 0; transform: translateY(-2px) rotate(45deg); margin-inline: 5px; }
+.oc-policy details[open] > summary::after { transform: translateY(2px) rotate(225deg); }
+.oc-policy details[open] { padding: 0 12px 4px; }
+.oc-policy details[open] > summary { padding-inline: 0; border-bottom: 1px solid var(--separator); }
+.modal .oc-switch { display: flex; align-items: flex-start; gap: 10px; margin: 0; min-width: 0; padding: 11px 0; cursor: pointer; }
+.modal .oc-switch span { min-width: 0; }
+.modal .oc-switch span > small { display: block; margin: 4px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.modal .oc-switch:has(input:disabled) { opacity: .67; cursor: default; }
+.modal .oc-switch:has(input:checked) > span { color: var(--lime-hover); }
+.modal .oc-switch input[type=checkbox], #deviceGpuOcDialog #deviceGpuOcForm .oc-switch input[type=checkbox] {
+  appearance: auto; width: 17px; height: 17px; min-height: 17px; flex: 0 0 auto; padding: 0; margin: 2px 0 0;
+}
+.oc-inputs { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; gap: 12px; }
+.oc-inputs.oc-triple { grid-template-columns: repeat(3,minmax(0,1fr)); }
+.modal .oc-inputs > label, .modal [data-oc-delay-fields] label, .oc-modal fieldset > label:not(.oc-switch) {
+  margin: 0; min-width: 0; gap: 6px; font-size: 12px; font-weight: 600;
+}
+.modal .oc-inputs > label { align-self: end; }
+.modal .oc-inputs :is(input,select), .oc-policy input[type=number] { min-width: 0; max-width: 100%; font-variant-numeric: tabular-nums; }
+.oc-policy [data-oc-delay-fields] > label { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.oc-policy [data-oc-delay-fields] input[type=number] { max-width: 48%; }
+.oc-policy [data-oc-delay-fields], .oc-policy [data-oc-fan-fields] { padding: 0 0 10px; }
+.oc-policy [data-oc-policy-group] > .oc-switch:not(:first-child) { border-top: 1px solid var(--line); }
+.oc-modal { width: min(672px, calc(100vw - 24px)); overscroll-behavior: contain; }
+.oc-modal .modal-card { --oc-pad: 20px; padding: 0 var(--oc-pad); }
+.oc-modal .modal-head, .oc-modal .modal-actions:last-child {
+  background: var(--modal-bg); margin: 0 calc(0px - var(--oc-pad)); padding: 14px var(--oc-pad);
+  position: sticky; z-index: 2; display: flex; align-items: center;
+}
+.oc-modal .modal-head { top: 0; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
+.oc-modal .modal-actions:last-child { bottom: 0; margin-top: 16px; flex-wrap: wrap; }
+.oc-modal .modal-head > div { min-width: 0; }
+.oc-modal .modal-head h2 { font-size: 19px; }
+.oc-modal .modal-head .icon-button { flex-shrink: 0; }
+.oc-modal .modal-actions .btn { min-width: 0; }
+.oc-modal .modal-actions > :first-child { margin-right: auto; }
+.oc-modal h3 { margin: 16px 0 8px; font-weight: 650; font-size: 14px; }
+.oc-modal .oc-inline-actions { gap: 8px 14px; margin-block: 12px 6px; }
+.oc-modal .oc-inline-actions > :first-child { flex: 1 1 145px; min-width: 0; }
+.oc-modal .oc-inline-actions h3, .oc-modal .oc-routing h3 { margin: 0; }
+.oc-modal .oc-routing, .oc-snapshot {
+  padding: 14px; background: var(--panel-inset); border: 1px solid var(--line); border-radius: 10px;
+}
+.oc-modal .oc-routing { margin: 5px 0 18px; }
+.oc-modal .oc-note, .oc-modal .oc-routing > p, .oc-modal .oc-inline-actions > span,
+.oc-modal .oc-saved small, .oc-modal .oc-preview-row small, .oc-modal .oc-library-row small {
+  font-size: 12px; color: var(--muted); font-weight: 450; line-height: 1.55;
+}
+.oc-modal .oc-note, .oc-modal .oc-routing > p { margin: 6px 0 11px; }
+.oc-modal .oc-note:last-child { margin: 8px 0 0; }
+.oc-modal .form-error { color: var(--log-error); margin-block: 12px; line-height: 1.55; }
+#ocManagerNotice, #ocPreviewRows > p { color: var(--lime-hover); font-size: 13px; }
+.oc-empty { font-size: 13px; color: var(--muted); text-align: center; padding: 18px; border: 1px dashed var(--separator); border-radius: 8px; }
+.oc-preview-row, .oc-library-row, .oc-saved { padding: 11px 12px; display: grid; gap: 4px 10px; min-width: 0; font-size: 13px; border-radius: 8px; }
+.oc-preview-row { grid-template-columns: auto minmax(0,1fr); background: var(--panel); margin-top: 6px; }
+.oc-preview-row > b { color: var(--lime-hover); }
+.oc-preview-row > div, .oc-library-row > div:first-child { display: grid; min-width: 0; gap: 3px; }
+.oc-library-row, .oc-saved { background: var(--panel-2); border: 1px solid var(--line); }
+.oc-library-row { grid-template-columns: minmax(0,1fr) auto; align-items: center; margin-top: 8px; }
+.oc-library-row > :is(p,small) { grid-column: 1 / -1; margin: 0; }
+.oc-library-row strong { color: var(--lime-hover); font-size: 14px; }
+.oc-row-actions { display: flex; align-items: center; gap: 6px; }
+.oc-snapshot .oc-power { padding: 13px 0; }
+.oc-snapshot .oc-power small { font-size: 12px; }
+.oc-snapshot .oc-power b { font-size: 17px; }
+.oc-snapshot .oc-line > small { color: var(--muted); }
+.oc-comparison {
+  display: grid; grid-template-columns: 1.1fr 1fr 1fr; gap: 0 6px; padding-top: 8px;
+  border-block: 1px solid var(--separator); font-size: 13px; font-variant-numeric: tabular-nums;
+}
+.oc-comparison > * { padding: 6px 0; min-width: 0; }
+.oc-comparison > span { color: var(--muted); }
+.oc-comparison > :not(:nth-child(3n + 1)) { text-align: right; }
+.oc-comparison > b { font-weight: 600; }
+.oc-thermal { margin-top: 10px; font-size: 12px; }
+.oc-timeline { margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.oc-timeline li { display: flex; flex-wrap: wrap; gap: 4px 12px; padding-block: 8px; border-bottom: 1px solid var(--line); }
+.oc-timeline time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.oc-watch { border-top: 1px solid var(--line); margin-top: 14px; }
+.oc-watch .oc-inline-actions { flex-wrap: nowrap; }
+.oc-watch .btn { min-height: 40px; }
+#ocWatchSummary { font-variant-numeric: tabular-nums; font-size: 13px; color: var(--text); }
+#ocWatchSummary > p:first-child { text-wrap: balance; }
+#ocWatchSummary .oc-comparison { padding-bottom: 4px; grid-template-columns: minmax(54px,.6fr) repeat(2,minmax(0,1fr)); }
+#ocWatchSummary .oc-comparison > div { display: grid; gap: 8px; }
+#ocWatchSummary .oc-comparison > div:first-of-type { color: var(--muted); }
+#ocWatchSummary .oc-comparison > div:nth-of-type(2) { color: var(--lime-hover); }
+.oc-modal, #deviceGpuOcDialog, #deviceGpuOcBatchDialog { scroll-padding-block: 92px 90px; }
+#deviceGpuOcDialog #deviceGpuOcForm .modal-actions { bottom: -1px; padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+#deviceGpuOcDialog #deviceGpuOcForm .oc-policy:not(:empty) ~ .modal-actions { margin-bottom: -8px; }
+@media (max-width: 580px) {
+  .oc-modal { max-width: 100%; width: 100%; max-height: 100dvh; }
+  .oc-modal .modal-card { --oc-pad: 13px; }
+  .oc-modal .modal-head { padding-block: max(12px, env(safe-area-inset-top)) 12px; }
+  .oc-modal .modal-head h2 { font-size: 17px; }
+  .oc-modal .modal-actions:last-child { padding-bottom: max(12px, env(safe-area-inset-bottom)); gap: 7px; }
+  .oc-modal .modal-actions .btn { padding: 9px 10px; font-size: 13px; min-height: 42px; }
+  .oc-modal .oc-routing, .oc-snapshot { padding: 12px; }
+  .oc-snapshot .oc-power, .oc-inputs.oc-triple { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .oc-routing .oc-inputs { grid-template-columns: minmax(0,1fr); }
+  .oc-modal .oc-inputs label { font-size: 12px; overflow-wrap: anywhere; }
+  #ocEditorForm .oc-triple:has(#ocAlgorithm) label:last-child { grid-column: 1 / -1; }
+  .oc-snapshot .oc-power b { font-size: 16px; }
+  .oc-comparison { font-size: 12px; }
+  .oc-modal .btn-small { min-height: 40px; }
+  #ocReportDialog .modal-actions > :not(.hidden) { flex: 1 1 auto; }
+}
+@media (max-height: 510px) {
+  .oc-modal .modal-head, .oc-modal .modal-actions:last-child { position: static; }
+}
+
+/* The catalog and the editor share the same bound software versions. */
+#minersPage .script-library {
+  padding: 0 clamp(12px,1.5vw,20px);
+  background: var(--panel-inset); border-bottom: 1px solid var(--separator);
+  container-type: inline-size;
+}
+.script-library summary {
+  display: flex; align-items: center; gap: 9px; min-height: 48px; cursor: pointer;
+  list-style: none; color: var(--text); font-size: 14px; font-weight: 680;
+}
+.script-library summary::-webkit-details-marker { display: none; }
+.script-library summary > svg:first-child { color: var(--lime); width: 19px; height: 19px; }
+.script-library summary small { font-size: 12px; font-weight: 500; color: var(--muted-2); }
+.script-chevron { margin-inline-start: auto; color: var(--muted); }
+.script-library[open] .script-chevron { transform: rotate(180deg); }
+.script-list { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(260px,100%),1fr)); gap: 12px; padding-bottom: 16px; }
+.script-item {
+  background: linear-gradient(122deg,var(--accent-surface),transparent 54%),var(--panel);
+  border-radius: 12px; border: 1px solid var(--separator); padding: 14px 15px 8px;
+  min-width: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.script-item:focus-within, .script-item:hover { border-color: var(--accent-border-soft); }
+.script-item:not([hidden]) { display: flex; flex-direction: column; gap: 9px; }
+.script-item > div, #scriptMetadata { display:flex; align-items:center; flex-wrap:wrap; gap:6px 9px; }
+.script-name { justify-content: space-between; }
+.script-name strong { font-size: 15px; letter-spacing: -.015em; }
+.script-name span { font: 650 12px/1.45 ui-monospace,monospace; color: var(--lime-hover); }
+.script-algorithms { font-size: 13px; font-weight: 570; }
+.script-algorithms small { font-size: 10px; color: var(--muted-2); font-weight: 650; }
+.script-system,.sheet-script,.script-bind-tag {
+  font-size: 11px; border-radius: 5px; padding: 3px 7px; font-weight: 610; line-height: 1.45;
+  color: var(--muted); background: var(--panel-3); white-space: nowrap;
+}
+.script-system.ready, .script-bind-tag { color: var(--text); }
+.script-system.ready::before { content:""; display:inline-block; width:6px; height:6px; margin:0 5px 1px 0; border-radius:50%; background:var(--green); }
+.script-releases { font-size: 12px; color: var(--muted); }
+.script-actions { margin-top: auto; padding-top: 5px; border-top: 1px solid var(--line); justify-content: space-between; }
+.script-actions small { font-size: 12px; color: var(--muted-2); }
+.script-actions .text-button { font-size: 12px; padding: 5px 0; }
+.script-actions .linked { color: var(--green); }
+.script-empty { grid-column:1/-1; font-size:13px; margin:0; color:var(--muted); }
+.sheet-script { color: var(--lime-hover); background: var(--lime-soft); }
+.script-dialog { width:min(680px,calc(100vw - 24px)); }
+#minerScriptForm {
+  display:flex; flex-direction:column; max-height:calc(100dvh - 36px); overflow:hidden; padding:clamp(14px,2.2vw,24px);
+}
+#minerScriptForm .modal-head { margin-bottom:12px; overflow-wrap:anywhere; }
+#minerScriptForm .modal-actions { align-items:center; flex-wrap:wrap; margin-top:12px; }
+#minerScriptError { margin: 8px 0 0; color: var(--red); overflow-wrap:anywhere; font-size:13px; }
+#minerScriptError:empty { display:none; }
+#removeMinerScript { margin-right:auto; }
+.script-scroll { overflow-y:auto; scrollbar-width:thin; min-height:0; padding: 2px; overscroll-behavior:contain; }
+.script-scroll h3 { font-size:14px; margin:18px 0 8px; }
+.script-picker { display:grid; gap:10px; border:1px dashed var(--accent-border); background:var(--accent-surface); padding:18px; border-radius:10px; }
+.script-picker > span { font-weight:460; color:var(--muted); line-height:1.65; }
+.script-picker input { max-width:100%; min-width:0; }
+.script-subhead { display:flex; gap:10px; align-items:center; justify-content:space-between; margin:18px 0 9px; }
+.script-subhead h3 { margin:0; }
+#scriptPackageQuery { min-height:34px; width:min(190px,55%); margin:0; font-size:13px; }
+#scriptMetadata { color:var(--muted); font-size:12px; gap:6px 16px; }
+#scriptMetadata code { color:var(--text); overflow-wrap:anywhere; }
+.script-package-list { display:grid; gap:6px; }
+.script-bind-row:not([hidden]) {
+  display:flex; align-items:center; gap:10px; padding:10px 12px;
+  border-radius:9px; background:var(--panel-inset); border:1px solid var(--separator); font-size:13px;
+}
+.script-bind-row:has(input:checked) { border-color:var(--accent-border); background:var(--accent-surface); }
+.script-bind-row > :first-child { flex:1; min-width:0; overflow-wrap:anywhere; }
+.script-bind-row > label { display:flex; align-items:center; gap:10px; margin:0; cursor:pointer; }
+.script-bind-row input[type="checkbox"] { flex:none; height:16px; width:16px; margin:0; accent-color:var(--lime); }
+.script-bind-row small { display:block; color:var(--muted); margin-top:3px; line-height:1.45; font-size:11px; }
+.script-bind-row select { width:116px; flex:none; margin:0; min-height:34px; font-size:13px; }
+@media (min-width: 800px) {
+  #flightForm .flight-editor-job > #flightSoftwareGrid.script-choice { grid-template-columns: minmax(0,1.35fr) minmax(0,.8fr) minmax(0,.95fr); }
+}
+.script-dialog .script-bind-row select:disabled {
+  appearance:none; padding:5px 8px; border:0; background:var(--panel-3);
+  min-height:27px; width:84px; font-size:12px; font-weight:600;
+  text-align:center; color:var(--text); opacity:1; cursor:default;
+}
+@media (max-width: 520px) {
+  #minerScriptForm .modal-actions { gap:8px; }
+  #minerScriptForm .modal-actions .btn { flex: 1; font-size:13px; padding:8px; }
+  .script-bind-row:not([hidden]) { gap:7px; padding:10px 8px; }
+  .script-bind-row select { width:100px; padding:6px; font-size:12px; }
+  .script-bind-tag { display:none; }
+}
+#flightForm.flight-miner-config-open .is-config-target > #flightScriptInfo:not(.hidden) {
+  grid-column: 1 / -1; display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap;
+  min-width: 0; margin: 0 clamp(12px, 2.5vw, 18px) 12px; border: 1px solid var(--accent-border-soft);
+  padding: 12px 15px; border-radius: 10px; background: var(--accent-surface);
+  font-size: 14px; overflow-wrap: anywhere;
+}
+#flightScriptInfo span { color: var(--lime-hover); font-size: 13px; font-weight: 620; }
+#flightScriptInfo small { flex-basis: 100%; font-size: 12px; line-height: 1.5; color: var(--muted); }
+@container (max-width: 540px) {
+  .script-list { grid-template-columns: minmax(0,1fr); gap: 9px; padding-bottom: 12px; }
+  .script-item { padding: 10px 12px 6px; }
+  .script-item:not([hidden]) { gap: 6px; }
+  .script-actions .text-button { min-height:34px; }
+  .script-library summary small { font-size:11px; }
+}
+#flightForm.flight-miner-config-open #flightPrimaryFields:has(> #flightScriptInfo[data-script]) {
+  & > #flightExecutionModeField, & #flightAdvanced > div > .inline-grid:first-child { display: none; }
+  & > .flight-worker-config { grid-column: 1/-1; }
+  & #flightAdvanced > div { display: flex; flex-direction: column; padding-top: 12px; }
+  & #flightAdapterOptions { order: 1; }
+  & #flightExtraArgsField { order: 2; }
+  & #flightPoolPasswordField { order: 3; }
+  & #flightAdapterOptions .toggle-field { margin: 0; }
+  & #flightAdapterOptions:not(.hidden) { margin-bottom: 14px; row-gap: 10px; }
+}
+@media (min-width: 900px) {
+  #flightForm #flightPrimaryFields:has(> #flightScriptInfo[data-preset="srbminer"]) #flightAdapterOptions {
+    grid-template-columns: repeat(3,minmax(0,1fr));
+  }
+}
+
+/* Display release provenance independently of the selected script version. */
+#flightsPage .sheet-release {
+  display:flex; align-items:center; gap:6px; flex-wrap:wrap;
+  font-variant-numeric:tabular-nums; overflow:visible;
+}
+#flightsPage .sheet-release .release-origin:not([hidden]) {
+  font-size:11px; margin:0; line-height:1.45;
+}
+#flightForm .release-origin:not([hidden]), #flightsPage .sheet-release .release-origin {
+  display:inline-flex; align-items:center; flex:none; margin-inline-start:6px;
+  padding:1px 7px; border-radius:6px; font-size:11px; font-weight:690; line-height:1.55;
+  background:var(--accent-surface); color:var(--lime-hover); border:1px solid var(--accent-border-soft);
+}
+#flightForm .release-origin[data-channel="official"],
+#flightsPage .sheet-release .release-origin[data-channel="official"] {
+  color:var(--green); background:color-mix(in srgb,var(--green) 10%,transparent);
+  border-color:color-mix(in srgb,var(--green) 22%,transparent);
+}
+#flightForm #flightVersionChannel { margin:0; }
+#flightForm .script-choice .flight-version-head { flex-wrap:nowrap; align-items:center; }
+#flightForm .script-choice .flight-version-head > label { min-width:0; }
+#flightForm #flightSoftwareGrid.script-choice .field-hint { overflow-wrap:anywhere; }
+#scriptMetadata small { flex-basis:100%; overflow-wrap:anywhere; }
+.script-extra-count { color:var(--lime-hover); white-space:nowrap; }
+@media(min-width:900px) {
+  #flightForm .flight-editor-job > #flightSoftwareGrid.script-choice {
+    grid-template-columns:minmax(0,1fr) minmax(0,1.24fr) minmax(0,.85fr);
+  }
+}
+#flightForm:not(.flight-miner-config-open) #flightMinerVersionCompatibility.script-compat:not(.warning) {
+  display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; font-size:12px;
+  border:1px solid var(--separator); border-radius:9px; padding:9px 12px; line-height:1.6;
+  color:var(--muted); background:var(--panel-inset);
+}
+#flightMinerVersionCompatibility.script-compat:not(.warning) > strong { color:var(--lime-hover); }
+#flightMinerVersionCompatibility.script-compat:not(.warning) > span:last-child {
+  margin-left:auto; color:var(--text); font-variant-numeric:tabular-nums;
+}
+#flightForm #flightPrimaryFields:has(> #flightScriptInfo[data-script]) #flightExtraArgsField .field-hint:first-of-type { display:none; }
+#flightForm #flightPrimaryFields:has(> #flightScriptInfo[data-script]) #flightXmrigCpuFields:has(> #flightCpuHintField.hidden) { grid-template-columns: 1fr; }
+@media(max-width:680px) {
+  #flightForm:not(.flight-miner-config-open) #flightMinerVersionCompatibility.script-compat:not(.warning) { column-gap:6px; }
+  #flightMinerVersionCompatibility.script-compat:not(.warning) > span:last-child { order:1; }
+  #flightMinerVersionCompatibility.script-compat:not(.warning) > span:first-of-type { flex-basis:100%; order:2; }
+}

@@ -287,14 +287,9 @@ PEARLMINER_ADAPTER = MinerAdapter(
 )
 
 
-from .seine_catalog import build_seine_adapter
-
-SEINE_ADAPTER = build_seine_adapter()
-
 BUILTIN_ADAPTERS = (
     XMRIG_ADAPTER,
     SRBMINER_ADAPTER,
     PEARLMINER_ADAPTER,
-    SEINE_ADAPTER,
 )
 MINER_ADAPTERS = MinerAdapterRegistry(BUILTIN_ADAPTERS)

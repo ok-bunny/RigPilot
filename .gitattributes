@@ -1,1 +1,4 @@
 deploy/linux/** text eol=lf
+deploy/windows/portable/portable-agent.ps1 text eol=lf
+deploy/windows/portable/RigPilotAgentUpdater.ps1 text eol=lf
+scripts/miner-scripts/** text eol=lf

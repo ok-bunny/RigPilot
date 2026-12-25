@@ -38,3 +38,16 @@ node_modules/
 rigpilotos-controller.env
 deploy/windows/cpu-temperature-helper/bin/
 deploy/windows/cpu-temperature-helper/obj/
+
+# Local builds, enrollment material and device state
+*.tar.gz
+*.zip
+*.img.gz
+*bootstrap-transaction.json
+rigpilot-agent-state.json
+rigpilot-enroll.json
+rigpilot-replace.json
+/agent/config.json
+/agent/data/
+agent-updates/
+bootstrap-v2/

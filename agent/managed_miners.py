@@ -39,6 +39,9 @@ from urllib.parse import urlparse
 import psutil
 
 from server.miner_adapters import MINER_ADAPTERS, MinerAdapter, OptionSpec, is_retired_miner
+from server.miner_adapters.imported import PKG_ID, validate_descriptor, spec_sha256
+from . import imported_runtime
+from server.miner_adapters.execution import IMPORTED_RUNTIME, route_for_leg
 from server.miner_adapters.srb_catalog import (
     SRB_DUAL_ALGORITHM_PAIRS,
     srb_dual_pair_supported,
@@ -68,6 +71,7 @@ from .native_miner_runtime import (
 )
 from .process_identity import (
     ManagedProcessCandidate,
+    ManagedProcessScan,
     inspect_managed_process_replacement,
     managed_argv_fingerprint,
     managed_process_candidate_is_current,
@@ -114,6 +118,16 @@ class ManagedMinerError(RuntimeError):
     """A managed miner request or local runtime state is unsafe."""
 
 
+class _MinerExitUnverified(ManagedMinerError):
+    """A conflict or inspection failure forbids even a rollback launch."""
+
+
+def _scan_failure(scan: ManagedProcessScan, message: str) -> ManagedMinerError:
+    if scan.retryable_name_race:
+        return ManagedMinerError(message)
+    return _MinerExitUnverified(message)
+
+
 class ManagedMinerTransitionError(ManagedMinerError):
     """A failed switch that records exactly which mutation phases occurred."""
 
@@ -123,6 +137,7 @@ class ManagedMinerTransitionError(ManagedMinerError):
         *,
         state_changed: bool = False,
         old_stopped: bool = False,
+        previous_stop_failed: bool = False,
         target_started: bool = False,
         target_cleanup_unconfirmed: bool = False,
         target_oc_may_have_applied: bool = False,
@@ -133,6 +148,7 @@ class ManagedMinerTransitionError(ManagedMinerError):
             state_changed or old_stopped or target_started
         )
         self.old_stopped = bool(old_stopped)
+        self.previous_stop_failed = bool(previous_stop_failed)
         self.target_started = bool(target_started)
         self.target_cleanup_unconfirmed = bool(target_cleanup_unconfirmed)
         self.target_oc_may_have_applied = bool(
@@ -147,13 +163,13 @@ class ManagedMinerTransitionError(ManagedMinerError):
         super().__init__(f"{self.message}{suffix}")
 
 
-MANAGED_MINER_TYPES = MINER_ADAPTERS.miner_types
+MANAGED_MINER_TYPES = MINER_ADAPTERS.miner_types | {"imported"}
 # Recognition is only for existing process ownership, stopping and cache safety.
 # It never grants a retired miner an executable adapter or a launch handler.
 # The removed HiveOS session flavor stays recognized in recorded process state
 # only so a stale on-disk record can be reported, never launched again.
 _RECORDED_MINER_TYPES = MANAGED_MINER_TYPES | frozenset(
-    {"lolminer", "forgeminer", "hiveos"}
+    {"lolminer", "forgeminer", "hiveos", "seine"}
 )
 MINING_RESIDUE_SCAN_ACTION = "scan_mining_residue.v1"
 MINING_RESIDUE_CLEANUP_ACTION = "cleanup_mining_residue.v1"
@@ -180,6 +196,8 @@ SrbOcHandoff = Callable[[set[str]], None]
 def managed_package_id_matches_miner(package_id: object, miner_type: str) -> bool:
     """Return whether an ID belongs to one controller-managed miner namespace."""
 
+    if miner_type == "imported":
+        return isinstance(package_id, str) and bool(PKG_ID.fullmatch(package_id))
     adapter = MINER_ADAPTERS.get(miner_type)
     return adapter.matches_package_id(package_id) if adapter is not None else False
 
@@ -199,6 +217,8 @@ def leg_effective_resource(leg: Mapping[str, Any]) -> str | None:
     miner_type = leg.get("miner_type")
     if miner_type is None:
         return None
+    if miner_type == "imported":
+        return validate_managed_extra_config("imported", leg.get("extra_config"))["adapter"]["resource"]
     adapter = MINER_ADAPTERS.get(miner_type)
     if adapter is None:
         raise ManagedMinerError("unsupported managed miner type")
@@ -333,11 +353,13 @@ _PROCESS_STATE_V4_FIELDS = _PROCESS_STATE_V3_FIELDS | {
 }
 _PROCESS_STATE_V5_FIELDS = _PROCESS_STATE_V4_FIELDS | {"wsl_cache_key"}
 _PROCESS_STATE_V7_FIELDS = _PROCESS_STATE_V2_FIELDS | {"seine_data_dir"}
+_PROCESS_STATE_V8_FIELDS = _PROCESS_STATE_V2_FIELDS | {"adapter_sha256", "program_sha256"}
 _MAX_PACKAGE_ENTRIES = 4096
 _MAX_ACTIVE_FLIGHT_SHEET_BYTES = 256 * 1024
 _CREATE_TIME_TOLERANCE_SECONDS = 0.5
 _ORPHAN_CONFIRMATION_SECONDS = 1.0
 _ORPHAN_CONFIRMATION_POLL_SECONDS = 0.2
+_NAME_RACE_SCAN_ATTEMPTS = 3
 _ORPHAN_API_PROBE_TIMEOUT_SECONDS = 0.15
 _MAX_DEVICE_LIST_BYTES = 256 * 1024
 _SRB_DEVICE_DISCOVERY_TIMEOUT_SECONDS = 15
@@ -350,8 +372,8 @@ _MINER_READY_POLL_SECONDS = 0.25
 _MINER_LOG_STABLE_SECONDS = 3.0
 _PTY_READ_CHUNK_BYTES = 8192
 
-# Delayed secondary-leg start for independent dual mining (2026-11-01):
-# the primary leg launches first and the secondary leg follows after this
+# Delayed secondary-leg start for independent dual mining.
+# The primary leg launches first and the secondary leg follows after this
 # many seconds.  The value is an Agent-local product constant; tests shrink
 # it (0 keeps the historical synchronous launch) through the module global.
 SECONDARY_LEG_START_DELAY_SECONDS = 30.0
@@ -432,6 +454,8 @@ def _expected_executable_names(system_name: str, miner_type: str) -> tuple[str, 
 def _recorded_executable_names(system_name: str, miner_type: str) -> tuple[str, ...]:
     """Recognize only former exact entry names when proving an old process."""
     retired_names = {
+        ("Windows", "seine"): ("seine.exe",),
+        ("Linux", "seine"): ("seine",),
         ("Windows", "lolminer"): ("lolMiner.exe",),
         ("Linux", "lolminer"): ("lolMiner",),
         ("Windows", "forgeminer"): ("forge.exe",),
@@ -1287,6 +1311,12 @@ def validate_managed_extra_config(
 ) -> dict[str, Any]:
     """Validate typed options and literal extra arguments for an active miner."""
 
+    if miner_type == "imported":
+        try:
+            validate_descriptor(value)
+        except ValueError as exc:
+            raise ManagedMinerError(str(exc)) from exc
+        return dict(value)
     adapter = MINER_ADAPTERS.get(miner_type)
     if adapter is None:
         if is_retired_miner(miner_type):
@@ -1393,6 +1423,9 @@ def find_miner_executable(
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     gpu_backend: str = "auto",
     cuda_variant: str = "auto",
+    imported_spec: dict[str, Any] | None = None,
+    imported_source: Path | None = None,
+    imported_runtime_dir: Path | None = None,
 ) -> Path:
     """Return the unique exact official entry name without following links."""
 
@@ -1404,6 +1437,8 @@ def find_miner_executable(
     if cuda_variant not in {"auto", "12", "13"}:
         raise ManagedMinerError("Pearl Miner CUDA variant is invalid")
     expected_names = _expected_executable_names(system, miner_type)
+    if miner_type == "imported" and imported_spec:
+        expected_names = (imported_spec["executable"],)
     if not expected_names:
         raise ManagedMinerError(
             f"{miner_type} managed mining is not supported on {system or 'this OS'}"
@@ -1510,6 +1545,12 @@ def find_miner_executable(
                 "Pearl Miner Windows package does not support that backend override"
             )
         executable = matches[0]
+    if miner_type == "imported" and imported_spec:
+        try:
+            imported_runtime.verify_entry(executable, imported_source or root, imported_spec,
+                                          runtime=imported_runtime_dir)
+        except (OSError, ValueError) as exc:
+            raise ManagedMinerError("imported entry integrity check failed") from exc
     if system != "Windows":
         try:
             mode = executable.lstat().st_mode
@@ -1617,7 +1658,7 @@ def _pool(leg: Mapping[str, Any]) -> tuple[str, bool]:
 
 
 def build_xmrig_config(
-    document: Mapping[str, Any], *, api_port: int, log_path: Path
+    document: Mapping[str, Any], *, api_port: int, log_path: Path, script_variant: str | None = None
 ) -> dict[str, Any]:
     """Build the complete XMRig JSON document from structured fields only."""
 
@@ -1634,6 +1675,16 @@ def build_xmrig_config(
     }
     if "cpu_max_threads_hint" in extra:
         cpu["max-threads-hint"] = extra["cpu_max_threads_hint"]
+    if script_variant is None:
+        selection = {"algo": _algorithm(leg, "xmrig"), "coin": "monero"}
+    else:
+        # A Monero coin hint would contradict an explicit RandomX variant.
+        # Only the validated script path can supply this keyword.
+        variants = {"rx/wow": "WOW", "rx/arq": "ARQ"}
+        if (script_variant not in variants or leg.get("algorithm") != script_variant
+                or leg.get("coin") != variants[script_variant]):
+            raise ManagedMinerError("XMRig script algorithm and currency do not match")
+        selection = {"algo": script_variant}
     return {
         "autosave": False,
         "background": False,
@@ -1649,8 +1700,7 @@ def build_xmrig_config(
         "pause-on-battery": extra.get("pause_on_battery", False),
         "pools": [
             {
-                "algo": _algorithm(leg, "xmrig"),
-                "coin": "monero",
+                **selection,
                 "url": endpoint,
                 "user": leg["wallet_address"],
                 "pass": leg.get("pool_password") or "x",
@@ -2197,7 +2247,7 @@ def _allocate_loopback_port() -> int:
 
 
 
-_XMRIG_CONTENT_CONFIG_RE = re.compile(r"xmrig-config-[0-9a-f]{64}\.json")
+_XMRIG_CONTENT_CONFIG_RE = re.compile(r"(?:xmrig|imported)-config-[0-9a-f]{64}\.json")
 
 
 def _write_xmrig_session_config(
@@ -2264,11 +2314,14 @@ def _prune_xmrig_session_configs(
 
 def _prepare_xmrig_runtime(
     context: MinerRuntimePrepareContext,
+    *,
+    script_variant: str | None = None,
 ) -> MinerRuntimePreparation:
     xmrig_config = build_xmrig_config(
         context.document,
         api_port=context.api_port,
         log_path=context.miner_log,
+        **({"script_variant": script_variant} if script_variant is not None else {}),
     )
     # The immutable content-addressed path participates in the argv
     # fingerprint.  A later flight can no longer rewrite a fixed config
@@ -2411,54 +2464,6 @@ def _prepare_pearlminer_runtime(
     )
 
 
-def _prepare_seine_runtime(
-    context: MinerRuntimePrepareContext,
-) -> MinerRuntimePreparation:
-    from .seine_runtime import build_seine_cpu_arguments
-
-    if context.execution_mode != "native" or context.document.get("secondary") is not None:
-        raise ManagedMinerError("Seine requires one native CPU/pool leg")
-    primary = context.primary
-    validate_managed_algorithm_context(primary)
-    extra = validate_managed_extra_config("seine", primary.get("extra_config", {}))
-    if primary.get("pool_password") not in (None, ""):
-        raise ManagedMinerError("Seine pool protocol does not support a pool password")
-    # A changed or cleared option must not reload a previous cached setting.
-    # The private per-document directory is stable for idempotent launch plans.
-    signature = hashlib.sha256(json.dumps(
-        {"leg": dict(primary), "worker_name": context.document.get("worker_name")},
-        sort_keys=True, separators=(",", ":"), allow_nan=False,
-    ).encode()).hexdigest()
-    package = primary.get("miner_package")
-    version = package.get("version") if isinstance(package, dict) else None
-    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", version) if isinstance(version, str) else None
-    # Legacy synthetic/older package versions preserve the pre-0.2.23 argv
-    # shape; authenticated current packages carry a three-part version.
-    version_key = tuple(int(part) for part in match.groups()) if match is not None else None
-    try:
-        arguments = build_seine_cpu_arguments(
-            address=str(primary.get("wallet_address") or ""),
-            pool_url=str(primary.get("pool_url") or ""),
-            worker=str(primary.get("worker_name") or context.document.get("worker_name") or ""),
-            data_dir=str(context.runtime / "seine-data" / signature),
-            api_port=context.api_port, threads=extra.get("cpu_threads"),
-            cpu_profile=extra.get("cpu_profile"),
-            disable_update_check=version_key is not None and version_key >= (0, 2, 23),
-            disable_telemetry=version_key is not None and version_key >= (0, 2, 26),
-        )
-        arguments.extend(parse_extra_args(extra.get("extra_args", ""), miner_type="seine"))
-    except ValueError as exc:
-        raise ManagedMinerError(str(exc)) from exc
-    return MinerRuntimePreparation(
-        argv=[str(context.executable), *arguments],
-        gpu_mapping=[],
-        config_path=(
-            Path(arguments[arguments.index("--data-dir") + 1]) / "control-api.cookie"
-            if version_key is not None and version_key >= (0, 2, 23) else None
-        ),
-    )
-
-
 # This is deliberately a source-defined, immutable registry.  Adapter data
 # can select a runtime ID from it, but cannot add handlers, import code, or
 # cause a package callback or shell command to execute.
@@ -2467,13 +2472,13 @@ TRUSTED_MINER_RUNTIME_HANDLERS = TrustedMinerRuntimeHandlerRegistry(
         "builtin.xmrig.v1": _prepare_xmrig_runtime,
         "builtin.srbminer.v1": _prepare_srbminer_runtime,
         "builtin.pearlminer.v1": _prepare_pearlminer_runtime,
-        "builtin.seine.v1": _prepare_seine_runtime,
+        IMPORTED_RUNTIME: imported_runtime.prepare,
     }
 )
 _DECLARED_MINER_RUNTIME_IDS = frozenset(
     adapter.runtime_id for adapter in MINER_ADAPTERS.list()
 )
-if TRUSTED_MINER_RUNTIME_HANDLERS.runtime_ids != _DECLARED_MINER_RUNTIME_IDS:
+if TRUSTED_MINER_RUNTIME_HANDLERS.runtime_ids != _DECLARED_MINER_RUNTIME_IDS | {IMPORTED_RUNTIME}:
     raise RuntimeError(
         "managed miner adapter runtimes and trusted Agent handlers disagree"
     )
@@ -2958,10 +2963,16 @@ class ManagedMinerManager:
     def _discard_stopped_native_srb_record(self, record: Mapping[str, Any], runtime: Path,
                                           *, prior_boot_closed: bool = False) -> None:
         value = record.get("executable")
-        if record.get("miner_type") != "srbminer" or not isinstance(value, str):
+        if record.get("miner_type") not in {"srbminer", "imported"} or not isinstance(value, str):
             return
         if self._native_srb_base_config.miner_packages_dir is None:
             return
+        if record["miner_type"] == "imported":
+            try:
+                imported_runtime.verify_record(record, self._native_srb_base_config.miner_packages_dir,
+                                               runtime=runtime)
+            except (OSError, ValueError, RuntimeError):
+                return
         for name in (NATIVE_SRB_RUNTIME_DIRECTORY, LEGACY_NATIVE_SRB_RUNTIME_DIRECTORY):
             namespace = self._native_srb_base_config.miner_packages_dir / name
             try:
@@ -2986,8 +2997,7 @@ class ManagedMinerManager:
     @contextmanager
     def _native_srb_transaction(self, document: Mapping[str, Any]) -> Iterator[None]:
         primary = document.get("primary")
-        if (not isinstance(primary, Mapping) or primary.get("miner_type") != "srbminer"
-                or primary.get("execution_mode", "native") != "native"):
+        if not imported_runtime.uses_srb_copy(primary):
             yield
             return
         from .miner_cache_cleanup import cache_operation_lock, MinerCacheCleanupError
@@ -3152,6 +3162,12 @@ class ManagedMinerManager:
             raise ManagedMinerError(
                 "active flight sheet has no valid update resume identity"
             )
+        if miner_type == "imported":
+            try:
+                imported_runtime.checked_spec(primary, self.system_name)
+            except (TypeError, KeyError, ValueError, OSError) as exc:
+                # An update must not stop a process it cannot safely resume.
+                raise ManagedMinerError("active flight script cannot be resumed") from exc
         identity = {"miner_type": str(miner_type), "flight_sheet_id": flight_sheet_id,
                     "runtime_fingerprint": runtime_fingerprint}
         if include_document_digest:
@@ -3256,6 +3272,7 @@ class ManagedMinerManager:
             or (version == 4 and fields == frozenset(_PROCESS_STATE_V4_FIELDS))
             or (version == 5 and fields == frozenset(_PROCESS_STATE_V5_FIELDS))
             or (version == 7 and fields == frozenset(_PROCESS_STATE_V7_FIELDS))
+            or (version == 8 and fields == frozenset(_PROCESS_STATE_V8_FIELDS))
             or (
                 version == 1
                 and fields
@@ -3289,7 +3306,12 @@ class ManagedMinerManager:
         restart_safe = value.get("survives_agent_restart", False)
         if not isinstance(restart_safe, bool):
             raise ManagedMinerError("managed miner process state has invalid values")
-        if version in {2, 3, 4, 5, 7} and (
+        if (version == 8) != (value["miner_type"] == "imported") or (version == 8 and any(
+            not isinstance(value.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", value[key])
+            for key in ("program_sha256", "adapter_sha256")
+        )):
+            raise ManagedMinerError("imported miner process binding is invalid")
+        if version in {2, 3, 4, 5, 7, 8} and (
             not isinstance(value.get("argv_sha256"), str)
             or len(value["argv_sha256"]) != 64
             or any(character not in "0123456789abcdef" for character in value["argv_sha256"])
@@ -3396,6 +3418,7 @@ class ManagedMinerManager:
         runtime: Path,
         *,
         clear_definitely_absent: bool = False,
+        confirm_stopped_record: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], Any] | None:
         """Return a proven owner of the recorded previous managed miner.
 
@@ -3403,10 +3426,15 @@ class ManagedMinerManager:
         same PID/path/creation-time decision.  Keeping that proof in one place
         prevents an Agent update from treating a stale PID as a miner that it
         is allowed to stop or later restart.
+
+        With confirm_stopped_record, require a fresh absence proof for that
+        exact native record. No replacement can be adopted in this mode.
         """
 
         state_path = runtime / "managed-miner-process.json"
         record = self._read_process_state(state_path)
+        if confirm_stopped_record is not None and record != confirm_stopped_record:
+            raise ManagedMinerError("managed miner record changed after stop")
         if record is None:
             return None
         if self.config.miner_packages_dir is None:
@@ -3469,10 +3497,13 @@ class ManagedMinerManager:
                 ):
                     raise ManagedMinerError("previous WSL miner target is unsafe")
         else:
-            expected_names = _recorded_executable_names(
-                self.system_name,
-                str(record["miner_type"]),
-            )
+            if record["miner_type"] == "imported":
+                try:
+                    expected_names = (imported_runtime.verify_record(record, packages_root, runtime=runtime).name,)
+                except (OSError, ValueError) as exc:
+                    raise ManagedMinerError("imported miner image cannot be verified") from exc
+            else:
+                expected_names = _recorded_executable_names(self.system_name, str(record["miner_type"]))
             if Path(record["executable"]).name not in expected_names:
                 raise ManagedMinerError(
                     "previous managed miner executable name is invalid"
@@ -3504,14 +3535,30 @@ class ManagedMinerManager:
             except WslMiningError as exc:
                 raise ManagedMinerError(str(exc)) from exc
 
-        def scan_replacement():
-            return scan_managed_process_replacement(
-                state_path=state_path,
-                record=record,
-                recorded_path=recorded_path,
-                process_iter_factory=self.process_iter_factory,
-                create_time_tolerance=_CREATE_TIME_TOLERANCE_SECONDS,
+        def scan_replacement() -> ManagedProcessScan:
+            # A rollback proof may only establish absence, never adopt a
+            # replacement. A name lookup race needs a fresh *complete* pass.
+            scanner = (
+                inspect_managed_process_replacement
+                if confirm_stopped_record is not None
+                else scan_managed_process_replacement
             )
+            for _ in range(_NAME_RACE_SCAN_ATTEMPTS):
+                result = scanner(
+                    state_path=state_path,
+                    record=record,
+                    recorded_path=recorded_path,
+                    process_iter_factory=self.process_iter_factory,
+                    create_time_tolerance=_CREATE_TIME_TOLERANCE_SECONDS,
+                )
+                if not (clear_definitely_absent and result.retryable_name_race):
+                    break
+            if result.status == "ambiguous":
+                LOGGER.warning(
+                    "Managed miner process scan inconclusive: %s", result.reason,
+                    extra={"event": "managed_miner_scan_inconclusive"},
+                )
+            return result
 
         # A record created before the current host boot cannot identify a
         # surviving process.  Do not inspect either its PID (which may have
@@ -3527,6 +3574,8 @@ class ManagedMinerManager:
             and current_boot_time > 0
             and float(record["create_time"]) < current_boot_time
         ):
+            if confirm_stopped_record is not None:
+                raise ManagedMinerError("managed miner boot changed after stop")
             if remove_managed_process_record_if_unchanged(state_path, record):
                 self._discard_stopped_native_srb_record(record, runtime, prior_boot_closed=True)
                 return None
@@ -3625,7 +3674,7 @@ class ManagedMinerManager:
                         api_port is not None
                         and self._loopback_api_is_listening(api_port)
                     ):
-                        raise ManagedMinerError(
+                        raise _MinerExitUnverified(
                             "previous managed miner API is still listening; "
                             "refusing to start a duplicate miner"
                         )
@@ -3635,7 +3684,8 @@ class ManagedMinerManager:
                     ):
                         return confirmation.rebound
                     if confirmation.status != "definitely_absent":
-                        raise ManagedMinerError(
+                        raise _scan_failure(
+                            confirmation,
                             "previous managed miner identity became ambiguous "
                             "during orphan confirmation; refusing to start a "
                             "duplicate miner"
@@ -3648,14 +3698,15 @@ class ManagedMinerManager:
                         ):
                             self._discard_stopped_native_srb_record(record, runtime)
                             return None
-                        raise ManagedMinerError(
+                        raise _MinerExitUnverified(
                             "managed miner process state changed during orphan cleanup"
                         )
                     time.sleep(
                         min(_ORPHAN_CONFIRMATION_POLL_SECONDS, remaining)
                     )
                     confirmation = scan_replacement()
-            raise ManagedMinerError(
+            raise _scan_failure(
+                scan,
                 error_message
                 or (
                     "previous managed miner exited or restarted itself, but no unique "
@@ -3669,16 +3720,18 @@ class ManagedMinerManager:
         except psutil.NoSuchProcess:
             return require_rebound()
         except psutil.Error as exc:
-            raise ManagedMinerError("previous managed miner cannot be inspected") from exc
+            raise _MinerExitUnverified("previous managed miner cannot be inspected") from exc
         try:
             if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
                 return require_rebound()
+            if confirm_stopped_record is not None:
+                raise ManagedMinerError("previous managed miner PID is still in use")
             actual_executable = process.exe()
             actual_create_time = float(process.create_time())
         except psutil.NoSuchProcess:
             return require_rebound()
         except (psutil.Error, OSError, ValueError) as exc:
-            raise ManagedMinerError("previous managed miner identity cannot be read") from exc
+            raise _MinerExitUnverified("previous managed miner identity cannot be read") from exc
 
         if _normalized_path(actual_executable) != _normalized_path(recorded_path):
             return require_rebound(
@@ -3697,12 +3750,12 @@ class ManagedMinerManager:
             )
         try:
             argv_matches = managed_process_argv_matches_record(
-                process, record=record, recorded_path=recorded_path,
+                process, record=record, recorded_path=recorded_path, config=self.config,
             )
         except psutil.NoSuchProcess:
             return require_rebound()
         except (psutil.Error, OSError, TypeError, ValueError, AttributeError) as exc:
-            raise ManagedMinerError("previous managed miner argv cannot be inspected") from exc
+            raise _MinerExitUnverified("previous managed miner argv cannot be inspected") from exc
         if not argv_matches:
             return require_rebound(
                 "previous managed miner invocation no longer matches; refusing "
@@ -3994,10 +4047,10 @@ class ManagedMinerManager:
                     ):
                         raise ManagedMinerError("managed WSL target is unsafe")
             else:
-                expected_names = _recorded_executable_names(
-                    self.system_name,
-                    str(record["miner_type"]),
-                )
+                if record["miner_type"] == "imported":
+                    expected_names = (imported_runtime.verify_record(record, packages_root, runtime=runtime).name,)
+                else:
+                    expected_names = _recorded_executable_names(self.system_name, str(record["miner_type"]))
                 if Path(record["executable"]).name not in expected_names:
                     raise ManagedMinerError(
                         "managed miner executable name is invalid"
@@ -4148,6 +4201,7 @@ class ManagedMinerManager:
                             process,
                             record=record,
                             recorded_path=recorded_path,
+                            config=self.config,
                         )
                         if live
                         else False
@@ -4911,6 +4965,7 @@ class ManagedMinerManager:
             ))
 
         stopped = False
+        stopped_record: dict[str, Any] | None = None
         expected_invocation: tuple[Any, ...] | None = None
         if expected_initial_record is not None:
             current = self._read_process_state(state_path)
@@ -4923,17 +4978,48 @@ class ManagedMinerManager:
         # progress.  Re-verify and stop a bounded chain of exact replacements;
         # never unlink a record that another Agent thread has just rebound.
         for _attempt in range(4):
-            verified = self._verified_previous(
-                runtime,
-                clear_definitely_absent=clear_definitely_absent,
-            )
-            if verified is None:
-                return stopped
-            record, process = verified
-            if expected_invocation is not None and invocation_identity(record) != expected_invocation:
-                raise ManagedMinerError(
-                    "managed miner invocation changed after residue scan"
+            try:
+                verified = self._verified_previous(
+                    runtime,
+                    clear_definitely_absent=clear_definitely_absent,
                 )
+                if verified is None:
+                    return stopped
+                record, process = verified
+                if (
+                    expected_invocation is not None
+                    and invocation_identity(record) != expected_invocation
+                ):
+                    raise _MinerExitUnverified(
+                        "managed miner invocation changed after residue scan"
+                    )
+            except ManagedMinerError as exc:
+                if stopped_record is None:
+                    raise
+                # The previous iteration already stopped a verified native
+                # process. Never lose that mutation or treat a new record as
+                # a failed target to kill. Only a fresh, snapshot-bound proof
+                # of absence can permit rollback to the previous flight.
+                errors: tuple[str, ...] = ("previous miner exit not confirmed",)
+                if (
+                    not isinstance(exc, _MinerExitUnverified)
+                    and expected_initial_record is not None
+                    and clear_definitely_absent
+                ):
+                    try:
+                        remaining = self._verified_previous(
+                            runtime,
+                            clear_definitely_absent=True,
+                            confirm_stopped_record=stopped_record,
+                        )
+                        if remaining is None:
+                            errors = ()
+                    except ManagedMinerError as proof_error:
+                        errors = (f"previous miner exit not confirmed: {proof_error}",)
+                raise ManagedMinerTransitionError(
+                    str(exc), old_stopped=True, previous_stop_failed=True,
+                    rollback_errors=errors,
+                ) from exc
             if record.get("version") in {4, 5}:
                 guest_stopped = False
                 try:
@@ -4980,6 +5066,7 @@ class ManagedMinerManager:
             try:
                 process.terminate()
                 stopped = True
+                stopped_record = record
                 try:
                     process.wait(timeout=10)
                 except psutil.TimeoutExpired:
@@ -5800,6 +5887,8 @@ class ManagedMinerManager:
         *,
         log_path: Path,
         log_marker: tuple[int, int, int] | None,
+        imported_http: bool = False,
+        imported_spec: dict[str, Any] | None = None,
     ) -> str:
         """Require the exact new invocation to become observably healthy."""
 
@@ -5831,6 +5920,23 @@ class ManagedMinerManager:
                 and self._loopback_api_is_listening(api_port)
             ):
                 return "loopback_api"
+            if imported_http:
+                from .imported_telemetry import listener_owned, srb_listener_owned, uses_srb_listener
+                if (current.get("miner_type") != "imported" or current.get("version") != 8
+                        or current.get("pid") != record.get("pid")
+                        or current.get("create_time") != record.get("create_time")
+                        or current.get("adapter_sha256") != record.get("adapter_sha256")
+                        or current.get("program_sha256") != record.get("program_sha256")
+                        or (imported_spec and spec_sha256(imported_spec) != current.get("adapter_sha256"))):
+                    raise ManagedMinerError("imported miner changed before API readiness")
+                if imported_spec and uses_srb_listener(imported_spec):
+                    ready = srb_listener_owned(_process, current)
+                else:
+                    ready = listener_owned(int(current["pid"]), api_port)
+                if ready:
+                    return "verified_loopback_api"
+                time.sleep(_MINER_READY_POLL_SECONDS)
+                continue
             now = time.monotonic()
             if self._startup_log_progressed(log_path, log_marker):
                 if log_stable_since is None:
@@ -5860,14 +5966,17 @@ class ManagedMinerManager:
         wsl_token: str | None = None,
         wsl_guest_executable: str | None = None,
         wsl_identity: WslLaunchIdentity | None = None,
+        imported_preset: str | None = None,
     ) -> tuple[int, float, bool]:
         if is_retired_miner(miner_type):
             raise ManagedMinerError(f"{miner_type} is retired; select an active miner")
         if miner_type not in MANAGED_MINER_TYPES:
             raise ManagedMinerError("unsupported managed miner type")
+        own_log = miner_type == "imported" and imported_preset in ("xmrig", "srbminer")
         launcher_log = runtime / (
+            "imported-launcher.log" if own_log else
             f"{miner_type}.log"
-            if miner_type == "pearlminer"
+            if miner_type in {"pearlminer", "imported"}
             else "srbminer.log"
             if execution_mode == "wsl" and miner_type == "srbminer"
             else "managed-miner-launcher.log"
@@ -5879,8 +5988,6 @@ class ManagedMinerManager:
             "stderr": subprocess.STDOUT,
             "close_fds": True,
         }
-        if miner_type == "seine":
-            options["cwd"] = str(runtime)
         windows_base_flags = 0
         if self.system_name == "Windows":
             windows_base_flags = int(
@@ -5891,14 +5998,17 @@ class ManagedMinerManager:
             options["start_new_session"] = True
         options["env"] = (
             _pearl_environment(executable, self.system_name)
-            if miner_type == "pearlminer"
+            if miner_type == "pearlminer" or (miner_type == "imported" and imported_preset == "pearlminer")
             else _external_miner_environment(self.system_name)
         )
         process_handle: Any | None = None
         create_attempted = False
         survives_agent_restart = self.system_name != "Windows"
         try:
-            if miner_type == "pearlminer":
+            if own_log:
+                # The native logger and redirected stdout cannot share a descriptor on Windows.
+                imported_runtime.reset_program_log(runtime)
+            if miner_type in {"pearlminer", "imported"}:
                 try:
                     log_info = launcher_log.lstat()
                 except FileNotFoundError:
@@ -5906,12 +6016,12 @@ class ManagedMinerManager:
                 except OSError as exc:
                     raise ManagedMinerError("managed miner log cannot be inspected") from exc
                 else:
-                    if _link_or_reparse(log_info) or not stat.S_ISREG(log_info.st_mode):
+                    if _link_or_reparse(log_info) or not stat.S_ISREG(log_info.st_mode) or log_info.st_nlink != 1:
                         raise ManagedMinerError("managed miner log is unsafe")
             # Log-based Pearl telemetry must never expose an old session.
             log_mode = (
                 "wb"
-                if miner_type == "pearlminer"
+                if miner_type in {"pearlminer", "imported"}
                 else "ab"
             )
             with launcher_log.open(log_mode, buffering=0) as output:
@@ -6078,11 +6188,7 @@ class ManagedMinerManager:
         disallowed_api_ports: set[int] | None = None,
     ) -> dict[str, Any]:
         primary = document.get("primary")
-        native_srb = (
-            isinstance(primary, Mapping)
-            and primary.get("miner_type") == "srbminer"
-            and primary.get("execution_mode", "native") == "native"
-        )
+        native_srb = imported_runtime.uses_srb_copy(primary)
         if not native_srb:
             return self._prepare_single_plan(document, disallowed_api_ports=disallowed_api_ports)
         from .miner_cache_cleanup import cache_operation_lock, MinerCacheCleanupError
@@ -6121,9 +6227,15 @@ class ManagedMinerManager:
         miner_type = primary.get("miner_type")
         if miner_type not in MANAGED_MINER_TYPES:
             raise ManagedMinerError("managed flight sheet has no supported miner type")
-        adapter = MINER_ADAPTERS.require(miner_type)
-        runtime_id = adapter.runtime_id
-        runtime_handler = TRUSTED_MINER_RUNTIME_HANDLERS.get(runtime_id)
+        try:
+            route = route_for_leg(primary)
+        except ValueError as exc:
+            raise ManagedMinerError(str(exc)) from exc
+        if (route.miner_type != miner_type or
+                (route.source == "builtin" and
+                 MINER_ADAPTERS.require(miner_type).runtime_id != route.runtime_id)):
+            raise ManagedMinerError("managed miner adapter runtime is not trusted")
+        runtime_handler = TRUSTED_MINER_RUNTIME_HANDLERS.get(route.runtime_id)
         if runtime_handler is None:
             raise ManagedMinerError("managed miner adapter runtime is not trusted")
         execution_mode = str(primary.get("execution_mode", "native"))
@@ -6133,6 +6245,14 @@ class ManagedMinerManager:
         package_metadata = primary.get("miner_package")
         if not isinstance(package_metadata, Mapping):
             raise ManagedMinerError("managed miner package metadata is invalid")
+        imported_spec = None
+        if miner_type == "imported":
+            try:
+                imported_spec = imported_runtime.verify_launch(
+                    document, package_root, self.config, self.system_name
+                )
+            except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
+                raise ManagedMinerError("imported package failed local preflight") from exc
         if miner_type == "srbminer":
             validate_managed_algorithm_context(primary)
         pearl_extra = (
@@ -6187,6 +6307,8 @@ class ManagedMinerManager:
         executable = find_miner_executable(
             package_root,
             miner_type,
+            **({"imported_spec": imported_spec, "imported_source": source_package_root,
+                "imported_runtime_dir": runtime} if imported_spec else {}),
             system_name=executable_system,
             runner=self.cuda_runner,
             gpu_backend=(
@@ -6266,8 +6388,7 @@ class ManagedMinerManager:
                     mark_native_srb_probe(native_plan.bundle, self._native_srb_base_config,
                                           native_plan.runtime, role=native_plan.role, closed=True)
                 return result
-        runtime_plan = runtime_handler(
-            MinerRuntimePrepareContext(
+        context = MinerRuntimePrepareContext(
                 document=document,
                 primary=primary,
                 runtime=runtime,
@@ -6279,8 +6400,13 @@ class ManagedMinerManager:
                 system_name=self.system_name,
                 device_runner=device_runner,
                 privilege_checker=self.privilege_checker,
-            )
         )
+        try:
+            runtime_plan = runtime_handler(context)
+        except (KeyError, ValueError, TypeError) as exc:
+            if miner_type != "imported":
+                raise
+            raise ManagedMinerError("invalid imported miner launch parameters") from exc
         argv = runtime_plan.argv
         gpu_mapping = runtime_plan.gpu_mapping
         srb_targets = self._preflight_srb_oc(runtime_plan)
@@ -6352,6 +6478,7 @@ class ManagedMinerManager:
 
     def _report_srb_oc(self, result: dict[str, Any], plan: Mapping[str, Any]) -> None:
         targets = plan.get("srb_oc_targets")
+        self.resolved_oc_targets = targets
         if targets is None:
             return
         report = {
@@ -6484,20 +6611,6 @@ class ManagedMinerManager:
                 )
             )
             or (config_path is not None and not isinstance(config_path, Path))
-            or (
-                miner_type == "seine"
-                and (
-                    execution_mode != "native"
-                    or (
-                        config_path is not None
-                        and (
-                            not isinstance(config_path, Path)
-                            or config_path.name != "control-api.cookie"
-                            or config_path.parent.parent != runtime / "seine-data"
-                        )
-                    )
-                )
-            )
         ):
             raise ManagedMinerError("managed miner launch plan is invalid")
         launched_pid: int | None = None
@@ -6505,17 +6618,10 @@ class ManagedMinerManager:
         process_record_written = False
         replaced = False
         readiness: str | None = None
-        # Seine plain UI writes stdout/stderr only; unlike the other native
-        # miners it has no separate --log-file. Observe the same file _launch
-        # opens, with its pre-launch marker, rather than a nonexistent seine.log.
-        startup_log_path = runtime / (
-            "managed-miner-launcher.log"
-            if miner_type == "seine"
-            else f"{miner_type}.log"
-        )
+        startup_log_path = runtime / f"{miner_type}.log"
         startup_log_marker = (
             None
-            if miner_type in {"pearlminer"}
+            if miner_type in {"pearlminer", "imported"}
             else self._startup_log_marker(startup_log_path)
         )
         try:
@@ -6537,11 +6643,20 @@ class ManagedMinerManager:
             )
             if native_plan is not None:
                 native_plan.phase = "launch_attempted"
+            if miner_type == "imported":
+                try:
+                    approved = imported_runtime.checked_spec(document["primary"], self.system_name)
+                    root = self._package_root(document["primary"], miner_type)
+                    imported_runtime.verify_entry(executable, root, approved, runtime=runtime)
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    raise ManagedMinerError("imported miner changed before launch") from exc
             pid, create_time, survives_agent_restart = self._launch(
                 argv,
                 process_executable,
                 runtime,
                 miner_type,
+                **({"imported_preset": imported_runtime.preset(approved)}
+                   if miner_type == "imported" and imported_runtime.preset(approved) else {}),
                 execution_mode=execution_mode,
                 wsl_token=(wsl_token if isinstance(wsl_token, str) else None),
                 wsl_guest_executable=(
@@ -6559,17 +6674,7 @@ class ManagedMinerManager:
             launched_create_time = create_time
             started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
             record = {
-                "version": (
-                    7
-                    if (
-                        miner_type == "seine"
-                        and execution_mode == "native"
-                        and config_path is not None
-                    )
-                    else 5
-                    if execution_mode == "wsl"
-                    else 2
-                ),
+                "version": 5 if execution_mode == "wsl" else 2,
                 "pid": pid,
                 "executable": str(process_executable),
                 "create_time": create_time,
@@ -6582,12 +6687,9 @@ class ManagedMinerManager:
                 ),
                 "api_port": api_port,
             }
-            if (
-                miner_type == "seine"
-                and execution_mode == "native"
-                and config_path is not None
-            ):
-                record["seine_data_dir"] = str(config_path.parent)
+            if miner_type == "imported":
+                record.update(version=8, program_sha256=approved["program_sha256"],
+                              adapter_sha256=spec_sha256(approved))
             if execution_mode == "wsl":
                 record.update(
                     execution_mode="wsl",
@@ -6617,6 +6719,9 @@ class ManagedMinerManager:
                     record,
                     log_path=startup_log_path,
                     log_marker=startup_log_marker,
+                    **({"imported_http": approved["telemetry"]["kind"] != "pearl_log",
+                        "imported_spec": approved}
+                       if miner_type == "imported" else {}),
                 )
             self._write_status(
                 runtime,
@@ -6633,7 +6738,7 @@ class ManagedMinerManager:
             try:
                 _prune_xmrig_session_configs(
                     runtime,
-                    keep=config_path if miner_type == "xmrig" else None,
+                    keep=config_path if miner_type in {"xmrig", "imported"} else None,
                 )
             except ManagedMinerError:
                 LOGGER.warning(
@@ -6893,6 +6998,9 @@ class ManagedMinerManager:
                 )
         except ManagedMinerError as exc:
             nested = exc if isinstance(exc, ManagedMinerTransitionError) else None
+            if nested is not None and nested.old_stopped:
+                # Preserve the stop phase and any failed rollback proof.
+                raise
             partially_stopped = bool(
                 stopped or (nested is not None and nested.state_changed)
             )
@@ -7420,6 +7528,7 @@ class ManagedMinerManager:
         deferred_start = secondary_delay > 0.0
         secondary_result: dict[str, Any]
         try:
+            self._run_oc_before_start()
             primary_result = primary_manager._apply_single(
                 primary_document,
                 prepared=primary_plan,
@@ -7594,6 +7703,17 @@ class ManagedMinerManager:
         except MinerCacheCleanupError as exc:
             raise ManagedMinerError("miner package cache is busy or unsafe") from exc
 
+    def _run_oc_before_start(self) -> None:
+        # The old session has stopped and both prepared launches are valid.
+        # A hook belongs to this one switch, never to its rollback or restart.
+        hook = getattr(self, "oc_before_start", None)
+        if hook is not None:
+            self.oc_before_start = None
+            try:
+                hook()
+            except (ValueError, OSError, RuntimeError) as exc:
+                raise ManagedMinerError(f"OC pre-launch failed: {exc}") from exc
+
     def _apply_unlocked(
         self, document: Mapping[str, Any], *, before_switch: SrbOcHandoff | None = None,
     ) -> dict[str, Any]:
@@ -7637,6 +7757,7 @@ class ManagedMinerManager:
             raise
         try:
             self._unlink_state(runtime / "independent-miners.json")
+            self._run_oc_before_start()
             result = self._apply_single(
                 document,
                 prepared=prepared,

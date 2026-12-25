@@ -7,6 +7,7 @@ import json
 import math
 import os
 import stat
+import sys
 import tempfile
 import threading
 from collections.abc import Sequence
@@ -39,6 +40,7 @@ class ManagedProcessScan:
     rebound: tuple[dict[str, Any], Any] | None = None
     reason: str = ""
     explicit_candidate: ManagedProcessCandidate | None = None
+    retryable_name_race: bool = False
 
 
 @dataclass(frozen=True)
@@ -250,6 +252,7 @@ def managed_process_argv_matches_record(
     *,
     record: Mapping[str, Any],
     recorded_path: Path,
+    config: Any | None = None,
 ) -> bool:
     """Verify the live argv for a fingerprinted process record.
 
@@ -280,7 +283,9 @@ def managed_process_argv_matches_record(
     if record.get("miner_type") == "hiveos" or record.get("version") == 6:
         return False
     version = record.get("version")
-    if version not in {2, 3, 7}:
+    if (version == 8) != (record.get("miner_type") == "imported"):
+        return False
+    if version not in {2, 3, 7, 8}:
         return True
     expected = record.get("argv_sha256")
     if not isinstance(expected, str) or len(expected) != 64:
@@ -294,6 +299,12 @@ def managed_process_argv_matches_record(
         return False
     if actual == expected:
         return True
+    if (version == 8 and config is not None and sys.platform == "linux"
+            and recorded_path.name in {"miner", "miner-cuda12", "miner-cuda13"}
+            and argv and argv[0] in (str(recorded_path), recorded_path.name)
+            and all(item == "" for item in argv[1:])):
+        from .imported_runtime import scrubbed_pearl_matches
+        return scrubbed_pearl_matches(config, process, record, recorded_path)
     if (
         version == 2
         and record.get("miner_type") == "pearlminer"
@@ -401,7 +412,7 @@ def _scan_managed_process_replacement_locked(
         return ManagedProcessScan(
             "ambiguous", reason="HiveOS sessions require supervisor identity verification"
         )
-    fingerprinted_record = record.get("version") in {2, 3, 7}
+    fingerprinted_record = record.get("version") in {2, 3, 7, 8}
     expected_fingerprint = record.get("argv_sha256")
     original_pid = record.get("pid")
     original_created = record.get("create_time")
@@ -428,6 +439,7 @@ def _scan_managed_process_replacement_locked(
     candidates: list[tuple[Any, int, float]] = []
     explicit_members: list[ManagedProcessCandidateMember] = []
     same_name_seen = False
+    exited_before_name = False
     live_same_name_count = 0
     ineligible_exact_seen = False
     try:
@@ -444,6 +456,12 @@ def _scan_managed_process_replacement_locked(
                 )
             try:
                 process_name = process.name()
+            except psutil.NoSuchProcess:
+                # A PID can disappear between enumeration and name lookup.
+                # Finish the pass so a real conflict or access error still
+                # wins. Never adopt or prove absence from this partial pass.
+                exited_before_name = True
+                continue
             except (psutil.Error, OSError, AttributeError):
                 # Without a name we cannot prove that the inaccessible process
                 # is unrelated to the managed executable.
@@ -536,6 +554,15 @@ def _scan_managed_process_replacement_locked(
     except (psutil.Error, OSError, TypeError, ValueError):
         return ManagedProcessScan(
             "ambiguous", reason="process table cannot be inspected"
+        )
+    if exited_before_name:
+        return ManagedProcessScan(
+            "ambiguous",
+            reason=(
+                "same-name process seen during incomplete scan"
+                if same_name_seen else "process exited during name lookup"
+            ),
+            retryable_name_race=not same_name_seen,
         )
     # Automatic adoption remains limited to one exact invocation and no other
     # live same-name process.  A multi-process miner must be selected

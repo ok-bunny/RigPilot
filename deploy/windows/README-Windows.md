@@ -53,7 +53,11 @@ TrustedInstaller 拥有，这是正常系统保护；不要为安装 Agent 改�
 `RigPilotAgentPortable-<目录哈希>` 的 SYSTEM 开机计划任务。重复运行会保留 `data`、版本槽和身份。
 `Remove-Autostart.bat` 只删除自启任务；`Stop-RigPilotAgent.bat` 只停止 Agent。
 
-## 在线更新与 0.5.6 例外
+## 更新与维护
+
+从此版本构建的完整包包含 Bootstrap v2。安装后请检查控制台中的设备身份和最新心跳。若已注册设备提示缺少固定组件或启动器与更新器不匹配，先检查原安装，按[一次性维护说明](../BOOTSTRAP-V2.md)处理。确认正在运行的 Agent 版本、Bootstrap 版本及更新资格后，再使用网页在线更新。在线更新只切换程序版本槽，固定组件保留。不要在已注册机器上重复注册或手动覆盖脚本。
+
+## 旧过渡包
 
 当前源码只能构建自身版本。唯一例外是明确标记为 `BOOTSTRAP-ONLY.txt` 的 0.5.6
 更新过渡包，它只用于让真实旧设备获得 `agent_update.v1`，不能作为正式版本上传。
@@ -64,7 +68,7 @@ TrustedInstaller 拥有，这是正常系统保护；不要为安装 Agent 改�
 在 Windows PowerShell 中运行：
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass `
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned `
   -File .\deploy\windows\build-windows-portable.ps1 -PythonPath (Get-Command python.exe).Source
 ```
 
@@ -83,7 +87,7 @@ ZIP 内全部文件、校验 manifest，并在项目 `outputs` 写出 ZIP 与 `.
 在装有 .NET Framework 4.8 和 Windows PowerShell 5.1 的 Windows x64 构建机上，从仓库根目录执行。将版本改为全量包的实际版本，并输入构建时独立记录的 ZIP SHA-256。
 
 ```powershell
-$version = '0.8.70'
+$version = '0.9.7'
 $full = ".\outputs\RigPilotAgent-$version-Windows-x64-Portable.zip"
 $pin = Read-Host 'SHA-256 of the verified full ZIP'
 .\deploy\windows\build-registration-app.ps1 -Package $full -ExpectedSha256 $pin -OutputDirectory .\outputs -Python (Get-Command python.exe).Source

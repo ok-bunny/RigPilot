@@ -1,3 +1,4 @@
+# RigPilot-Bootstrap: 2
 [CmdletBinding()]
 param(
     # The fixed protected installation root.  The updater only ever operates
@@ -15,8 +16,9 @@ param(
     [int]$AgentPid = 0,
     [int]$LauncherPid = 0,
     [string]$ReadyPath,
+    [switch]$RequireArm,
 
-    # Recover mode (P3, user-approved 2026-11-03): the bounded anchor-level
+    # Recover mode implements the bounded anchor-level
     # recovery role symmetric with the Linux updater's ``recover``
     # subcommand.  It reads and writes only protocol-v1 receipts, markers,
     # and pointer files, so it serves every in-service 0.8.48+ Agent without
@@ -32,19 +34,19 @@ $PointerPath = Join-Path $DataRoot "active-agent.json"
 $LauncherPath = Join-Path $PortableRoot "portable-agent.ps1"
 $VersionsRoot = Join-Path $PortableRoot "versions"
 $PowerShellPath = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-# The recovery deadline is anchored on the pointer's own durable mtime:
-# confirmation window (75s) plus the same bounded grace the Agent-side
-# recovery uses, so updater-level and Agent-level recovery agree on one
-# bounded window.  P4 treats a wall clock provably behind that anchor as
-# expired so no-RTC devices never wait for NTP.
+# The crash fallback still uses the durable pointer mtime and the Agent's
+# 195-second bound. The synchronous handoff reserves 90s for the new launch,
+# then 75s for health, leaving 30s before the normal recovery cutoff.
 $RecoveryGraceSeconds = 195
 $RecoveryClockResetToleranceTicks = 50000000L
 $RecoveryRestartAttemptLimit = 5
 $PointerActivated = $false
 $NewLauncherProcess = $null
+$NewAgentProcess = $null
 $ActivationConfirmed = $false
 $HandoffStarted = $false
 $OwnedSlotPath = $null
+$HandoffTimer = [Diagnostics.Stopwatch]::StartNew()
 
 function Write-AtomicJson([string]$Path, [object]$Value) {
     $Parent = Split-Path -Parent $Path
@@ -105,18 +107,78 @@ function Assert-PlainDirectoryChain([string]$Path, [string]$Boundary, [string]$L
     }
 }
 
-function Wait-ProcessExit([int]$Id, [int]$Seconds) {
-    if ($Id -le 0 -or $Id -eq $PID) { return }
-    $Deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
-    while ([DateTime]::UtcNow -lt $Deadline) {
-        if ($null -eq (Get-Process -Id $Id -ErrorAction SilentlyContinue)) { return }
-        Start-Sleep -Milliseconds 250
+function Write-HandoffPhase([string]$Phase) {
+    # The Agent redirects this stream to the protected job's updater.log.
+    Write-Host ("{0:o} bootstrap=2 phase={1} elapsed_ms={2} agent_pid={3} launcher_pid={4}" -f
+        [DateTime]::UtcNow,$Phase,$HandoffTimer.ElapsedMilliseconds,$AgentPid,$LauncherPid)
+}
+
+function Test-RecordedAgent($Process, $Record, [string]$Expected) {
+    if ($null -eq $Process -or $null -eq $Record -or
+        ($Record.pid -isnot [int] -and $Record.pid -isnot [long]) -or
+        $Record.pid -ne $Process.Id -or [string]::IsNullOrWhiteSpace([string]$Process.Path)) { return $false }
+    return (
+        [string]::Equals($Expected,[string]$Record.executable_path,[StringComparison]::OrdinalIgnoreCase) -and
+        [string]::Equals($Expected,[string]$Process.Path,[StringComparison]::OrdinalIgnoreCase) -and
+        $Process.StartTime.ToUniversalTime().ToString("o") -ceq [string]$Record.started_at
+    )
+}
+
+function Save-HandoffInstances($Agent, [string]$Expected) {
+    # Keep an open handle from the verified instance. WaitForExit cannot
+    # start waiting on an unrelated process if Windows recycles its PID.
+    $null = $Agent.Handle
+    $Launcher = Get-Process -Id $LauncherPid -ErrorAction Stop
+    $null = $Launcher.Handle
+    $Record = Get-PlainJsonFile (Join-Path $DataRoot "agent.pid.json")
+    $Info = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$AgentPid" -ErrorAction Stop
+    if (-not (Test-RecordedAgent $Agent $Record $Expected) -or $LauncherPid -eq $PID -or
+        [int]$Info.ParentProcessId -ne $Launcher.Id -or
+        $Launcher.StartTime.ToUniversalTime() -gt $Agent.StartTime.ToUniversalTime() -or
+        -not [string]::Equals([string]$Launcher.Path,$PowerShellPath,[StringComparison]::OrdinalIgnoreCase) -or
+        $Agent.HasExited -or $Launcher.HasExited) {
+        throw "The previous Agent or its launcher no longer matches the protected process record."
     }
-    throw "Timed out waiting for process $Id to exit."
+    $script:AgentInstance = $Agent
+    $script:LauncherInstance = $Launcher
+}
+
+function Wait-ProcessExit([int]$Id, [int]$Seconds, $Instance) {
+    if ($Id -le 0 -or $Id -eq $PID -or $Instance.Id -ne $Id) { throw "Missing handoff process binding." }
+    if (-not $Instance.WaitForExit($Seconds * 1000)) {
+        throw "Timed out after $Seconds seconds waiting for verified process $Id to exit."
+    }
+}
+
+function Wait-ActivationArm([string]$Job) {
+    $Timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        foreach ($Name in @("activation-abort.json", "activation-arm.json")) {
+            $Path = Join-Path $Job $Name
+            $Record = Get-PlainJsonFile $Path
+            if ($null -eq $Record) { continue }
+            $Fields = @("activation_id","agent_id","armed","command_id","schema_version","updater_pid","version")
+            if ((Compare-Object @($Record.PSObject.Properties.Name | Sort-Object) $Fields).Count -ne 0 -or
+                ($Record.schema_version -isnot [int] -and $Record.schema_version -isnot [long]) -or
+                $Record.schema_version -ne 1 -or $Record.armed -isnot [bool] -or
+                ($Record.updater_pid -isnot [int] -and $Record.updater_pid -isnot [long]) -or
+                $Record.updater_pid -ne $PID -or [string]$Record.version -cne $Version -or
+                [string]$Record.activation_id -cne $ActivationId -or
+                [string]$Record.command_id -cne $CommandId -or [string]$Record.agent_id -cne $AgentId) {
+                throw "Invalid or mismatched handoff authorization."
+            }
+            if ($Name -ne "activation-arm.json" -or -not $Record.armed) {
+                throw "The Agent cancelled handoff before staging was accepted."
+            }
+            return
+        }
+        Start-Sleep -Milliseconds 250
+    } while ($Timer.Elapsed.TotalSeconds -lt 60)
+    throw "Timed out waiting for the accepted staging acknowledgement."
 }
 
 function Test-ConfirmationReceipt {
-    # P2 (user-approved 2026-11-03): the exact confirmation predicate, shared
+    # The exact confirmation predicate, shared
     # by the activation wait loop, its post-deadline recheck, and bounded
     # recovery.  Returns the validated receipt object or $false.
     param(
@@ -139,11 +201,13 @@ function Test-ConfirmationReceipt {
         return $false
     }
     $Heartbeats = $Receipt.health_heartbeats
-    if ([string]$Receipt.activation_id -ne $ExpectedActivationId -or
+    if (($Receipt.schema_version -isnot [int] -and $Receipt.schema_version -isnot [long]) -or
+        $Receipt.schema_version -ne 1 -or
+        [string]$Receipt.activation_id -cne $ExpectedActivationId -or
         [string]$Receipt.version -ne $ExpectedVersion -or
         [string]$Receipt.command_id -ne $ExpectedCommandId -or
-        ($Heartbeats -is [bool]) -or
-        [int]$Heartbeats -lt 2) {
+        ($Heartbeats -isnot [int] -and $Heartbeats -isnot [long]) -or
+        $Heartbeats -ne 2) {
         return $false
     }
     if (-not [string]::IsNullOrEmpty($ExpectedAgentId) -and
@@ -154,7 +218,7 @@ function Test-ConfirmationReceipt {
 }
 
 function Test-RecoveryDeadlineExpired {
-    # P4 (user-approved 2026-11-03): the recovery window is measured from the
+    # The recovery window is measured from the
     # durable mtime of the pointer this update itself switched, never from a
     # wall-clock deadline alone.  After a no-RTC power loss the system clock
     # restarts behind that timestamp; the elapsed computation would then go
@@ -171,6 +235,7 @@ function Test-RecoveryDeadlineExpired {
 function Complete-ConfirmedActivation {
     # Shared by the wait loop and its post-deadline recheck: keep a confirmed
     # replacement online; the local success receipt is best-effort.
+    Assert-CandidateAlive $NewLauncherProcess $NewAgentProcess
     $script:ActivationConfirmed = $true
     $BoundIntentPath = Join-Path (Split-Path -Parent $StatusPath) "recovery-restart.json"
     try {
@@ -332,6 +397,141 @@ function Test-SameRecoveryPointer($Left, $Right) {
     return $true
 }
 
+function Assert-CandidateTransaction([switch]$ForRollback) {
+    $Expected = [pscustomobject]@{
+        schema_version=1; version=$Version; relative_executable="versions/$Version/RigPilotAgent.exe"
+        activation_id=$ActivationId; command_id=$CommandId
+    }
+    if (-not (Test-SameRecoveryPointer (Get-PlainJsonFile $PointerPath) $Expected)) {
+        throw "The active pointer no longer selects this update."
+    }
+    $Marker = Get-PlainJsonFile (Join-Path (Split-Path -Parent $StagedBundle) "recovery-restart.json")
+    if ($null -eq $Marker -and -not $ForRollback) {
+        # The watchdog may already have settled this exact confirmation.
+        if (Test-ConfirmationReceipt $ConfirmationPath $Version $ActivationId $CommandId $AgentId) { return }
+    }
+    if ($null -eq $Marker -or [string]$Marker.intent_kind -cne "bound-rollback-restart.v1" -or
+        [string]$Marker.activation_id -cne $ActivationId -or [string]$Marker.command_id -cne $CommandId -or
+        [string]$Marker.agent_id -cne $AgentId -or [string]$Marker.version -cne $Version -or
+        [int]$Marker.updater_pid -ne $PID -or
+        [string]$Marker.updater_started_at -cne [string]$BeforeActivation.updater_started_at -or
+        [string]$Marker.candidate_sha256 -cne [string]$BeforeActivation.candidate_sha256 -or
+        ([string]$Marker.phase -cne "handoff" -and
+         -not ($ForRollback -and [string]$Marker.phase -ceq "cancelled"))) {
+        throw "The candidate handoff was cancelled or superseded."
+    }
+}
+
+function Get-CandidateProcess($Launcher) {
+    # The launcher publishes the PID file atomically under the startup mutex.
+    # Holding both process handles prevents a later PID reuse from taking over.
+    $Path = Join-Path $DataRoot "agent.pid.json"
+    $Expected = Join-Path $SlotPath "RigPilotAgent.exe"
+    $Record = Get-PlainJsonFile $Path
+    if ($null -eq $Record -or [string]$Record.executable_path -ine $Expected) { return $null }
+    if (($Record.pid -isnot [int] -and $Record.pid -isnot [long]) -or
+        $Record.pid -le 0 -or $Record.pid -gt [int]::MaxValue -or
+        $Record.pid -eq $PID -or $Record.pid -eq $Launcher.Id) {
+        throw "Invalid replacement Agent PID."
+    }
+    try { $Agent = Get-Process -Id ([int]$Record.pid) -ErrorAction Stop }
+    catch {
+        if ($_.CategoryInfo.Category -eq "ObjectNotFound") { return $null }
+        throw
+    }
+    $null = $Agent.Handle
+    # Start-Process can publish a PID before Windows has loaded MainModule.
+    # Retry only a missing path, never a positive identity mismatch.
+    if ([string]::IsNullOrWhiteSpace([string]$Agent.Path)) {
+        $Agent.Dispose()
+        return $null
+    }
+    if (-not (Test-RecordedAgent $Agent $Record $Expected) -or
+        $Agent.StartTime.ToUniversalTime() -lt $Launcher.StartTime.ToUniversalTime()) {
+        throw "The replacement Agent does not own the published PID record."
+    }
+    $Info = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($Agent.Id)" -OperationTimeoutSec 5 -ErrorAction Stop
+    if ($null -eq $Info -or [int]$Info.ParentProcessId -ne $Launcher.Id -or
+        $Agent.HasExited -or $Launcher.HasExited) {
+        throw "The replacement Agent does not belong to this launcher."
+    }
+    Assert-PlainDirectoryChain $SlotPath $PortableRoot "Candidate slot"
+    $Item = Get-Item -LiteralPath $Expected -Force
+    if ($Item.PSIsContainer -or ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        (Get-FileHash -LiteralPath $Expected -Algorithm SHA256).Hash -ine $BeforeActivation.candidate_sha256) {
+        throw "The replacement image differs from the verified candidate."
+    }
+    return $Agent
+}
+
+function Assert-CandidateAlive($Launcher, $Agent) {
+    Assert-CandidateTransaction
+    $Record = Get-PlainJsonFile (Join-Path $DataRoot "agent.pid.json")
+    if ($null -eq $Agent -or $Agent.HasExited -or $Launcher.HasExited -or
+        -not (Test-RecordedAgent $Agent $Record (Join-Path $SlotPath "RigPilotAgent.exe"))) {
+        throw "The verified replacement Agent or launcher exited or changed before confirmation."
+    }
+}
+
+function Wait-CandidateHandoff($Launcher, $Timer) {
+    if ($null -eq $Launcher -or $Launcher.HasExited) {
+        throw "The replacement Agent launcher is unavailable."
+    }
+    $null = $Launcher.Handle
+    while ($Timer.Elapsed.TotalSeconds -lt 90) {
+        if ($Launcher.HasExited) { throw "The replacement launcher exited before publishing an Agent." }
+        Assert-CandidateTransaction
+        $Image = [string]$Launcher.Path
+        if ([string]::IsNullOrWhiteSpace($Image)) {
+            Start-Sleep -Milliseconds 250
+            $Launcher.Refresh()
+            continue
+        }
+        if (-not [string]::Equals($Image, $PowerShellPath, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "The replacement launcher image does not match."
+        }
+        $Agent = Get-CandidateProcess $Launcher
+        if ($null -ne $Agent) {
+            Assert-CandidateAlive $Launcher $Agent
+            if ($Timer.Elapsed.TotalSeconds -ge 90) { break }
+            return $Agent
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "Timed out waiting for the replacement Agent to publish its verified PID."
+}
+
+function Stop-HandoffCandidate($Launcher, $Agent) {
+    # Called under the same mutex as PID publication and explicit Stop.
+    # A launch might have finished between timeout and mutex acquisition.
+    if ($null -eq $Agent -and $null -ne $Launcher -and -not $Launcher.HasExited) {
+        $Agent = Get-CandidateProcess $Launcher
+    }
+    if ($null -eq $Agent) {
+        # A missing or displaced PID record does not prove that the launcher
+        # has no child. Never kill by image name or detach an unverified one.
+        $Expected = Join-Path $SlotPath "RigPilotAgent.exe"
+        $Processes = Get-CimInstance -ClassName Win32_Process -Filter "Name='RigPilotAgent.exe'" -OperationTimeoutSec 5 -ErrorAction Stop
+        foreach ($Item in $Processes) {
+            if ([string]$Item.ExecutablePath -ieq $Expected -or
+                ($null -ne $Launcher -and [int]$Item.ParentProcessId -eq $Launcher.Id)) {
+                throw "Unverified candidate still present. Leaving recovery pending."
+            }
+        }
+    }
+    if ($null -ne $Agent -and -not $Agent.HasExited) {
+        try { $Agent.Kill() } catch { if (-not $Agent.HasExited) { throw } }
+        if (-not $Agent.WaitForExit(15000)) { throw "Candidate did not exit. Leaving recovery pending." }
+    }
+    if (Test-PortableAgentRunning $DataRoot (Join-Path $SlotPath "RigPilotAgent.exe")) {
+        throw "The candidate slot is still in use. Leaving recovery pending."
+    }
+    if ($null -ne $Launcher -and -not $Launcher.HasExited) {
+        try { $Launcher.Kill() } catch { if (-not $Launcher.HasExited) { throw } }
+        if (-not $Launcher.WaitForExit(5000)) { throw "Candidate launcher did not exit." }
+    }
+}
+
 function Enter-RecoveryIntentMutex {
     $Mutex = New-Object Threading.Mutex($false, ("Global\RigPilotAgentPortableLaunch-" + (Get-PortableUpdaterIdentity)))
     try {
@@ -353,6 +553,9 @@ function New-BoundRecoveryIntent {
     # ready/confirmation schema and never the installed updater executable.
     $IntentMutex = Enter-RecoveryIntentMutex
     try {
+    if (Test-Path -LiteralPath (Join-Path $DataRoot "bootstrap-v2\transaction.json")) {
+        throw "Local maintenance is still in progress."
+    }
     $Identity = Get-RecoveryIdentityDigest $DataRoot
     if ($Identity.agent_id -cne $AgentId) { throw "Recovery identity differs from activation." }
     $Previous = Get-PlainJsonFile $PointerPath
@@ -390,6 +593,7 @@ function New-BoundRecoveryIntent {
         throw "Old Agent PID does not own the verified previous executable."
     }
     $UpdaterProcess = Get-Process -Id $PID -ErrorAction Stop
+    if ($LauncherPid -gt 0) { Save-HandoffInstances $Process $Executable }
     $CandidateHash = (Get-FileHash -LiteralPath (Join-Path $StagedBundle "RigPilotAgent.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
     $Intent = [ordered]@{
         schema_version = 1; intent_kind = "bound-rollback-restart.v1"
@@ -400,11 +604,39 @@ function New-BoundRecoveryIntent {
         source_started_at = $Process.StartTime.ToUniversalTime().ToString("o")
         updater_pid = $PID; updater_started_at = $UpdaterProcess.StartTime.ToUniversalTime().ToString("o")
         candidate_sha256 = $CandidateHash
+        require_health = ([Version]$RestoreVersion -ge [Version]"0.9.0")
+        rollback_ticks = 0
         phase = "handoff"; attempts = 0; created_ticks = [DateTime]::UtcNow.ToFileTime()
+    }
+    if ($LauncherPid -gt 0) {
+        $Intent.launcher_pid = $LauncherPid
+        $Intent.launcher_started_at = $script:LauncherInstance.StartTime.ToUniversalTime().ToString("o")
     }
     Write-AtomicJson (Join-Path (Split-Path -Parent $StagedBundle) "recovery-restart.json") $Intent
     }
     finally { Exit-RecoveryIntentMutex $IntentMutex }
+}
+
+function Test-RestoredAgentHealthy([string]$RootData, [string]$Expected, $Intent) {
+    try {
+        $Record = Get-PlainJsonFile (Join-Path $RootData "agent.pid.json")
+        $Path = Join-Path $RootData "bootstrap-health.json"
+        $Before = (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).LastWriteTimeUtc
+        $Health = Get-PlainJsonFile $Path
+        $Process = Get-Process -Id ([int]$Record.pid) -ErrorAction Stop
+        if (-not (Test-RecordedAgent $Process $Record $Expected) -or
+            ($Health.pid -isnot [int] -and $Health.pid -isnot [long]) -or
+            $Health.pid -ne $Process.Id -or
+            ($Health.heartbeats -isnot [int] -and $Health.heartbeats -isnot [long]) -or
+            $Health.heartbeats -ne 2 -or [string]$Health.agent_id -cne [string]$Intent.agent_id -or
+            [string]$Health.version -cne [string]$Intent.restore_version -or
+            $Before -le $Process.StartTime.ToUniversalTime() -or
+            $Before.ToFileTimeUtc() -le [Math]::Max([long]$Intent.rollback_ticks,[long]$Intent.created_ticks) -or
+            $Before -gt [DateTime]::UtcNow.AddSeconds(5) -or
+            $Before -ne (Get-Item -LiteralPath $Path -Force).LastWriteTimeUtc) { return $false }
+        return -not $Process.HasExited
+    }
+    catch { return $false }
 }
 
 function Invoke-BoundRecoveryRestart([string]$Root, [string]$JobPath) {
@@ -456,6 +688,24 @@ function Invoke-BoundRecoveryRestart([string]$Root, [string]$JobPath) {
             $Original.StartTime.ToUniversalTime().ToString("o") -ceq [string]$Intent.source_started_at
     }
     if ($OriginalAlive -or (Test-PortableAgentRunning $RootData $Executable)) {
+        if ($Intent.require_health -eq $true -and -not (Test-RestoredAgentHealthy $RootData $Executable $Intent)) {
+            # A hung instance may exit minutes after the original timeout.
+            # Preserve restart authority for the next ticks, never duplicate
+            # or kill it, and expire an unproven transaction after one hour.
+            if ($Restored -and (Test-RecoveryDeadlineExpired ([long]$Intent.created_ticks) 3600)) {
+                $IntentMutex = Enter-RecoveryIntentMutex
+                try {
+                    $Latest = Get-PlainJsonFile $MarkerPath
+                    if ($null -ne $Latest -and [string]$Latest.activation_id -ceq $Id -and
+                        [string]$Latest.phase -in @("handoff","rollback")) {
+                        $Latest.phase = "abandoned"
+                        Write-AtomicJson $MarkerPath $Latest
+                    }
+                }
+                finally { Exit-RecoveryIntentMutex $IntentMutex }
+            }
+            return
+        }
         if ($Restored -and [string]$Intent.phase -eq "rollback") { Remove-Item -LiteralPath $MarkerPath -Force }
         elseif ($Restored -and [string]$Intent.phase -eq "handoff" -and
             (Test-RecoveryDeadlineExpired -AnchorUtcFileTime ([long]$Intent.created_ticks) -GraceSeconds $RecoveryGraceSeconds)) {
@@ -511,6 +761,7 @@ function Invoke-BoundRecoveryRestart([string]$Root, [string]$JobPath) {
     }
     $Intent = $Latest
     $Intent.phase = "rollback"
+    if ($Intent.require_health -eq $true) { $Intent.rollback_ticks = [DateTime]::UtcNow.ToFileTimeUtc() }
     $Intent.attempts = [int]$Intent.attempts + 1
     Write-AtomicJson $MarkerPath $Intent
     if ($Pending) {
@@ -528,7 +779,7 @@ function Invoke-BoundRecoveryRestart([string]$Root, [string]$JobPath) {
     })
     }
     finally { Exit-RecoveryIntentMutex $IntentMutex }
-    # Marker stays until a later tick proves the old process actually ran.
+    # Marker stays until a later tick proves the restored instance is healthy.
     # A created PowerShell launcher alone is never recovery success.
     Start-ActiveAgent -RecoveryActivationId $Id | Out-Null
 }
@@ -542,8 +793,9 @@ function Stop-NewAgentIfOwned {
     $PidPath = Join-Path $TargetDataRoot "agent.pid.json"
     if (-not (Test-Path -LiteralPath $PidPath -PathType Leaf)) { return }
     try {
-        $Record = Get-Content -LiteralPath $PidPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $Record = Get-PlainJsonFile $PidPath
         $Process = Get-Process -Id ([int]$Record.pid) -ErrorAction Stop
+        $null = $Process.Handle
         $Expected = [IO.Path]::GetFullPath((Join-Path $TargetSlotPath "RigPilotAgent.exe"))
         $Recorded = [IO.Path]::GetFullPath([string]$Record.executable_path)
         $Actual = $null
@@ -555,8 +807,11 @@ function Stop-NewAgentIfOwned {
         $ActualStart = $Process.StartTime.ToUniversalTime()
         if ([string]::Equals($Expected, $Recorded, [StringComparison]::OrdinalIgnoreCase) -and
             [string]::Equals($Expected, $Actual, [StringComparison]::OrdinalIgnoreCase) -and
-            [Math]::Abs(($ActualStart - $RecordedStart).TotalSeconds) -lt 1) {
-            Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+            $ActualStart.Ticks -eq $RecordedStart.Ticks -and
+            $ActualStart.ToString("o") -ceq [string]$Record.started_at -and
+            -not $Process.HasExited) {
+            $Process.Kill()
+            [void]$Process.WaitForExit(15000)
         }
     }
     catch {
@@ -645,10 +900,11 @@ function Test-PortableAgentRunning {
         if ([string]::IsNullOrWhiteSpace($Actual)) {
             try { $Actual = [IO.Path]::GetFullPath([string]$Process.MainModule.FileName) } catch {}
         }
-        return [string]::Equals(
+        return ([string]::Equals(
             $Actual, [IO.Path]::GetFullPath($ExpectedExecutable),
             [StringComparison]::OrdinalIgnoreCase
-        )
+        ) -and [string]$Record.executable_path -eq $Actual -and
+            $Process.StartTime.ToUniversalTime().ToString("o") -ceq [string]$Record.started_at)
     }
     catch {
         return $false
@@ -720,7 +976,7 @@ function Complete-PendingRecoveryRestart {
 }
 
 function Invoke-PortableRecovery {
-    # P3 (user-approved 2026-11-03): the bounded recovery role symmetric with
+    # The bounded recovery role symmetric with
     # the Linux updater's ``recover`` subcommand.  Protocol v1 only: every
     # file read or written already exists in the 0.8.48+ on-device layout.
     # Returns the process exit code.
@@ -970,7 +1226,7 @@ function Test-OwnedRecoveryTask($Task) {
 }
 
 function Install-PortableRecoveryWatchdog {
-    # P3 (user-approved 2026-11-03): the Windows counterpart of the Linux
+    # The Windows counterpart of the Linux
     # rigpilot-agent-update-recovery timer.  The task runs the TRUSTED root
     # updater (never a staged copy) as SYSTEM every 60s and at boot; the
     # bounded recover logic is a no-op whenever no activation is pending.
@@ -978,7 +1234,7 @@ function Install-PortableRecoveryWatchdog {
     $ExistingTask = Get-ScheduledTask -TaskName $RecoveryTaskName `
         -TaskPath "\" -ErrorAction SilentlyContinue
     if ($null -ne $ExistingTask) {
-        if (Test-OwnedRecoveryTask $ExistingTask) { return }
+        if ((Test-OwnedRecoveryTask $ExistingTask) -and $ExistingTask.State -ne "Disabled") { return }
         throw "Scheduled task name collision: $RecoveryTaskName"
     }
     $TrustedUpdaterPath = Join-Path $PortableRoot "RigPilotAgentUpdater.ps1"
@@ -1049,6 +1305,7 @@ if ($Action -eq "Recover") {
         }
         Assert-PlainDirectory $PortableRoot "Portable root"
         Assert-PlainDirectory $DataRoot "Portable data root"
+        if (Test-Path -LiteralPath (Join-Path $DataRoot "bootstrap-v2\transaction.json")) { exit 0 }
         # A flat first update can restore the root EXE and remove its pointer.
         # Only its verified transaction marker may authorize a restart then.
         exit (Invoke-PortableRecovery -Root $PortableRoot)
@@ -1115,17 +1372,18 @@ try {
         throw "The staged bundle is outside its protected activation directory."
     }
     Assert-StagedManifest
+    Write-HandoffPhase "manifest_verified"
     # Arm the bounded recovery watchdog before this updater takes ownership:
     # if it dies at any later point, the task keeps recovery bounded without
-    # requiring any Agent-side capability.  Registration is best-effort here
-    # because it must never fail an otherwise healthy activation; the
-    # elevated Install-Autostart path enforces it.
+    # requiring any Agent-side capability. Legacy callers keep the original
+    # best-effort behavior. Armed v2 activations require the recovery task.
     try {
         Install-PortableRecoveryWatchdog
     }
     catch {
         Write-Warning ("The update recovery task could not be registered: " +
             $_.Exception.Message)
+        if ($RequireArm) { throw "Bootstrap v2 requires an operational recovery task." }
     }
     $ExpectedReadyPath = [IO.Path]::GetFullPath(
         (Join-Path (Split-Path -Parent $StagedBundle) "updater-ready.json")
@@ -1136,6 +1394,10 @@ try {
         [StringComparison]::OrdinalIgnoreCase
     )) {
         throw "The updater readiness path is outside this activation job."
+    }
+    if ((Test-Path -LiteralPath $ConfirmationPath) -or
+        (Test-Path -LiteralPath (Join-Path $DataRoot "agent-updates\health\$ActivationId.json"))) {
+        throw "This activation already has a health or confirmation record."
     }
     New-BoundRecoveryIntent
     Write-AtomicJson $ExpectedReadyPath ([ordered]@{
@@ -1149,8 +1411,16 @@ try {
     # The trusted updater is started before command acknowledgement and waits;
     # this gives the Agent time to report 'staged' to the controller first.
     $HandoffStarted = $true
-    Wait-ProcessExit $AgentPid 60
-    Wait-ProcessExit $LauncherPid 30
+    Write-HandoffPhase "ready"
+    if ($RequireArm) {
+        Wait-ActivationArm (Split-Path -Parent $StagedBundle)
+        Write-HandoffPhase "armed"
+    }
+    Write-HandoffPhase "waiting_agent"
+    Wait-ProcessExit $AgentPid 60 $AgentInstance
+    Write-HandoffPhase "waiting_launcher"
+    Wait-ProcessExit $LauncherPid 30 $LauncherInstance
+    Write-HandoffPhase "previous_exited"
 
     New-Item -ItemType Directory -Path $VersionsRoot -Force | Out-Null
     Assert-PlainDirectory $VersionsRoot "Versions root"
@@ -1198,14 +1468,23 @@ try {
             -not (Test-SameRecoveryPointer (Get-PlainJsonFile $PointerPath) $BeforeActivation.restore_pointer)) {
             throw "The update handoff was cancelled or superseded."
         }
+        # Do not consume the candidate's confirmation window waiting for a
+        # controller acknowledgement or for the previous processes to exit.
+        $BeforeActivation.created_ticks = [DateTime]::UtcNow.ToFileTimeUtc()
+        Write-AtomicJson (Join-Path (Split-Path -Parent $StagedBundle) "recovery-restart.json") $BeforeActivation
         Write-AtomicJson $PointerPath $Pointer
         $PointerActivated = $true
     }
     finally { Exit-RecoveryIntentMutex $IntentMutex }
 
+    $StartupTimer = [Diagnostics.Stopwatch]::StartNew()
     $NewLauncherProcess = Start-ActiveAgent -RecoveryActivationId $ActivationId
-    $Deadline = [DateTime]::UtcNow.AddSeconds(75)
-    while ([DateTime]::UtcNow -lt $Deadline) {
+    if ($HandoffTimer) { Write-HandoffPhase "waiting_candidate" }
+    $NewAgentProcess = Wait-CandidateHandoff $NewLauncherProcess $StartupTimer
+    if ($HandoffTimer) { Write-HandoffPhase "awaiting_confirmation" }
+    $ConfirmTimer = [Diagnostics.Stopwatch]::StartNew()
+    while ($ConfirmTimer.Elapsed.TotalSeconds -lt 75) {
+        Assert-CandidateAlive $NewLauncherProcess $NewAgentProcess
         $Confirmation = Test-ConfirmationReceipt -Path $ConfirmationPath `
             -ExpectedVersion $Version -ExpectedActivationId $ActivationId `
             -ExpectedCommandId $CommandId -ExpectedAgentId $AgentId
@@ -1216,21 +1495,21 @@ try {
             # executable update logic underneath agent_update.v1.  A future
             # updater protocol must use a new capability/manual bootstrap.
             [void](Complete-ConfirmedActivation)
+            if ($HandoffTimer) { Write-HandoffPhase "confirmed" }
             exit 0
-        }
-        if ($null -ne $NewLauncherProcess -and $NewLauncherProcess.HasExited) {
-            throw "The replacement Agent launcher exited before confirmation."
         }
         Start-Sleep -Seconds 1
     }
+    Assert-CandidateAlive $NewLauncherProcess $NewAgentProcess
     $Confirmation = Test-ConfirmationReceipt -Path $ConfirmationPath `
         -ExpectedVersion $Version -ExpectedActivationId $ActivationId `
         -ExpectedCommandId $CommandId -ExpectedAgentId $AgentId
     if ($null -ne $Confirmation -and $Confirmation -isnot [bool]) {
-        # P2 (user-approved 2026-11-03): a confirmation durably written during
+        # A confirmation durably written during
         # the final sleep window was previously never rechecked, so a healthy
         # replacement could be rolled back off-by-one.
         [void](Complete-ConfirmedActivation)
+        if ($HandoffTimer) { Write-HandoffPhase "confirmed" }
         exit 0
     }
     throw "The replacement Agent did not reconnect before the rollback deadline."
@@ -1255,19 +1534,31 @@ catch {
         Write-Host "ERROR: $Failure" -ForegroundColor Red
         exit 1
     }
+    if ($HandoffTimer) { Write-HandoffPhase "rollback" }
     if ($PointerActivated) {
-        Stop-NewAgentIfOwned
-    }
-    if ($null -ne $NewLauncherProcess -and -not $NewLauncherProcess.HasExited) {
-        Stop-Process -Id $NewLauncherProcess.Id -Force -ErrorAction SilentlyContinue
-    }
-    if ($PointerActivated) {
-        if (Test-Path -LiteralPath $PointerBackup -PathType Leaf) {
-            Restore-FileAtomically $PointerBackup $PointerPath
+        # A delayed launcher, explicit Stop or another recovery tick must not
+        # race the final confirmation check, candidate exit and pointer restore.
+        $IntentMutex = Enter-RecoveryIntentMutex
+        try {
+            Assert-CandidateTransaction -ForRollback
+            if (Test-ConfirmationReceipt $ConfirmationPath $Version $ActivationId $CommandId $AgentId) {
+                Assert-CandidateAlive $NewLauncherProcess $NewAgentProcess
+                [void](Complete-ConfirmedActivation)
+                exit 0
+            }
+            $Saved = Get-PlainJsonFile $PointerBackup
+            if (-not (Test-SameRecoveryPointer $Saved $BeforeActivation.restore_pointer)) {
+                throw "The previous pointer changed. Leaving recovery pending."
+            }
+            Stop-HandoffCandidate $NewLauncherProcess $NewAgentProcess
+            if ($null -ne $Saved) {
+                Restore-FileAtomically $PointerBackup $PointerPath
+            }
+            else {
+                Remove-Item -LiteralPath $PointerPath -Force
+            }
         }
-        elseif (Test-Path -LiteralPath $PointerPath) {
-            Remove-Item -LiteralPath $PointerPath -Force
-        }
+        finally { Exit-RecoveryIntentMutex $IntentMutex }
     }
     if ($null -ne $OwnedSlotPath -and
         (Test-Path -LiteralPath $OwnedSlotPath -PathType Container)) {
@@ -1292,11 +1583,13 @@ catch {
                 $Bound = Get-PlainJsonFile $BoundPath
                 if ($null -ne $Bound -and [string]$Bound.phase -in @("handoff", "rollback")) {
                     $Bound.phase = "rollback"
+                    $Bound.rollback_ticks = [DateTime]::UtcNow.ToFileTimeUtc()
                     Write-AtomicJson $BoundPath $Bound
                 }
             }
             finally { Exit-RecoveryIntentMutex $IntentMutex }
             Invoke-BoundRecoveryRestart -Root $PortableRoot -JobPath (Split-Path -Parent $StagedBundle)
+            Write-HandoffPhase "rollback_recovery_requested"
         }
         # Every new handoff has a bound intent. Missing/settled intent is not
         # permission to fall back to an unscoped restart.

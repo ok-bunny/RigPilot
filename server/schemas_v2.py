@@ -85,14 +85,6 @@ class FlightJobV2Create(StrictRequest):
     devices: list[int] = Field(default_factory=list, max_length=32)
     process_group: str | None = Field(default=None, min_length=1, max_length=64)
 
-    @model_validator(mode="before")
-    @classmethod
-    def normalize_seine_defaults(cls, value: Any) -> Any:
-        if isinstance(value, dict) and str(value.get("adapter_id", "")).strip().lower() in {"seine", "org.zpalmtree.seine"}:
-            value = dict(value)
-            value.setdefault("pool_password", "")
-        return value
-
     @field_validator("job_id")
     @classmethod
     def job_id_is_canonical(cls, value: str) -> str:
@@ -115,8 +107,6 @@ class FlightJobV2Create(StrictRequest):
     @field_validator("pool_password")
     @classmethod
     def password_has_no_control_characters(cls, value: str, info: Any) -> str:
-        if info.data.get("adapter_id") in {"seine", "org.zpalmtree.seine"} and value != "":
-            raise ValueError("Seine does not support pool_password; leave it empty")
         if any(ord(character) < 32 for character in value):
             raise ValueError("pool_password contains control characters")
         return value

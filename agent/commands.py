@@ -59,10 +59,12 @@ from .miner_cache_cleanup import (
 from .miner_packages import MinerPackageError, install_miner_package
 from .mining_commands import (
     MiningCommandError,
+    validate_oc_plan,
     validate_flight_sheet,
     validate_gpu_profile,
     write_flight_sheet,
 )
+from .oc_manager import FlightPlan, OcManager, baseline
 from .state import AgentState
 
 
@@ -1267,6 +1269,7 @@ class CommandExecutor:
         self.package_installer = package_installer
         self.managed_miner_factory = managed_miner_factory
         self.agent_update_manager = agent_update_manager
+        self.oc = OcManager(config, gpu_backend_factory, managed_miner_factory)
 
     def authorize(self, command: Command) -> None:
         if command.action == LINUX_SSH_CONFIGURE_ACTION:
@@ -1300,6 +1303,10 @@ class CommandExecutor:
                 )
             return
         try:
+            if command.action == "restart_mining" and "oc_plan" in command.payload:
+                _ensure_exact_payload(command.payload, {"oc_plan"})
+                validate_oc_plan(command.payload["oc_plan"], self.config)
+                return
             if command.action == "apply_flight_sheet":
                 validate_flight_sheet(command.payload, self.config)
                 return
@@ -1613,8 +1620,48 @@ class CommandExecutor:
                 result={"dry_run": True, "action": command.action},
             )
 
+        if command.action in {"apply_flight_sheet", "stop_mining", "restart_mining", "remove_flight_sheet",
+                              "apply_gpu_profile", AGENT_UPDATE_ACTION, GPU_OC_STATE_MIGRATION_ACTION}:
+            teardown = command.action in {"stop_mining", "remove_flight_sheet"}
+            try:
+                with self.oc.mutation(teardown=teardown):
+                    if teardown:
+                        # A failed fan reset must never prevent an explicit stop.
+                        try:
+                            self.oc.release()
+                        except (RuntimeError, OSError):
+                            LOGGER.warning("OC fan reset incomplete during stop")
+                    result = self._run_with_intent(command, agent_state)
+                    if teardown and self.oc.loaded:
+                        self.oc.forget()
+                    return result
+            except (OSError, RuntimeError, MiningCommandError) as exc:
+                return CommandOutcome(status="failed", result=_gpu_oc_failure_result(exc, command),
+                                      error=str(exc))
+        return self._perform_command(command, agent_state)
+
+    def _observe_miner_controls(self, manager: Any, document: Mapping[str, Any]) -> None:
+        """Observe CLI-owned cards only after real PCI-to-UUID discovery."""
+        targets = getattr(manager, "resolved_oc_targets", None)
+        previous_cli = {uid for uid, card in self.oc.cards.items() if card.source == "srbminer"}
+        if previous_cli:
+            self.oc.forget(previous_cli)
+        if not targets or not isinstance(targets, list):
+            return
+        session, _ = self.oc._session()
+        for row in targets:
+            uid = row["_expected_gpu_uuid"]
+            desired = {k: v for k, v in row.items() if not k.startswith("_")}
+            self.oc.register(uid, desired, {
+                "intent_id": "srbminer", "source": "srbminer", "policy": {}, "manual": False,
+            }, desired, algorithm=str((document.get("primary") or {}).get("algorithm") or "")[:64],
+                session=session)
+
+    def _run_with_intent(self, command: Command, agent_state: AgentState | None) -> CommandOutcome:
         if command.action in {"apply_flight_sheet", "stop_mining", "restart_mining", "remove_flight_sheet"}:
             try:
+                if self.oc.enabled and command.action in {"apply_flight_sheet", "restart_mining"}:
+                    self.oc.release()
                 with mining_intent(self.config, explicit=True):
                     if command.action == "apply_flight_sheet" and self.config.miner_packages_dir is not None:
                         # Lock ordering is intent before cache, including the
@@ -1866,6 +1913,12 @@ class CommandExecutor:
                 # that flight OC is off.  CPU-only SRBMiner and XMRig flights
                 # do not take GPU ownership and preserve the standalone state.
                 gpu_transitioned = bool(srb_gpu_flight and previous_gpu_settings)
+                plan = None
+                if "oc_plan" in command.payload:
+                    if previous_srb_gpu_oc:
+                        pending_path.unlink(missing_ok=True)
+                        raise RuntimeError("remove active miner OC before using an Agent OC plan")
+                    gpu_transitioned = False
                 # ``--gpu-reset-oc`` is deliberately idempotent.  Do not rely
                 # only on the previous active-flight metadata here: a prior
                 # SRBMiner may have applied OC and then exited before the
@@ -1899,6 +1952,8 @@ class CommandExecutor:
                 if reset_srb_gpu_oc and (previous_srb_gpu_oc or not _srb_model_rules(document)):
                     runtime_document["_reset_srb_gpu_oc"] = True
                 try:
+                    if "oc_plan" in command.payload:
+                        plan = FlightPlan(self.oc, command.payload["oc_plan"], document)
                     if (platform.system() in {"Linux", "Windows"} and srb_gpu_flight
                             and previous_srb_gpu_oc and not flight_gpu_settings
                             and previous_gpu_devices):
@@ -2052,6 +2107,8 @@ class CommandExecutor:
                             )
                     if document["primary"].get("miner_type") is not None:
                         assert managed_manager is not None
+                        if plan is not None:
+                            managed_manager.oc_before_start = plan.launch
                         options = {"before_switch": before_switch} if before_switch is not None else {}
                         managed_result = dict(
                             managed_manager.apply(runtime_document, **options)
@@ -2196,6 +2253,8 @@ class CommandExecutor:
                             reset_plan.deferred_devices
                         )
                         gpu_oc_result["standalone_state_cleared"] = False
+                    if plan is not None and not plan.done:
+                        raise ManagedMinerError("missing OC launch checkpoint")
                     os.replace(pending_path, active_path)
                     if managed_transition_begun:
                         transition_finisher = getattr(
@@ -2228,6 +2287,11 @@ class CommandExecutor:
                             )
                 except Exception as apply_exc:
                     managed_rollback_errors: list[str] = []
+                    if plan is not None and plan.done:
+                        try:
+                            plan.rollback()
+                        except (RuntimeError, OSError) as rollback_exc:
+                            managed_rollback_errors.append(f"OC compensation failed: {rollback_exc}")
                     transition_error = (
                         apply_exc
                         if isinstance(
@@ -2294,13 +2358,23 @@ class CommandExecutor:
                                     )
                             except Exception as exc:
                                 managed_rollback_errors.append(str(exc))
+                        # A failure while checking the stopped previous miner
+                        # predates any target launch. A generic stop here could
+                        # act on a replacement that we did not start.
+                        previous_stop_failed = bool(
+                            transition_error is not None
+                            and transition_error.previous_stop_failed
+                        )
                         stopper = getattr(managed_manager, "stop", None)
-                        if callable(stopper):
+                        if not previous_stop_failed and callable(stopper):
                             try:
                                 stopper()
                             except Exception as exc:
                                 managed_rollback_errors.append(str(exc))
-                        if managed_metadata_snapshot is not None:
+                        if (
+                            not previous_stop_failed
+                            and managed_metadata_snapshot is not None
+                        ):
                             restorer = getattr(
                                 managed_manager,
                                 "restore_independent_metadata",
@@ -2417,12 +2491,19 @@ class CommandExecutor:
                                 f"transition journal cleanup: {exc}"
                             )
                     if managed_rollback_errors:
+                        # Transition errors already format their rollback
+                        # details. Append the combined list exactly once.
+                        message = transition_error.message if transition_error else str(apply_exc)
                         rollback_error = ManagedMinerError(
-                            f"{apply_exc}; rollback incomplete: "
+                            f"{message}; rollback incomplete: "
                             + "; ".join(managed_rollback_errors)
                         )
                         raise rollback_error from apply_exc
                     raise
+                if plan is not None:
+                    gpu_oc_result = plan.commit()
+                elif self.oc.enabled:
+                    self._observe_miner_controls(managed_manager, document)
                 result["path"] = str(active_path)
                 result["service"] = self.config.miner_service
                 result["operations"] = operations
@@ -2570,6 +2651,30 @@ class CommandExecutor:
                         ]
                     else:
                         transition_previous = []
+                options = command.payload.get("oc_manager")
+                if options:
+                    target = dict(transition_current[0])
+                    if options.get("power_only"):
+                        restored = self.oc.restore_power(expected_gpu_uuid, target, options)
+                        return CommandOutcome(status="succeeded", result={
+                            **restored, "vendor": vendor, "gpu_profile_id": command.payload["gpu_profile_id"],
+                        })
+                    self.oc.preflight(expected_gpu_uuid, target, options)
+                    initial = baseline(target, options)
+                    if initial != target:
+                        backend.preflight_controls([{**target, "_expected_gpu_uuid": expected_gpu_uuid}])
+                    if initial != target and not self.oc._session()[0]:
+                        raise RuntimeError("delayed OC requires a verified running miner")
+                    transition_current = [initial]
+                    persisted_devices[expected_gpu_uuid] = initial
+                    persisted_settings = list(persisted_devices.values())
+                affected = set(transition_uuid_by_index.values()) if is_device_patch else None
+                if self.oc.enabled:
+                    if not options and command.payload.get("mode") != "reset_one" and any(
+                        self.oc.records.get(uid, {}).get("blocked") for uid in transition_uuid_by_index.values()
+                    ):
+                        raise RuntimeError("OC blocked, manual confirmation required")
+                    self.oc.release(affected)
                 result = _transition_gpu_oc(
                     backend,
                     transition_previous,
@@ -2584,6 +2689,10 @@ class CommandExecutor:
                     self.config, persisted_settings, persisted_devices,
                     transition_previous, transition_current, transition_uuid_by_index, result,
                 )
+                if self.oc.enabled and options:
+                    result["oc_manager"] = self.oc.register(expected_gpu_uuid, target, options, initial)
+                elif self.oc.enabled and self.oc.cards:
+                    self.oc.forget(affected)
                 result["gpu_profile_id"] = command.payload["gpu_profile_id"]
                 result["vendor"] = vendor
                 return CommandOutcome(status="succeeded", result=result)
@@ -2603,7 +2712,21 @@ class CommandExecutor:
                 elif command.action == "restart_mining":
                     if isinstance(manager, ManagedMinerManager):
                         manager.gpu_backend_factory = self.gpu_backend_factory
-                    method = manager.restart
+                    document = _active_flight_gpu_oc_document(self.config) if self.oc.enabled else None
+                    if "oc_plan" in command.payload:
+                        plan = FlightPlan(self.oc, command.payload["oc_plan"], document or {})
+                        manager.oc_before_start = plan.launch
+                        try:
+                            restarted = dict(manager.restart())
+                        except Exception:
+                            plan.rollback()
+                            raise
+                        restarted["gpu_oc"] = plan.commit()
+                    else:
+                        restarted = dict(manager.restart())
+                        if self.oc.enabled:
+                            self._observe_miner_controls(manager, document or {})
+                    return CommandOutcome(status="succeeded", result=restarted)
                 else:
                     miner_result, srb_reset, srb_error, srb_metadata_error = (
                         self._stop_miner_and_clear_srb_oc(manager)
@@ -2625,7 +2748,6 @@ class CommandExecutor:
                         srb_error=srb_error,
                         configuration_error=configuration_error,
                     )
-                return CommandOutcome(status="succeeded", result=dict(method()))
             if command.action == "restart_service":
                 results = [
                     self._run(argv)

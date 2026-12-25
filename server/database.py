@@ -110,6 +110,8 @@ CREATE TABLE IF NOT EXISTS agents (
     desired_gpu_oc_pending_json TEXT NOT NULL DEFAULT '[]',
     gpu_oc_retry_json TEXT NOT NULL DEFAULT '{}',
     flight_gpu_oc_scope_json TEXT,
+    oc_manager_config_json TEXT NOT NULL DEFAULT '{}',
+    oc_manager_history_json TEXT NOT NULL DEFAULT '{}',
     gpu_oc_migration_marker_json TEXT NOT NULL DEFAULT '{}',
     mining_autostart_enabled INTEGER NOT NULL DEFAULT 0
         CHECK(mining_autostart_enabled IN (0,1)),
@@ -120,6 +122,18 @@ CREATE TABLE IF NOT EXISTS agents (
     last_seen TEXT,
     enrolled_at TEXT NOT NULL,
     disabled_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS oc_templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    algorithm TEXT NOT NULL COLLATE NOCASE,
+    model TEXT NOT NULL COLLATE NOCASE,
+    brand TEXT NOT NULL COLLATE NOCASE,
+    setting_json TEXT NOT NULL,
+    policy_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(algorithm, model, brand)
 );
 
 CREATE TABLE IF NOT EXISTS agent_enrollment_attempts (
@@ -255,6 +269,9 @@ CREATE TABLE IF NOT EXISTS miner_packages (
     original_filename TEXT,
     file_size INTEGER,
     managed_miner_type TEXT,
+    imported_spec_json TEXT,
+    github_prerelease INTEGER CHECK(github_prerelease IN (0,1)),
+    script_cached INTEGER NOT NULL DEFAULT 0 CHECK(script_cached IN (0,1)),
     managed_os_family TEXT,
     managed_variant TEXT,
     managed_channel TEXT NOT NULL DEFAULT 'stable',
@@ -264,6 +281,35 @@ CREATE TABLE IF NOT EXISTS miner_packages (
 );
 CREATE INDEX IF NOT EXISTS idx_miner_packages_name_version
     ON miner_packages(name, version);
+
+-- Each script revision is immutable in dispatched command snapshots. Current
+-- revisions and their checked native files advance in a single transaction.
+-- imported_spec_json on the package is independent, retired historical data.
+CREATE TABLE IF NOT EXISTS miner_scripts (
+    script_key TEXT PRIMARY KEY,
+    script_version TEXT NOT NULL,
+    script_sha256 TEXT NOT NULL,
+    bundle_json TEXT NOT NULL,
+    created_by INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS miner_script_bindings (
+    package_id TEXT NOT NULL REFERENCES miner_packages(id) ON DELETE RESTRICT,
+    origin TEXT NOT NULL DEFAULT 'local' CHECK(origin IN ('local','github')),
+    script_key TEXT NOT NULL REFERENCES miner_scripts(script_key) ON DELETE RESTRICT,
+    script_sha256 TEXT NOT NULL,
+    platform TEXT NOT NULL CHECK(platform IN ('windows', 'linux')),
+    release TEXT NOT NULL,
+    archive_sha256 TEXT NOT NULL,
+    program_sha256 TEXT NOT NULL,
+    profile_hashes_json TEXT NOT NULL,
+    created_by INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(package_id, origin),
+    UNIQUE(script_key, release, platform, origin)
+);
 
 CREATE TABLE IF NOT EXISTS agent_releases (
     id TEXT PRIMARY KEY,
@@ -358,6 +404,8 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_update_audit_target ON audit_logs(target_id, id)
+    WHERE action GLOB 'agent_update_*';
 """.replace("__WORKLOAD_COIN_CHECK__", _WORKLOAD_COIN_CHECK)
 
 
@@ -465,6 +513,7 @@ class Database:
             self._migrate_agent_releases_table(db)
             self._migrate_agents_table(db)
             self._migrate_miner_packages_table(db)
+            self._migrate_script_origins(db)
             self._retire_dead_tables(db)
             self._migrate_flight_sheets_table(db)
             ensure_flight_v2_storage(db)
@@ -684,6 +733,9 @@ class Database:
             )
         if "gpu_oc_retry_json" not in columns:
             db.execute("ALTER TABLE agents ADD COLUMN gpu_oc_retry_json TEXT NOT NULL DEFAULT '{}'")
+        for column in ("oc_manager_config_json", "oc_manager_history_json"):
+            if column not in columns:
+                db.execute(f"ALTER TABLE agents ADD COLUMN {column} TEXT NOT NULL DEFAULT '{{}}'")
         if "flight_gpu_oc_scope_json" not in columns:
             # NULL means no launch receipt since migration. Use the Agent's
             # declared active flight rules until a successful launch binds them.
@@ -713,6 +765,35 @@ class Database:
             )
 
     @staticmethod
+    def _migrate_script_origins(db: sqlite3.Connection) -> None:
+        """Preserve all former local profile IDs. A new source has a separate identity."""
+        fields = [r["name"] for r in db.execute("PRAGMA table_info(miner_script_bindings)")]
+        if "origin" in fields:
+            return
+        expected = ("package_id", "script_key", "script_sha256", "platform", "release",
+                    "archive_sha256", "program_sha256", "profile_hashes_json", "created_by",
+                    "created_at", "updated_at")
+        if tuple(fields) != expected:
+            raise RuntimeError("Unexpected script binding columns. Original bindings preserved.")
+        columns = ",".join(expected)
+        start = SCHEMA.index("CREATE TABLE IF NOT EXISTS miner_script_bindings (")
+        statement = SCHEMA[start:SCHEMA.index(");", start)+2]
+        db.execute("SAVEPOINT script_origin")
+        try:
+            db.execute("ALTER TABLE miner_script_bindings RENAME TO previous_script_bindings")
+            db.execute(statement)
+            db.execute(f"INSERT INTO miner_script_bindings ({columns}) SELECT {columns} FROM previous_script_bindings")
+            if db.execute(f"SELECT {columns} FROM previous_script_bindings EXCEPT "
+                          f"SELECT {columns} FROM miner_script_bindings WHERE origin='local'").fetchone():
+                raise RuntimeError("Stored script identity changed during migration")
+            db.execute("DROP TABLE previous_script_bindings")
+            db.execute("RELEASE script_origin")
+        except BaseException:
+            db.execute("ROLLBACK TO script_origin")
+            db.execute("RELEASE script_origin")
+            raise
+
+    @staticmethod
     def _migrate_miner_packages_table(db: sqlite3.Connection) -> None:
         """Add controller-upload metadata without disturbing existing URL packages."""
         columns = {
@@ -726,6 +807,9 @@ class Database:
             # Explicit markers let cache cleanup distinguish controller-managed
             # archives from every manually uploaded/imported package.
             "managed_miner_type": "TEXT",
+            "imported_spec_json": "TEXT",
+            "github_prerelease": "INTEGER CHECK(github_prerelease IN (0,1))",
+            "script_cached": "INTEGER NOT NULL DEFAULT 0 CHECK(script_cached IN (0,1))",
             "managed_os_family": "TEXT",
             "managed_variant": "TEXT",
             "managed_channel": "TEXT NOT NULL DEFAULT 'stable'",

@@ -39,9 +39,14 @@ For initial enrollment or replacement, enter your HTTPS controller URL. A
 trusted origins for automatic selection. The public source has an empty
 trust list. Interrupted attempts keep their previous destination.
 
+For an enrolled installation that needs a new launcher or updater, first read
+the [local maintenance instructions](../BUILD-AND-TEST-GATES.md#bootstrap-v2-maintenance).
+The maintenance kit is a separate build from the verified full archive.
+Keep the original configuration and identity.
+
 The archive supports foreground portable use and a fixed systemd installation.
 The installer preserves `/etc/rigpilot-agent` and `/var/lib/rigpilot-agent` on
-an upgrade. One manual systemd installation enables `agent_update.v1` through
+an upgrade. A new Bootstrap v2 systemd installation enables `agent_update.v1` through
 root-owned fixed launcher/updater files, version slots and a recovery timer.
 The online payload contains only the Agent binary and release manifest;
 protocol v1 never replaces its installed launcher or updater. Portable

@@ -34,11 +34,17 @@ from typing import Any, Callable, Literal
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.background import BackgroundTask
 from fastapi.exceptions import RequestValidationError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
+from . import oc_manager as oc
+from . import imported_miners as imports
+from .miner_adapters import imported as import_contract
+from .miner_adapters import execution
 from .auth import (
     create_session_token,
     hash_api_secret,
@@ -64,6 +70,8 @@ from .managed_miners import (
     MANAGED_MINER_DISPLAY_NAMES,
     MINER_TYPES,
     ManagedMinerCatalog,
+    ManagedMinerAsset,
+    verified_script_asset,
     SRB_GPU_ALGORITHMS,
     managed_package_id,
     managed_test_package_id,
@@ -88,6 +96,11 @@ from .schemas import (
     AgentGpuOcApply,
     AgentGpuOcBatchApply,
     AgentGpuOcBatchClear,
+    GpuOcPolicy,
+    OcManagerConfig,
+    OcPreview,
+    OcTemplate,
+    OcRestore,
     AgentEnrollRequest,
     AgentReleaseBatchDeployRequest,
     AgentReleaseDeployRequest,
@@ -105,6 +118,7 @@ from .schemas import (
     MiningAutostartUpdate,
     MinerPackageCreate,
     MinerPackageImport,
+    MinerScriptBindingRequest,
     MiningControlBatchRequest,
     UserCreate,
     WalletCreate,
@@ -183,6 +197,11 @@ UPLOAD_REQUEST_OVERHEAD_BYTES = 2 * 1024 * 1024
 AGENT_RELEASE_PLATFORMS = frozenset({"windows", "linux"})
 AGENT_RELEASE_ARCHITECTURE = "x86_64"
 AGENT_UPDATE_CAPABILITY = "agent_update.v1"
+AGENT_BOOTSTRAP_V2_MIN_TARGET = (0, 9, 0)
+AGENT_BOOTSTRAP_V2_COMPONENTS = {
+    "windows": {"launcher": "portable-agent.ps1", "updater": "RigPilotAgentUpdater.ps1"},
+    "linux": {"launcher": "RigPilotAgentLauncher.sh", "updater": "RigPilotAgentUpdater.py"},
+}
 AGENT_UPDATE_ACTIVATION_MAX_MINUTES = 45
 # Once a replacement Agent reached two authenticated target-version heartbeats,
 # a live replacement confirms its activation within seconds.  When the target
@@ -323,6 +342,8 @@ class RequestBodyLimitMiddleware:
     def _limit_for(self, method: str, path: str, query_string: bytes = b"") -> int | None:
         if method not in {"POST", "PUT", "PATCH"} or not path.startswith("/api/"):
             return None
+        if path == "/api/miner-scripts/upload":
+            return 65536
         if path == "/api/agent-releases/upload":
             return max(1, self.settings.max_agent_release_bytes) + UPLOAD_REQUEST_OVERHEAD_BYTES
         if _streams_binary_package(path):
@@ -998,7 +1019,7 @@ def _desired_gpu_oc_entries(value: str | None) -> list[dict[str, Any]]:
         if (
             not isinstance(entry, dict)
             or not {"gpu_uuid", "name", "setting"} <= set(entry)
-            or set(entry) - {"gpu_uuid", "name", "setting", "intent_id", "replay_block"}
+            or set(entry) - {"gpu_uuid", "name", "setting", "intent_id", "replay_block", "policy"}
         ):
             return []
         gpu_uuid = entry.get("gpu_uuid")
@@ -1018,6 +1039,11 @@ def _desired_gpu_oc_entries(value: str | None) -> list[dict[str, Any]]:
             return []
         seen_uuids.add(gpu_uuid)
         decoded = {"gpu_uuid": gpu_uuid, "name": name, "setting": normalized}
+        if "policy" in entry:
+            try:
+                decoded["policy"] = GpuOcPolicy.model_validate(entry["policy"]).model_dump()
+            except ValueError:
+                return []
         if "intent_id" in entry:
             intent_id = entry["intent_id"]
             if not isinstance(intent_id, str) or re.fullmatch(r"(?:[0-9a-f]{32}|legacy-[0-9a-f]{64})", intent_id) is None:
@@ -1301,9 +1327,16 @@ def _record_flight_oc_scope(
         else:
             scope["stopped"] = True
     if action in {"apply_flight_sheet", "restart_mining"}:
-        oc = result.get("gpu_oc")
-        if isinstance(oc, dict) and oc.get("source") == "srbminer_cli":
-            resolved = oc.get("resolved_gpu_uuids")
+        if "oc_plan" in payload:
+            if action == "restart_mining" and not payload["oc_plan"] and not oc.config(agent)["enabled"]:
+                scope = {}
+            else:
+                scope["oc_plan"] = payload["oc_plan"]
+                scope["sheet_id"] = (payload.get("flight_sheet_id")
+                                     or payload.get(CONTROLLER_MINING_RESULT_BINDING_MARKER))
+        receipt = result.get("gpu_oc")
+        if isinstance(receipt, dict) and receipt.get("source") == "srbminer_cli":
+            resolved = receipt.get("resolved_gpu_uuids")
             if (
                 isinstance(resolved, list) and len(resolved) <= 32
                 and all(isinstance(uid, str) and uid.startswith("GPU-") and
@@ -2026,7 +2059,12 @@ def _flight_payload_has_unsupported_miner(payload: Any) -> bool:
         if not isinstance(leg, dict):
             continue
         miner_type = leg.get("miner_type", "generic")
-        if not isinstance(miner_type, str) or miner_type not in {*MINER_TYPES, "generic"}:
+        if not isinstance(miner_type, str) or miner_type not in {*MINER_TYPES, "generic", "imported"}:
+            return True
+        if miner_type == "imported" and (role != "primary" or payload.get("secondary") is not None):
+            return True
+        if (is_retired_miner(leg.get("miner_profile")) or
+                isinstance(leg.get("miner_package"), dict) and _retired_package(leg["miner_package"])):
             return True
     return False
 
@@ -2042,10 +2080,18 @@ def _dispatchable_gpu_oc_commands(
     db: sqlite3.Connection, agent: sqlite3.Row, rows: list[sqlite3.Row],
 ) -> list[sqlite3.Row]:
     """Recheck ownership for pre-upgrade queue entries and redeliveries."""
+    if not oc.supported(agent):
+        # Loss of a capability while a plan is in flight must not convert a
+        # redelivery into either an unsupported action or a fresh launch.
+        rows = [
+            row for row in rows if row["action"] not in ("apply_flight_sheet", "restart_mining")
+            or "oc_plan" not in _json(row["payload_json"], {})
+        ]
     if not any(row["action"] == "apply_gpu_profile" for row in rows):
         return rows
     owned = _flight_oc_owned_uuids(agent)
     withheld = _flight_oc_owned_uuids(agent, automatic=True)
+    withheld |= oc.paused(agent)
     desired = _desired_gpu_oc_entries(agent["desired_gpu_oc_json"])
     by_uuid = {entry["gpu_uuid"]: entry for entry in desired}
     permitted = []
@@ -2066,6 +2112,14 @@ def _dispatchable_gpu_oc_commands(
             )
         else:
             conflict = uid in owned
+        if "oc_manager" in payload:
+            # A downgraded Agent must never receive the extended schema.
+            conflict = conflict or not oc.supported(agent)
+            if not conflict and payload["oc_manager"].get("power_only"):
+                target = oc.targets(desired, _current_flight_oc_scope(agent)).get(uid)
+                conflict = (uid in withheld or not target or target.get("blocked")
+                            or target["oc_manager"]["intent_id"] != payload["oc_manager"]["intent_id"]
+                            or target["setting"].get("power_limit_w") != payload["settings"][0].get("power_limit_w"))
         if not conflict:
             permitted.append(row)
             continue
@@ -2100,6 +2154,7 @@ def _redact_command_secrets(value: Any, *, key: str | None = None) -> Any:
                 nested_value, key=str(nested_key)
             )
             for nested_key, nested_value in value.items()
+            if str(nested_key).casefold() != "scripts"
         }
     if isinstance(value, list):
         return [_redact_command_secrets(item) for item in value]
@@ -2224,7 +2279,7 @@ def _successful_mining_result_is_bound(
                         != expected_fingerprint
                     ):
                         return False
-        if managed_type in MANAGED_MINER_DISPLAY_NAMES or is_retired_miner(managed_type):
+        if managed_type == "imported" or managed_type in MANAGED_MINER_DISPLAY_NAMES or is_retired_miner(managed_type):
             return bool(
                 isinstance(managed, dict)
                 and managed.get("managed") is True
@@ -2407,7 +2462,7 @@ def _mining_residue_scan_result_is_valid(result: Any) -> bool:
         seen_roles.add(role)
         if not isinstance(finding.get("status"), str) or finding["status"] not in valid_statuses:
             return False
-        if finding.get("miner_type") not in (None, *MINER_TYPES) and not is_retired_miner(finding.get("miner_type")):
+        if finding.get("miner_type") not in (None, "imported", *MINER_TYPES) and not is_retired_miner(finding.get("miner_type")):
             return False
         flight_sheet_id = finding.get("flight_sheet_id")
         if flight_sheet_id is not None and (
@@ -3801,6 +3856,20 @@ def _agent_alerts(agent: dict[str, Any], settings: Settings) -> list[dict[str, s
     if agent["status"] == "offline":
         alerts.append({"level": "critical", "message": "设备离线"})
         return alerts
+    for row in agent.get("oc_manager", {}).get("rows", []):
+        if row.get("missing") and row.get("hold"):
+            alerts.append({"level": "critical", "message": "受保护的 OC 显卡当前无法核对身份，请检查驱动和设备"})
+            continue
+        if row["stale"]:
+            continue
+        brief = {
+            "drift": ("warning", "OC 参数偏离目标"),
+            "reset": ("critical", "驱动已复位，自动 OC 已暂停"),
+            "blocked": ("critical", "OC 故障保护已启用"),
+            "failed": ("warning", "OC 应用失败"),
+        }.get(row["status"])
+        if brief:
+            alerts.append({"level": brief[0], "message": f"GPU {row['index']} · {brief[1]}"})
     metrics = agent["metrics"]
     thresholds = (
         ("cpu_percent", 90, "CPU 使用率过高"),
@@ -4223,6 +4292,54 @@ def _node_latency_reply(
     return {"node_latency_ack": {"id": state["id"]}}
 
 
+def _review_runtime_report(db, agent_id, capabilities, document) -> bool:
+    """Keep only known runtime identities from verified active miner reports."""
+    if not isinstance(document, dict):
+        return False
+    status = document.get("mining_status")
+    if not isinstance(status, dict) or not {"runtime_adapter", "runtime_adapters"}.intersection(status):
+        return False
+    report = status.pop("runtime_adapter", None)
+    roles = status.pop("runtime_adapters", None)
+    if (execution.CAPABILITY not in capabilities or status.get("process_verified") is not True
+            or status.get("state") not in ("running", "active")):
+        return True
+    row = db.execute(
+        """SELECT payload_json FROM commands WHERE agent_id=?
+           AND action='apply_flight_sheet' AND status='succeeded' ORDER BY rowid DESC LIMIT 1""",
+        (agent_id,),
+    ).fetchone()
+    launch = _json(row["payload_json"], {}) if row else {}
+    if not isinstance(launch, dict) or launch.get("flight_sheet_id") != status.get("flight_sheet_id"):
+        return True
+
+    def confirmed(role, candidate):
+        leg = launch.get(role)
+        if not isinstance(leg, dict) or not isinstance(candidate, dict):
+            return None
+        try:
+            expected = execution.route_for_leg(leg).public()
+        except (TypeError, ValueError, KeyError, AttributeError):
+            return None
+        if any(candidate.get(key) != value for key, value in expected.items()):
+            return None
+        version = (leg.get("miner_package") or {}).get("version")
+        if "release" in candidate and version != candidate["release"]:
+            return None
+        if version:
+            expected["release"] = version
+        return expected
+
+    primary = confirmed("primary", report)
+    if primary and status.get("miner_type") in (None, primary["miner_type"]):
+        status["runtime_adapter"] = primary
+    if isinstance(roles, dict) and launch.get("secondary_mode") == "independent":
+        checked = {role: confirmed(role, roles.get(role)) for role in ("primary", "secondary")}
+        if all(checked.values()):
+            status["runtime_adapters"] = checked
+    return True
+
+
 def _serialize_agent(row: sqlite3.Row, settings: Settings) -> dict[str, Any]:
     last_seen = _parse_time(row["last_seen"])
     online = bool(
@@ -4290,6 +4407,9 @@ def _serialize_agent(row: sqlite3.Row, settings: Settings) -> dict[str, Any]:
         "disabled": row["disabled_at"] is not None,
         "status": "online" if online else ("disabled" if row["disabled_at"] else "offline"),
     }
+    if oc.supported(row) or _optional_row_value(row, "oc_manager_history_json", "{}") != "{}":
+        agent["oc_manager"] = oc.snapshot(row, agent, _current_flight_oc_scope(row))
+    agent["runtime_adapter_supported"] = execution.CAPABILITY in agent["capabilities"]
     agent["alerts"] = _agent_alerts(agent, settings)
     return agent
 
@@ -4568,6 +4688,136 @@ def _strict_agent_version(value: str | None) -> tuple[int, int, int] | None:
     return tuple(int(item) for item in match.groups()) if match else None
 
 
+def _agent_update_bootstrap_error(
+    target: tuple[int, int, int], platform: str, inventory: Any,
+) -> str | None:
+    """Check the fixed components reported by this device, never the archive's copies."""
+    if target < AGENT_BOOTSTRAP_V2_MIN_TARGET:
+        return None
+    required = (
+        "Agent 0.9.0 and later require Bootstrap v2. "
+        "Run the one-time maintenance package locally on this device."
+    )
+    readiness = inventory.get("agent_update_readiness") if isinstance(inventory, dict) else None
+    if (
+        not isinstance(readiness, dict)
+        or type(readiness.get("schema_version")) is not int
+        or readiness["schema_version"] != 1
+        or readiness.get("protocol") != AGENT_UPDATE_CAPABILITY
+    ):
+        return required
+    if readiness.get("reason") == "bootstrap_pair_mismatch":
+        return f"bootstrap_pair_mismatch: {required}"
+    if readiness.get("reason") == "bootstrap_maintenance":
+        return "bootstrap_maintenance: local Bootstrap maintenance is in progress. Wait for the next ready heartbeat."
+    bootstrap = readiness.get("bootstrap")
+    if (
+        not isinstance(bootstrap, dict)
+        or type(bootstrap.get("schema_version")) is not int
+        or bootstrap["schema_version"] != 2
+        or bootstrap.get("protocol") != "agent_bootstrap.v2"
+        or bootstrap.get("platform") != platform
+        or platform not in AGENT_BOOTSTRAP_V2_COMPONENTS
+        or bootstrap.get("immutable") is not True
+    ):
+        return required
+    if readiness.get("available") is not True or readiness.get("reason") is not None:
+        return "Bootstrap v2 is not ready. Check the device's local update settings and permissions."
+    for key, name in AGENT_BOOTSTRAP_V2_COMPONENTS[platform].items():
+        component = bootstrap.get(key)
+        if (
+            not isinstance(component, dict)
+            or component.get("name") != name
+            or type(component.get("protocol_version")) is not int
+            or component["protocol_version"] != 2
+            or not isinstance(component.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", component["sha256"])
+        ):
+            return required
+    return None
+
+
+def _cleared_update_rollback_status(
+    db: sqlite3.Connection, agent_id: str, command_id: str, body: CommandResult,
+) -> str | None:
+    """Return the original terminal status only for a proven, pruned rollback.
+
+    An offline updater can finish before its Agent reconnects. Clearing history
+    deletes both the command and its job, but the ordered audit events survive.
+    Never turn an arbitrary missing command into a successful acknowledgement.
+    """
+    result = body.result
+    if (
+        body.status != "failed"
+        or set(result) != {"activation_id", "version", "rolled_back"}
+        or result["rolled_back"] is not True
+        or not isinstance(result["activation_id"], str)
+        or not re.fullmatch(r"[0-9a-f]{32}", result["activation_id"])
+        or not isinstance(result["version"], str)
+        or len(result["version"]) > 64
+        or _strict_agent_version(result["version"]) is None
+    ):
+        return None
+    # The authenticated lookup can also miss a command owned by another agent.
+    if db.execute(
+        """SELECT 1 FROM commands WHERE id=?
+           UNION ALL SELECT 1 FROM agent_update_jobs WHERE command_id=?""",
+        (command_id, command_id),
+    ).fetchone():
+        return None
+    events = db.execute(
+        """SELECT id, action, details_json
+           FROM audit_logs
+           WHERE target_type='agent' AND target_id=? AND action GLOB 'agent_update_*'
+             AND action IN ('agent_update_queued','agent_update_activating',
+                            'agent_update_activation_failed','agent_update_rollback_reported',
+                            'agent_update_succeeded')
+             AND CASE WHEN json_valid(details_json)
+                      THEN json_extract(details_json,'$.command_id') END=?
+           ORDER BY id LIMIT 4""",
+        (agent_id, command_id),
+    ).fetchall()
+    if len(events) != 3:
+        return None
+    queued, activating, terminal = events
+    if (
+        queued["action"] != "agent_update_queued"
+        or activating["action"] != "agent_update_activating"
+    ):
+        return None
+    if (
+        _json(queued["details_json"], {}).get("target_version") != result["version"]
+        or _json(activating["details_json"], {}).get("activation_id") != result["activation_id"]
+    ):
+        return None
+    status = {
+        "agent_update_activation_failed": "failed",
+        "agent_update_rollback_reported": "failed",
+        "agent_update_succeeded": "succeeded",
+    }.get(terminal["action"])
+    if not status:
+        return None
+    details = _json(terminal["details_json"], {})
+    if details.get("activation_id", result["activation_id"]) != result["activation_id"]:
+        return None
+    if details.get("target_version", result["version"]) != result["version"]:
+        return None
+    if terminal["action"] == "agent_update_rollback_reported" and details.get("rolled_back") is not True:
+        return None
+    cleared = db.execute(
+        """SELECT 1 FROM audit_logs
+           WHERE target_type='agent_update_history' AND target_id IS NULL
+             AND action GLOB 'agent_update_*' AND action='agent_update_history_cleared'
+             AND id>? AND CASE WHEN json_valid(details_json) THEN
+                 json_type(details_json,'$.commands_deleted')='integer'
+                 AND json_extract(details_json,'$.commands_deleted') > 0
+                 AND json_extract(details_json,'$.active_updates_preserved') = 1 END
+           LIMIT 1""",
+        (terminal["id"],),
+    ).fetchone()
+    return status if cleared else None
+
+
 def _require_extra_args_target(agent: sqlite3.Row | dict[str, Any]) -> None:
     capabilities = _json(agent["capabilities_json"], [])
     if not _agent_version_at_least(agent["agent_version"], (0, 8, 31)) or EXTRA_ARGS_CAPABILITY not in capabilities:
@@ -4728,6 +4978,8 @@ def _serialize_command(
     operator = ROLE_LEVEL[role] >= ROLE_LEVEL["operator"]
     hide_retired = row["action"] in _RETIRED_WORKSPACE_ACTIONS
     result = {} if hide_retired else _json(row["result_json"], {})
+    if row["action"] == "apply_flight_sheet":
+        result = _redact_command_secrets(result)
     if row["action"] == "collect_miner_logs" and not (detail and operator):
         logs = result.get("logs") if isinstance(result, dict) else None
         result = {
@@ -4925,11 +5177,15 @@ def _validate_pool_url(value: str, *, miner_type: str = "generic") -> str:
     normalized_type = str(miner_type or "generic").strip().lower()
     adapter = MINER_ADAPTERS.get(normalized_type)
     allowed = adapter.pool_schemes if adapter else {"stratum+tcp", "stratum+ssl", "stratum+tls"}
+    if normalized_type == "imported":
+        allowed = import_contract.POOL_SCHEMES
     try:
         return parse_pool_endpoint(value, allowed).url
     except ValueError as exc:
         detail = str(exc)
-        if detail == "pool_url uses an unsupported protocol":
+        if detail == "pool_url uses an unsupported protocol" and normalized_type == "imported":
+            detail = "矿池协议不受支持，请使用 " + "、".join(import_contract.POOL_SCHEMES)
+        elif detail == "pool_url uses an unsupported protocol":
             detail = ("Pearl Miner pool URL must use pearl://host:port, stratum+tcp://host:port, or stratum+ssl://host:port"
                       if normalized_type == "pearlminer" else "pool_url must use stratum+tcp, stratum+ssl, or stratum+tls")
         raise HTTPException(422, detail) from exc
@@ -4947,10 +5203,15 @@ def _normalize_managed_options(
 ) -> tuple[str | None, dict[str, Any]]:
     """Validate the small typed option set exposed by the simple form."""
 
-    if str(miner_type).strip().lower() in {"seine", "org.zpalmtree.seine"} and pool_password not in (None, ""):
-        raise HTTPException(422, "Seine does not support pool_password; leave it empty")
     if miner_type == "generic":
         return algorithm, dict(extra_config)
+    if miner_type == "imported":
+        if not algorithm:
+            raise HTTPException(422, "导入矿工必须使用已登记的算法")
+        try:
+            return algorithm, import_contract.normalize_preset_options(extra_config)
+        except ValueError as exc:
+            raise HTTPException(422, "适配脚本参数无效") from exc
     try:
         normalized_algorithm = normalize_algorithm(miner_type, coin, algorithm)
     except ValueError as exc:
@@ -5556,6 +5817,21 @@ def _optional_row_value(
         return default
 
 
+def _retired_package(package) -> bool:
+    for key in ("id", "name", "managed_miner_type", "original_filename"):
+        value = _optional_row_value(package, key)
+        if isinstance(value, str) and (
+            is_retired_miner(value) or is_retired_miner(re.split(r"[\s._-]", value.strip(), maxsplit=1)[0])
+        ):
+            return True
+    return False
+
+
+def _require_live_package(package) -> None:
+    if package and _retired_package(package):
+        raise HTTPException(409, "此矿工包已停用，仅保留历史信息")
+
+
 def _serialize_miner_package(row: sqlite3.Row | dict[str, Any] | None) -> dict[str, Any] | None:
     if row is None:
         return None
@@ -5641,6 +5917,31 @@ def _registered_miner_target(settings: Settings, row: sqlite3.Row) -> Path:
     return _miner_target(settings, row["id"], row["original_filename"])
 
 
+def _imported_miner_target(settings: Settings, row: sqlite3.Row) -> Path:
+    # The compatibility path is for authenticated adapter reads only. Repair,
+    # retirement and all writes still require the canonical package directory.
+    folder = imports.legacy_xmrig_folder(row)
+    if folder is None:
+        return _registered_miner_target(settings, row)
+    return _miner_target(settings, folder, row["original_filename"])
+
+
+def _imported_visibility(db, settings: Settings, row: sqlite3.Row) -> dict[str, Any]:
+    if row["source_type"] != "uploaded":
+        return imports.public(db, row)
+    legacy = imports.legacy_xmrig_folder(row)
+    if legacy is None and not imports.has_binding(db, row["id"]):
+        if row["storage_key"] == f"{row['id']}/{row['original_filename']}":
+            return {"script_bindings": []}
+        return {"available": False, "script_bindings": []}
+    try:
+        imports.require_exclusive_folder(db, legacy or row["id"], row["id"])
+        imports.require_file(_imported_miner_target(settings, row), row)
+    except (HTTPException, OSError):
+        return {"available": False, "script_bindings": []}
+    return imports.public(db, row)
+
+
 def _miner_missing(settings: Settings, row: sqlite3.Row) -> bool:
     if row["source_type"] != "uploaded":
         return False
@@ -5664,6 +5965,7 @@ def _miner_removal(database: Database, settings: Settings, owner: int):
                     if row["source_type"] != "uploaded" and not row["storage_key"]:
                         return None
                     target = _registered_miner_target(settings, row)
+                    imports.require_exclusive_folder(db, row["id"], row["id"])
                     folder = target.parent
                     identity = _plain_entry(folder, directory=True)
                     if identity is None:
@@ -5781,6 +6083,7 @@ def _publish_miner_payload(
             # A crash after moving a deterministic managed package, before
             # committing its row, can leave an orphan in the canonical slot.
             with database.connection() as db:
+                imports.require_exclusive_folder(db, package_id, package_id)
                 if db.execute("SELECT 1 FROM miner_packages WHERE id=?", (package_id,)).fetchone():
                     raise HTTPException(409, "该软件包已登记，请勿重复提交")
             hasher = hashlib.sha256()
@@ -5793,6 +6096,7 @@ def _publish_miner_payload(
         try:
             with database.connection() as db:
                 db.execute("BEGIN IMMEDIATE")
+                imports.require_exclusive_folder(db, package_id, package_id)
                 current = db.execute("SELECT * FROM miner_packages WHERE id=?", (package_id,)).fetchone()
                 if repair is None and current is not None:
                     raise HTTPException(409, "该软件包已登记，请勿重复提交")
@@ -6781,24 +7085,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         return len(rows)
 
-    def reject_incompatible_queued_agent_updates(
+    def dispatchable_agent_update_id(
         db: sqlite3.Connection,
         *,
         agent_id: str,
         heartbeat: HeartbeatRequest,
         now: str,
-    ) -> int:
-        """Revalidate update bindings against the heartbeat that will receive it."""
+    ) -> str | None:
+        """Only deliver the single active update bound to this heartbeat."""
 
-        rows = db.execute(
-            """SELECT j.command_id, j.source_version,
-                      r.platform, r.architecture
+        row = db.execute(
+            """SELECT j.command_id, j.release_id, j.source_version, j.target_version, j.status,
+                      c.payload_json, r.version, r.platform, r.architecture
                FROM agent_update_jobs j
-               JOIN commands c ON c.id=j.command_id
+               JOIN commands c ON c.id=j.command_id AND c.agent_id=j.agent_id
                JOIN agent_releases r ON r.id=j.release_id
-               WHERE j.agent_id=? AND j.status='queued' AND c.status='queued'""",
-            (agent_id,),
-        ).fetchall()
+               WHERE j.agent_id=? AND c.action=? AND (
+                   (j.status='queued' AND c.status='queued') OR
+                   (j.status='dispatched' AND c.status IN ('dispatched','running'))
+               )""",
+            (agent_id, AGENT_UPDATE_CAPABILITY),
+        ).fetchone()
+        if not row:
+            return None
         os_family = str(heartbeat.os_family or "").strip().casefold()
         current_platform = {
             "windows": "windows",
@@ -6813,47 +7122,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if isinstance(heartbeat.inventory, dict)
             else ""
         ).strip().casefold().replace("-", "_")
-        capabilities = set(heartbeat.capabilities)
-        rejected = 0
-        for row in rows:
-            reason: str | None = None
-            release_platform = str(row["platform"] or "").strip().casefold()
-            release_arch = str(row["architecture"] or "").strip().casefold().replace(
-                "-", "_"
-            )
-            if current_platform != release_platform:
-                reason = "device operating system changed before update dispatch"
-            elif architecture not in {"amd64", "x86_64", "x64"}:
-                reason = "device no longer reports a supported x86_64 architecture"
-            elif release_arch != AGENT_RELEASE_ARCHITECTURE:
-                reason = "release architecture is no longer supported"
-            elif AGENT_UPDATE_CAPABILITY not in capabilities:
+        target = _strict_agent_version(row["target_version"])
+        payload = _json(row["payload_json"], {})
+        release_platform = str(row["platform"] or "").strip().casefold()
+        release_arch = str(row["architecture"] or "").strip().casefold().replace("-", "_")
+        if (
+            target is None or row["target_version"] != row["version"]
+            or not isinstance(payload, dict) or payload.get("version") != row["version"]
+            or payload.get("release_id") != row["release_id"]
+        ):
+            reason = "Agent update binding is invalid"
+        elif row["status"] == "dispatched" and target < AGENT_BOOTSTRAP_V2_MIN_TARGET:
+            return row["command_id"]
+        elif current_platform != release_platform:
+            reason = "device operating system changed before update dispatch"
+        elif architecture not in {"amd64", "x86_64", "x64"}:
+            reason = "device no longer reports a supported x86_64 architecture"
+        elif release_arch != AGENT_RELEASE_ARCHITECTURE:
+            reason = "release architecture is no longer supported"
+        elif heartbeat.agent_version != row["source_version"]:
+            reason = "device version changed before update dispatch"
+        else:
+            reason = _agent_update_bootstrap_error(target, release_platform, heartbeat.inventory)
+            if reason is None and AGENT_UPDATE_CAPABILITY not in heartbeat.capabilities:
                 reason = "device no longer advertises agent_update.v1"
-            elif heartbeat.agent_version != row["source_version"]:
-                reason = "device version changed before update dispatch"
-            if reason is None:
-                continue
-            rejected += 1
-            db.execute(
-                """UPDATE commands SET status='failed', error=?, finished_at=?
-                   WHERE id=? AND status='queued'""",
-                (reason, now, row["command_id"]),
-            )
-            db.execute(
-                """UPDATE agent_update_jobs
-                   SET status='failed', updated_at=?, completed_at=?, last_error=?
-                   WHERE command_id=? AND status='queued'""",
-                (now, now, reason, row["command_id"]),
-            )
-            Database.audit(
-                db,
-                actor="controller",
-                action="agent_update_dispatch_rejected",
-                target_type="agent",
-                target_id=agent_id,
-                details={"command_id": row["command_id"], "reason": reason},
-            )
-        return rejected
+        if reason is None:
+            return row["command_id"]
+        # Do not replay incompatible work, or overwrite an in-flight result
+        # if the device already received the command on an earlier heartbeat.
+        if row["status"] == "dispatched":
+            return None
+        db.execute(
+            """UPDATE commands SET status='failed', error=?, finished_at=?
+               WHERE id=? AND status='queued'""",
+            (reason, now, row["command_id"]),
+        )
+        db.execute(
+            """UPDATE agent_update_jobs
+               SET status='failed', updated_at=?, completed_at=?, last_error=?
+               WHERE command_id=? AND status='queued'""",
+            (now, now, reason, row["command_id"]),
+        )
+        Database.audit(
+            db,
+            actor="controller",
+            action="agent_update_dispatch_rejected",
+            target_type="agent",
+            target_id=agent_id,
+            details={"command_id": row["command_id"], "reason": reason},
+        )
+        return None
 
     def reject_miner_cache_commands_without_capability(
         db: sqlite3.Connection,
@@ -6976,10 +7294,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if reason is None:
                 try:
                     sheet_id = payload.get("flight_sheet_id")
+                    imported_leg = isinstance(payload.get("primary"), dict) and payload["primary"].get("miner_type") == "imported"
+                    if imported_leg and not isinstance(sheet_id, str):
+                        raise HTTPException(409, "缺少脚本飞行表标识")
                     if isinstance(sheet_id, str):
                         # Pending commands from older controllers may reference
                         # a sheet that was created with mismatched wallet coins.
-                        _load_flight_sheet_for_dispatch(db, sheet_id)
+                        sheet = _load_flight_sheet_for_dispatch(db, sheet_id)
+                        if imported_leg:
+                            current = db.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
+                            if (not sheet or sheet["miner_type"] != "imported"
+                                    or sheet["miner_profile"] != payload["primary"].get("miner_profile")):
+                                raise HTTPException(409, "登记矿工或飞行表身份已变化")
+                            binding = payload.get(CONTROLLER_FLIGHT_RUNTIME_MARKER)
+                            if (not isinstance(binding, dict)
+                                    or binding.get("configuration_fingerprint") != _flight_sheet_configuration_fingerprint(sheet)
+                                    or binding.get("runtime_fingerprint") != _flight_runtime_payload_fingerprint(payload)):
+                                raise HTTPException(409, "飞行表配置已变化，请重新应用")
+                            _require_import_file(imports.recheck(db, current, payload, sheet=sheet))
+                        if "oc_plan" in payload:
+                            current = db.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
+                            config = oc.config(current)
+                            if not sheet or not config["enabled"] or (
+                                oc.wire(resolve_oc_plan(db, current, sheet, config)) != payload["oc_plan"]
+                            ):
+                                raise HTTPException(409, "OC 规则或显卡已变化，请重新应用飞行表")
                     _validate_prepared_flight_hardware({
                         "os_family": heartbeat.os_family,
                         "agent_version": heartbeat.agent_version,
@@ -6999,14 +7338,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if updated.rowcount != 1:
                 continue
             rejected += 1
-            db.execute(
-                """UPDATE configuration_refreshes
-                   SET status='pending', command_id=NULL, claim_token=NULL,
-                       updated_at=?, queued_at=NULL, completed_at=NULL,
-                       last_error=?
-                   WHERE command_id=? AND status='queued'""",
-                (now, reason, row["id"]),
-            )
+            if "oc_plan" in payload or (isinstance(payload.get("primary"), dict)
+                                        and payload["primary"].get("miner_type") == "imported"):
+                # A retry would resolve a potentially different template on
+                # this same heartbeat, without another operator confirmation.
+                db.execute(
+                    """UPDATE configuration_refreshes
+                       SET status='failed', updated_at=?, completed_at=?, last_error=?
+                       WHERE command_id=? AND status='queued'""",
+                    (now, now, reason, row["id"]),
+                )
+            else:
+                db.execute(
+                    """UPDATE configuration_refreshes
+                       SET status='pending', command_id=NULL, claim_token=NULL,
+                           updated_at=?, queued_at=NULL, completed_at=NULL,
+                           last_error=?
+                       WHERE command_id=? AND status='queued'""",
+                    (now, reason, row["id"]),
+                )
             Database.audit(
                 db,
                 actor="controller",
@@ -7021,6 +7371,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db: sqlite3.Connection, agent: sqlite3.Row | dict[str, Any],
     ) -> None:
         """Validate saved miner identities without treating an old draft as runtime truth."""
+        previous_leg = imports.latest_launch(db, agent["id"])
+        assignment = previous_leg.get("miner_type") == "imported"
+        if assignment:
+            current = db.execute("SELECT * FROM agents WHERE id=?", (agent["id"],)).fetchone()
+            key = str((previous_leg.get("miner_package") or {}).get("id") or "")
+            _require_import_file(imports.authorize_download(db, current, key, restart=True))
         inventory = _json(_optional_row_value(agent, "inventory_json", "{}"), {})
         mining = inventory.get("mining_status") if isinstance(inventory, dict) else None
         if not isinstance(mining, dict):
@@ -7029,6 +7385,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not isinstance(mining, dict) or mining.get("configured") is False:
             return
         supported = {*MINER_TYPES, "generic"}
+        if assignment:
+            supported.add("imported")
 
         def checked_type(value: Any) -> str | None:
             if value is None or value == "":
@@ -7122,6 +7480,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
                 elif payload[marker] != reported:
                     reason = "排队期间设备的飞行表已变更，请确认后重新发起重启。"
+                if not reason:
+                    current = db.execute("SELECT * FROM agents WHERE id=?", (agent["id"],)).fetchone()
+                    scope = _current_flight_oc_scope(current)
+                    if "oc_plan" in scope:
+                        try:
+                            if scope.get("sheet_id") != reported:
+                                raise HTTPException(409, "最新飞行表与 OC 模板不一致，请重新下发配置")
+                            oc.require_manager(current)
+                            payload["oc_plan"] = restart_oc_plan(current, scope)
+                            _validate_json_payload(payload, "command payload", max_bytes=65_536)
+                            db.execute(
+                                """UPDATE commands SET payload_json=? WHERE id=?
+                                   AND status='queued' AND dispatched_at IS NULL""",
+                                (json.dumps(payload, separators=(",", ":")), row["id"]),
+                            )
+                        except HTTPException as exc:
+                            reason = str(exc.detail)
             if reason:
                 db.execute(
                     """UPDATE commands SET status='failed',error=?,finished_at=?
@@ -7264,6 +7639,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def security_headers(request: Request, call_next: Callable):
         content_length = request.headers.get("content-length")
         path = request.url.path
+        # The package delete route also matches arbitrary one-segment IDs.
+        # Retire the old write URL with 404 instead of its generic 405 response.
+        if request.method == "POST" and path.rstrip("/") == "/api/miner-packages/adapter-update":
+            return JSONResponse(status_code=404, content={"detail":"Not found"})
         if content_length and path.startswith("/api/agent/"):
             try:
                 parsed_content_length = int(content_length)
@@ -7390,6 +7769,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def unsupported_restart_filter(
         db: sqlite3.Connection, agent: sqlite3.Row | dict[str, Any], rows: list[sqlite3.Row]
     ) -> list[sqlite3.Row]:
+        eligible = []
+        for row in rows:
+            if row["action"] == "apply_flight_sheet":
+                try:
+                    item = imports.recheck(db, agent, _json(row["payload_json"], {}))
+                    if item:
+                        _require_import_file(item)
+                except HTTPException:
+                    # Never re-dispatch an incompatible already-running task.
+                    continue
+            eligible.append(row)
+        rows = eligible
         if not any(row["action"] == "restart_mining" for row in rows):
             return rows
         try:
@@ -7701,20 +8092,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     ),
                 }
             )
-            selected_seine_packages = []
-            for role in ("primary", "secondary"):
-                leg = payload.get(role)
-                package = leg.get("miner_package") if isinstance(leg, dict) else None
-                if (
-                    isinstance(leg, dict) and leg.get("miner_type") == "seine"
-                    and isinstance(package, dict) and str(package.get("id", "")).startswith("test-")
-                ):
-                    selected_seine_packages.append({
-                        "role": role, "id": package["id"], "version": package.get("version"),
-                        "sha256": package.get("sha256"), "managed_channel": "test",
-                    })
-            if selected_seine_packages:
-                audit_details["selected_miner_packages"] = selected_seine_packages
         else:
             audit_details["payload"] = _command_payload_for_view(
                 json.dumps(payload, separators=(",", ":"))
@@ -8076,6 +8453,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return []
         desired_uuids = {entry["gpu_uuid"] for entry in desired if not _gpu_oc_replay_is_blocked(entry)}
         desired_uuids -= _flight_oc_owned_uuids(agent, automatic=True)
+        desired_uuids -= oc.paused(agent)
+        if not oc.supported(agent):
+            # Do not silently turn a delayed profile into an immediate offset.
+            desired_uuids -= {entry["gpu_uuid"] for entry in desired if "policy" in entry}
         target_uuids = (
             desired_uuids
             if only_gpu_uuids is None
@@ -8244,6 +8625,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "previous_index": int(entry["setting"]["index"]),
                 "settings": [remapped_setting],
             }
+            if oc.supported(agent):
+                payload["oc_manager"] = oc.device_options(entry, manual=False)
             queued.append(
                 queue_agent_command(
                     db,
@@ -10879,7 +11262,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                capabilities_json='[]', last_ip=NULL, public_ip=NULL,
                                local_ip_addresses_json='[]', last_seen=NULL,
                                mining_autostart_last_boot_time=NULL,
-                               flight_gpu_oc_scope_json=NULL, gpu_oc_retry_json='{}'
+                               flight_gpu_oc_scope_json=NULL, gpu_oc_retry_json='{}',
+                               oc_manager_history_json='{}', oc_manager_config_json='{}'
                            WHERE id=? AND disabled_at IS NULL""",
                         (
                             proposed_secret_hash,
@@ -11051,6 +11435,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # derivation. JSON integers can exceed the finite float range even
         # when the request itself is small and otherwise well formed.
         _validate_json_payload(body.metrics, "metrics")
+        # Give the optional 32-card snapshot its own bounded validation budget.
+        # Never drop authentication, task acknowledgements or critical liveness
+        # just because an OC diagnostic exceeded its budget.
+        manager_observation = body.inventory.pop("oc_manager", None)
+        if manager_observation is not None:
+            try:
+                _validate_json_payload(manager_observation, "OC telemetry", max_bytes=96 * 1024)
+            except HTTPException:
+                manager_observation = None
         _validate_json_payload(body.inventory, "inventory")
         normalized_metrics = _normalize_metrics(body.metrics)
         # These fields are controller-derived.  Never let an Agent-provided
@@ -11155,6 +11548,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         public_ip = (observed_public_ips or reported_public_ips or [None])[0]
         local_ip_addresses_json = json.dumps(local_ip_addresses, separators=(",", ":"))
         with database.connection() as db:
+            if _review_runtime_report(db, agent["id"], body.capabilities, stamped_inventory):
+                inventory_json = json.dumps(stamped_inventory, separators=(",", ":"), ensure_ascii=False)
+            if _review_runtime_report(db, agent["id"], body.capabilities, normalized_metrics):
+                metrics_json = json.dumps(normalized_metrics, separators=(",", ":"), ensure_ascii=False)
             accepted = db.execute(
                 """UPDATE agents SET hostname=?, os_family=?,
                    platform=CASE WHEN ? AND lower(os_family)=? AND hostname=?
@@ -11195,6 +11592,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "stale_heartbeat": True,
                     "workload_counter_acks": [],
                 }
+            if manager_observation is not None and oc.CAPABILITY in body.capabilities:
+                current = db.execute("SELECT * FROM agents WHERE id=?", (agent["id"],)).fetchone()
+                oc.ingest(
+                    db, current, _desired_gpu_oc_entries(current["desired_gpu_oc_json"]),
+                    _current_flight_oc_scope(current), _flight_oc_owned_uuids(current),
+                    manager_observation,
+                )
             replacement = db.execute(
                 """SELECT id, resume_flight_sheet_id, created_by
                    FROM agent_replacement_tokens
@@ -11519,7 +11923,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "configuration_current": fingerprint_matches,
                     },
                 )
-            reject_incompatible_queued_agent_updates(
+            update_id = dispatchable_agent_update_id(
                 db, agent_id=agent["id"], heartbeat=body, now=now
             )
             reject_miner_cache_commands_without_capability(
@@ -11540,6 +11944,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                    WHERE agent_id=? AND status IN ('queued','dispatched','running')
                      AND action NOT IN (?, ?) AND expires_at >= ?
                      AND (? OR action!='restart_mining' OR status!='queued')
+                     AND (commands.action!=? OR commands.id=?)
                      AND NOT EXISTS (
                          SELECT 1 FROM agent_update_jobs j
                          WHERE j.command_id=commands.id AND j.status='activating'
@@ -11573,7 +11978,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                      END,
                      created_at, rowid
                    LIMIT ?""",
-                (agent["id"], *_RETIRED_WORKSPACE_ACTIONS, now, restart_ready, now, settings.command_batch_size),
+                (agent["id"], *_RETIRED_WORKSPACE_ACTIONS, now, restart_ready, AGENT_UPDATE_CAPABILITY,
+                 update_id, now, settings.command_batch_size),
             ).fetchall()
             current_dispatch_agent = db.execute(
                 "SELECT * FROM agents WHERE id=?", (agent["id"],)
@@ -11653,6 +12059,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 current_dispatch_agent = db.execute(
                     "SELECT * FROM agents WHERE id=?", (agent["id"],)
                 ).fetchone()
+                if any("oc_plan" in _json(c["payload_json"], {}) or
+                       (_json(c["payload_json"], {}).get("primary") or {}).get("miner_type") == "imported"
+                       for c in reconciled_commands):
+                    # The refresh coordinator and dispatch use separate transactions.
+                    # Recheck any just-created OC plan under the final dispatch lock.
+                    reject_incompatible_queued_flight_sheet_commands(
+                        db, agent_id=agent["id"], heartbeat=body, now=now,
+                    )
+                    reconciled_commands = [
+                        c for c in reconciled_commands if db.execute(
+                            "SELECT 1 FROM commands WHERE id=? AND status='queued'", (c["id"],)
+                        ).fetchone()
+                    ]
                 reconciled_commands = unsupported_restart_filter(db, current_dispatch_agent, _dispatchable_miner_commands(reconciled_commands))
                 if reconciled_commands:
                     reconciled_ids = [row["id"] for row in reconciled_commands]
@@ -11720,6 +12139,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 (command_id, agent["id"]),
             ).fetchone()
             if not command:
+                terminal = _cleared_update_rollback_status(db, agent["id"], command_id, body)
+                if terminal:
+                    return {"status": terminal}
                 raise HTTPException(404, "Command not found")
             is_agent_update = command["action"] == AGENT_UPDATE_CAPABILITY
             if is_agent_update:
@@ -11948,12 +12370,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 _optional_row_value(agent, "capabilities_json", "[]"),
                 [],
             )
+            if (stored_status == "succeeded" and command["action"] in
+                    {"apply_gpu_profile", "apply_flight_sheet", "restart_mining"}
+                    and not oc.receipt_matches(command_payload, body.result)):
+                raise HTTPException(409, "OC 管理回执与本次控制意图不一致")
             if (
                 stored_status == "succeeded"
                 and command["action"]
                 in {"apply_flight_sheet", *MINING_CONTROL_ACTIONS}
                 and isinstance(capabilities, list)
-                and MINING_RESULT_BINDING_CAPABILITY in capabilities
+                and (MINING_RESULT_BINDING_CAPABILITY in capabilities
+                     or (command_payload.get("primary") or {}).get("miner_type") == "imported")
                 and (
                     command["action"] == "apply_flight_sheet"
                     or CONTROLLER_MINING_RESULT_BINDING_MARKER
@@ -12228,6 +12655,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 command["action"] == "apply_gpu_profile"
                 and isinstance(command_payload, dict)
                 and command_payload.get("mode") in {"replace_one", "reset_one"}
+                and not (command_payload.get("oc_manager") or {}).get("power_only")
                 and isinstance(command_payload.get("expected_gpu_uuid"), str)
                 and stored_status in {"succeeded", "failed"}
             ):
@@ -12422,11 +12850,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "apply_flight_sheet",
                 "restart_mining",
             }:
-                desired_gpu_oc_commands = queue_desired_gpu_oc_reapply(
-                    db,
-                    agent_id=agent["id"],
-                    source_command=command,
-                )
+                if "oc_plan" in command_payload and (
+                    command["action"] == "apply_flight_sheet"
+                    or "oc_plan" in _current_flight_oc_scope(db.execute(
+                        "SELECT * FROM agents WHERE id=?", (agent["id"],),
+                    ).fetchone())
+                ):
+                    # This launch already staged all eligible device settings.
+                    # Do not schedule a second transition after offsets are armed.
+                    db.execute(
+                        "UPDATE agents SET desired_gpu_oc_pending_json='[]' WHERE id=?",
+                        (agent["id"],),
+                    )
+                else:
+                    desired_gpu_oc_commands = queue_desired_gpu_oc_reapply(
+                        db, agent_id=agent["id"], source_command=command,
+                    )
             if not command["is_transient"]:
                 Database.audit(
                     db,
@@ -13047,6 +13486,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "This release requires a reported "
                 f"{release_platform} x86_64 device",
             )
+        source_version = _strict_agent_version(agent["agent_version"])
+        target_version = _strict_agent_version(release["version"])
+        if source_version is None or target_version is None:
+            raise HTTPException(409, "Agent update requires strict X.Y.Z versions")
+        bootstrap_error = _agent_update_bootstrap_error(target_version, release_platform, inventory)
+        if bootstrap_error:
+            raise HTTPException(409, bootstrap_error)
         capabilities = _json(
             _optional_row_value(agent, "capabilities_json", "[]"), []
         )
@@ -13059,10 +13505,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "This device does not advertise agent_update.v1; bootstrap an "
                 "updater-capable Agent once before remote updates",
             )
-        source_version = _strict_agent_version(agent["agent_version"])
-        target_version = _strict_agent_version(release["version"])
-        if source_version is None or target_version is None:
-            raise HTTPException(409, "Agent update requires strict X.Y.Z versions")
         if (
             release_platform == "linux"
             and source_version < LINUX_AGENT_ONLINE_UPDATE_MIN_SOURCE
@@ -13437,14 +13879,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         now = utcnow()
         with database.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            _require_current_agent_identity(db, agent)
             row = db.execute(
                 """SELECT c.id AS command_id, c.agent_id, c.action,
                           c.payload_json, c.status AS command_status, c.expires_at,
                           j.release_id, j.target_version, j.status AS update_status,
                           j.downloaded_at, ar.storage_key, ar.file_name,
-                          ar.file_size, ar.sha256, ar.platform
+                          ar.file_size, ar.sha256, ar.platform, ar.version,
+                          a.inventory_json, a.capabilities_json
                    FROM commands c
-                   JOIN agent_update_jobs j ON j.command_id=c.id
+                   JOIN agents a ON a.id=c.agent_id
+                   JOIN agent_update_jobs j ON j.command_id=c.id AND j.agent_id=c.agent_id
                    JOIN agent_releases ar ON ar.id=j.release_id
                    WHERE c.id=? AND c.agent_id=?""",
                 (command_id, agent["id"]),
@@ -13467,8 +13913,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "size": row["file_size"],
                 "download_url": f"/api/agent/updates/{command_id}/download",
             }
-            if _json(row["payload_json"], {}) != expected_payload:
+            target = _strict_agent_version(row["target_version"])
+            if (
+                target is None or row["version"] != row["target_version"]
+                or _json(row["payload_json"], {}) != expected_payload
+            ):
                 raise HTTPException(409, "Agent update binding is invalid")
+            if target >= AGENT_BOOTSTRAP_V2_MIN_TARGET:
+                bootstrap_error = _agent_update_bootstrap_error(
+                    target, row["platform"], _json(row["inventory_json"], {})
+                )
+                if bootstrap_error:
+                    raise HTTPException(409, bootstrap_error)
+                capabilities = _json(row["capabilities_json"], [])
+                if not isinstance(capabilities, list) or AGENT_UPDATE_CAPABILITY not in capabilities:
+                    raise HTTPException(409, "device no longer advertises agent_update.v1")
             path = _agent_release_storage_path(settings, row["storage_key"])
             if not path.is_file() or path.stat().st_size != row["file_size"]:
                 raise HTTPException(410, "Agent update file is unavailable or incomplete")
@@ -13586,74 +14045,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     stored_path.parent.rmdir()
         return {"status": "deleted"}
 
-    def _load_seine_test_package(
-        db: sqlite3.Connection,
-        package_id: str,
-        version: str,
-        *,
-        target_os: str | None = None,
-        error_status: int = 422,
-        verify_bytes: bool = True,
-    ) -> sqlite3.Row:
-        """Validate an explicitly selected build without changing official releases."""
+    def _require_import_file(item):
+        imports.require_file(_imported_miner_target(settings, item), item)
 
-        package = db.execute(
-            "SELECT * FROM miner_packages WHERE id=?", (package_id,),
-        ).fetchone()
-        if package is None:
-            raise HTTPException(error_status, "Selected Seine test package no longer exists")
-        if (
-            package["managed_miner_type"] != "seine"
-            or package["managed_channel"] != "test"
-            or package["source_type"] != "uploaded"
-            or package["version"] != version
-        ):
-            raise HTTPException(error_status, "Selected Seine package must be an uploaded test build of the selected version")
-        try:
-            package_os = normalize_os_family(str(package["managed_os_family"] or ""))
-            variant = package["managed_variant"]
-            spec = MINER_ADAPTERS.require("seine").asset(package_os, variant)
-            canonical_id = managed_test_package_id("seine", version, package_os, variant=variant)
-            target_matches = target_os is None or normalize_os_family(target_os) == package_os
-        except ValueError as exc:
-            raise HTTPException(error_status, f"Invalid Seine test package platform: {exc}") from exc
-        if package_id != canonical_id or package["archive_type"] != spec.archive_type:
-            raise HTTPException(error_status, "Selected Seine test package identity or archive type is invalid")
-        if not target_matches:
-            raise HTTPException(error_status, "Selected Seine test package does not match the target operating system")
-        filename = package["original_filename"]
-        storage_key = package["storage_key"]
-        digest_value = package["sha256"]
-        if (
-            not isinstance(filename, str) or not filename or Path(filename).name != filename
-            or storage_key != f"{package_id}/{filename}"
-            or package["download_url"] != f"/api/agent/miner-packages/{package_id}/download"
-            or not isinstance(digest_value, str) or re.fullmatch(r"[0-9a-f]{64}", digest_value) is None
-            or not isinstance(package["file_size"], int) or package["file_size"] <= 0
-        ):
-            raise HTTPException(error_status, "Selected Seine test package hosted metadata is invalid")
-        root = _miner_root(settings)
-        raw = root / storage_key
-        if any(part.is_symlink() for part in (raw, *raw.parents) if part != root and root in part.parents):
-            raise HTTPException(error_status, "Selected Seine test package storage must not use links")
-        storage = _package_storage_path(settings, storage_key)
-        try:
-            if not storage.is_file():
-                raise HTTPException(error_status, "Selected Seine test package file is unavailable，请管理员在矿工软件库中补回原包")
-            if storage.stat().st_size != package["file_size"]:
-                raise HTTPException(error_status, "Selected Seine test package file is unavailable or its size changed")
-            if verify_bytes:
-                digest = hashlib.sha256()
-                byte_count = 0
-                with storage.open("rb") as stream:
-                    for chunk in iter(lambda: stream.read(PACKAGE_CHUNK_BYTES), b""):
-                        byte_count += len(chunk)
-                        digest.update(chunk)
-                if byte_count != package["file_size"] or not secrets.compare_digest(digest.hexdigest(), digest_value):
-                    raise HTTPException(error_status, "Selected Seine test package file size or SHA256 changed")
-        except OSError as exc:
-            raise HTTPException(error_status, "Selected Seine test package file is unavailable") from exc
-        return package
+    @app.get("/api/miner-scripts")
+    def list_miner_scripts(user: dict = Depends(current_user)):
+        with database.connection() as db:
+            db.execute("BEGIN")
+            return imports.catalog(db, settings, _imported_miner_target, managed_miner_catalog)
+
+    script_files = (settings, _imported_miner_target, _plain_entry,
+                    _MINER_FILES_LOCK, _require_live_package)
+
+    @app.post("/api/miner-scripts/upload", status_code=201)
+    async def upload_miner_script(request: Request, user: dict = Depends(require_role("admin"))):
+        if request.headers.get("content-type","").split(";",1)[0].strip().lower() != "application/octet-stream":
+            raise HTTPException(415, "请直接上传适配脚本 ZIP")
+        created, item = await run_in_threadpool(imports.upload, await request.body(),
+                                              database, user, *script_files)
+        return JSONResponse(status_code=201 if created else 200, content=item)
+
+    @app.post("/api/miner-scripts/{key}/bind")
+    def bind_miner_script(key: str, body: MinerScriptBindingRequest, user: dict = Depends(require_role("admin"))):
+        return imports.change_bindings(key, body, False, database, user, *script_files)
+
+    @app.post("/api/miner-scripts/{key}/unbind")
+    def unbind_miner_script(key: str, body: MinerScriptBindingRequest, user: dict = Depends(require_role("admin"))):
+        return imports.change_bindings(key, body, True, database, user, *script_files)
+
+    @app.delete("/api/miner-scripts/{key}")
+    def delete_miner_script(key: str, script_sha256: str = Query(pattern="^[a-f0-9]{64}$"),
+                            user: dict = Depends(require_role("admin"))):
+        with _MINER_FILES_LOCK, database.connection() as db:
+            return imports.remove_script(db, key, script_sha256, user)
 
     @app.get("/api/miner-packages/limits")
     def miner_package_limits(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
@@ -13679,25 +14103,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                    FROM miner_packages mp JOIN users u ON mp.created_by=u.id
                    ORDER BY mp.name, mp.version, mp.created_at"""
             ).fetchall()
-            seine_availability = {}
-            for row in rows:
-                if row["managed_miner_type"] == "seine" and row["managed_channel"] == "test":
-                    try:
-                        _load_seine_test_package(db, row["id"], row["version"], verify_bytes=False)
-                        seine_availability[row["id"]] = True
-                    except HTTPException:
-                        seine_availability[row["id"]] = False
+            visibility = {r["id"]: _imported_visibility(db, settings, r) for r in rows}
         return [
             {
                 **(_serialize_miner_package(row) or {}),
                 "storage_missing": _miner_missing(settings, row),
-                **({"available": seine_availability[row["id"]]} if row["id"] in seine_availability else {}),
+                "origin": imports.package_origin(row),
+                **visibility[row["id"]],
+                **({"available": False, "retired": True} if _retired_package(row) else {}),
                 "created_by": row["created_by_name"],
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
             }
             for row in rows
         ]
+
+    def _native_preview_allowed(kind):
+        adapter=MINER_ADAPTERS.get(kind)
+        return bool(adapter and adapter.release.allows_prereleases)
 
     @app.get("/api/managed-miners")
     def list_managed_miners(
@@ -13714,6 +14137,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cached: set[str] = set()
         catalog_rows: list[sqlite3.Row] = []
         for row in cache_rows:
+            if _retired_package(row):
+                continue
+            if (row["github_prerelease"] and row["managed_channel"]=="stable"
+                    and not _native_preview_allowed(row["managed_miner_type"])):
+                continue
             storage_key = row["storage_key"]
             if not isinstance(storage_key, str) or not storage_key:
                 continue
@@ -13789,7 +14217,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if release is None:
                     release = {
                         "version": version,
-                        "prerelease": channel == "test",
+                        "prerelease": channel == "test" or bool(row["github_prerelease"]),
+                        "origin": "local" if channel=="test" else "github",
                         "source_type": "controller_cache",
                         "assets": {},
                     }
@@ -13819,6 +14248,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             supported_os: set[str] = set()
             for release in versions:
+                release.setdefault("origin","github")
+                release["label"]="测试" if release["origin"]=="local" or release["prerelease"] else "官方"
                 assets = release.get("assets")
                 if not isinstance(assets, dict):
                     continue
@@ -13847,10 +14278,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         miner_type: str,
         version: str,
     ) -> None:
-        # Seine compatibility builds retain their own test ID and SHA even
-        # when their upstream version also has an official GitHub release.
-        if miner_type == "seine":
-            return
         try:
             if managed_miner_catalog.has_version(miner_type, version):
                 raise HTTPException(
@@ -13864,6 +14291,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         miner_type: str,
         requested_version: str | None,
     ) -> str | None:
+        if miner_type == "imported":
+            return requested_version
         if miner_type == "generic":
             if requested_version is not None:
                 raise HTTPException(422, "Legacy flight sheets do not use miner_version")
@@ -13883,13 +14312,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with database.connection() as db:
             rows = db.execute(
                 """SELECT id, storage_key, managed_os_family, managed_variant,
-                          managed_channel
+                          managed_channel, github_prerelease
                    FROM miner_packages
                    WHERE managed_miner_type=? AND version=?
                      AND managed_channel IN ('stable','test')""",
                 (miner_type, selected),
             ).fetchall()
         for row in rows:
+            if row["github_prerelease"] and not _native_preview_allowed(miner_type):
+                continue
             try:
                 os_family = normalize_os_family(row["managed_os_family"])
                 variant = (row["managed_variant"] or "").strip() or None
@@ -13969,6 +14400,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         managed_os_family: str | None = None,
         managed_variant: str | None = None,
         managed_channel: str = "stable",
+        github_prerelease: bool | None = None,
+        script_cached: bool = False,
     ) -> dict[str, Any]:
         storage_key = f"{package_id}/{filename}"
         now = utcnow()
@@ -13981,9 +14414,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                    (id, name, version, download_url, sha256, archive_type, note,
                     source_type, storage_key, original_filename, file_size,
                     managed_miner_type, managed_os_family,
-                    managed_variant, managed_channel,
+                    managed_variant, managed_channel, github_prerelease, script_cached,
                     created_by, created_at, updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     package_id,
                     name.strip(),
@@ -14000,6 +14433,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     managed_os_family,
                     managed_variant,
                     managed_channel,
+                    github_prerelease,
+                    int(script_cached),
                     user["id"],
                     now,
                     now,
@@ -14109,7 +14544,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                            WHERE id=? AND managed_miner_type=? AND managed_os_family=?""",
                         (package_id, miner_type, os_family),
                     ).fetchone()
-                    if not current:
+                    if (not current or current["imported_spec_json"] is not None
+                            or imports.has_binding(db, package_id)):
                         continue
                     sheet_reference = db.execute(
                         """SELECT 1 FROM flight_sheets
@@ -14169,8 +14605,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         user: dict[str, Any],
         *,
         variant: str | None = None,
+        script_asset: ManagedMinerAsset | None = None,
+        script_entry: str | None = None,
     ) -> sqlite3.Row | dict[str, Any]:
-        """Reuse an official cache, fetch GitHub, or use an isolated local test."""
+        """A script request can only use its exact snapshot asset and official namespace."""
 
         try:
             normalized_type = miner_type.strip().lower()
@@ -14196,27 +14634,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        if script_asset is not None and (
+            not script_entry or not verified_script_asset(script_asset) or script_asset.package_id!=package_id
+            or script_asset.filename!=managed_asset_spec.filename(normalized_version)
+            or script_asset.archive_type!=managed_asset_spec.archive_type
+        ):
+            raise HTTPException(409,"GitHub 目录快照与当前程序入口不匹配")
         with managed_package_lock:
-            # A Seine compatibility upload is an explicit operator choice for
-            # that exact version/platform.  It wins over discovery even when
-            # GitHub later exposes an official asset (for example, official
-            # Seine Linux binaries require newer glibc than Ubuntu 22.04).
-            if normalized_type == "seine":
-                with database.connection() as db:
-                    try:
-                        local_seine = _load_seine_test_package(
-                            db,
-                            test_package_id,
-                            normalized_version,
-                            target_os=normalized_os,
-                            error_status=409,
-                        )
-                    except HTTPException as error:
-                        if error.status_code != 409 or "no longer exists" not in error.detail:
-                            raise
-                        local_seine = None
-                if local_seine is not None:
-                    return local_seine
             # Only the official namespace is reusable before catalog lookup.
             # This preserves pinned official sheets offline without allowing a
             # controller-uploaded test build to impersonate a GitHub asset.
@@ -14227,6 +14651,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     (package_id,),
                 ).fetchone()
             if existing:
+                if (script_asset is None and existing["github_prerelease"]
+                        and not _native_preview_allowed(normalized_type)):
+                    raise HTTPException(409,"该 GitHub 预发布版本仅可用于适配脚本")
+                if script_asset is not None:
+                    if (imports.package_origin(existing)!="github"
+                            or (script_asset.expected_sha256 and existing["sha256"]!=script_asset.expected_sha256)):
+                        raise HTTPException(409,"缓存原包与 GitHub 记录不一致，请核实入口和摘要")
+                    _require_import_file(existing)
                 if managed_asset_spec.sha256_by_version and pinned_asset_digest is None:
                     raise HTTPException(
                         409,
@@ -14242,12 +14674,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
                 storage_key = _optional_row_value(existing, "storage_key")
                 if storage_key and _package_storage_path(settings, storage_key).is_file():
-                    cleanup_managed_miner_cache(
-                        normalized_type,
-                        normalized_os,
-                        user,
-                        variant=variant,
-                    )
+                    if script_asset is None:
+                        cleanup_managed_miner_cache(normalized_type,normalized_os,user,variant=variant)
                     return existing
                 raise HTTPException(
                     409,
@@ -14255,13 +14683,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
 
             try:
-                asset = managed_miner_catalog.asset(
+                asset = script_asset or managed_miner_catalog.asset(
                     normalized_type,
                     normalized_os,
                     normalized_version,
                     variant=variant,
                 )
             except ValueError as catalog_error:
+                if script_asset is not None:
+                    raise HTTPException(409, "GitHub 版本已不可用") from catalog_error
                 # Local tests intentionally live outside the official package
                 # namespace and are used only while this platform is absent
                 # from the current GitHub catalog. Official assets above always
@@ -14278,14 +14708,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             normalized_os,
                         ),
                     ).fetchone()
-                    if normalized_type == "seine" and local_test is not None:
-                        return _load_seine_test_package(
-                            db,
-                            test_package_id,
-                            normalized_version,
-                            target_os=normalized_os,
-                            error_status=409,
-                        )
                 if local_test is None:
                     platform = f"{normalized_os} x64" + (f" ({variant})" if variant else "")
                     raise HTTPException(
@@ -14335,6 +14757,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "Official miner package SHA-256 does not match the approved "
                         "release digest",
                     )
+                if script_asset is not None:
+                    if pinned_asset_digest and pinned_asset_digest!=digest:
+                        raise HTTPException(502,"GitHub 软件包摘要与已核验的版本不一致")
+                    imports.inspect_package(staging_path,asset.archive_type,asset.os_family,script_entry,
+                                            settings.max_miner_package_bytes,preset=asset.miner_type)
                 package = finalize_hosted_miner_package(
                     package_id=asset.package_id,
                     staging_path=staging_path,
@@ -14347,17 +14774,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     sha256=digest,
                     user=user,
                     imported_from_host="github.com",
+                    github_prerelease=asset.prerelease,
+                    script_cached=script_asset is not None,
                     managed_miner_type=normalized_type,
                     managed_os_family=normalized_os,
                     managed_variant=variant,
                     managed_channel="stable",
                 )
-                cleanup_managed_miner_cache(
-                    normalized_type,
-                    normalized_os,
-                    user,
-                    variant=variant,
-                )
+                if script_asset is None:
+                    cleanup_managed_miner_cache(normalized_type,normalized_os,user,variant=variant)
                 return package
             except Exception:
                 staging_path.unlink(missing_ok=True)
@@ -14389,6 +14814,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         safe_filename = _safe_package_filename(
             filename, archive_type, require_matching_extension=True
         )
+        _require_live_package({"name": name, "original_filename": safe_filename})
         classification = _manual_managed_classification(
             managed_miner_type,
             managed_os_family,
@@ -14499,6 +14925,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             row = db.execute("SELECT * FROM miner_packages WHERE id=?", (package_id,)).fetchone()
         if not row:
             raise HTTPException(404, "矿工包记录不存在")
+        _require_live_package(row)
         if not _miner_missing(settings, row):
             raise HTTPException(409, "仅可补回缺失的本地包，不能覆盖已有文件或外部链接")
         size, checksum = row["file_size"], row["sha256"]
@@ -14535,6 +14962,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         # One worker owns download, registration and cleanup even if the
         # request disconnects while the blocking download is still running.
+        _require_live_package({"name": body.name, "original_filename": Path(urlparse(body.download_url).path).name})
         classification = _manual_managed_classification(
             body.managed_miner_type,
             body.managed_os_family,
@@ -14631,13 +15059,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         package_id: str,
         agent: dict[str, Any] = Depends(current_agent),
     ) -> FileResponse:
-        del agent
         with database.connection() as db:
-            package = db.execute(
-                "SELECT * FROM miner_packages WHERE id=?", (package_id,)
-            ).fetchone()
-        if not package or package["source_type"] != "uploaded" or not package["storage_key"]:
+            db.execute("BEGIN")
+            _require_current_agent_identity(db, agent)
+            package = db.execute("SELECT * FROM miner_packages WHERE id=?", (package_id,)).fetchone()
+            script_bound = imports.has_binding(db, package_id)
+            by_script = package_id.startswith("imported-")
+            # Previously uploaded test packages retain the existing delivery
+            # path. Official script cache entries require a native task grant
+            # even after unbinding, so their original URLs cannot bypass checks.
+            if by_script or (package and package["script_cached"]):
+                current = db.execute("SELECT * FROM agents WHERE id=?", (agent["id"],)).fetchone()
+                if by_script:
+                    item = imports.authorize_download(db, current, package_id)
+                else:
+                    _require_live_package(package)
+                    imports.authorize_native_cache(db, current, package)
+                    item = package
+                stream = imports.open_verified(
+                    _imported_miner_target(settings, item), item, _plain_entry,
+                )
+                return StreamingResponse(
+                    iter(lambda: stream.read(PACKAGE_CHUNK_BYTES), b""),
+                    media_type="application/octet-stream", background=BackgroundTask(stream.close),
+                    headers={"Cache-Control":"private, no-store", "Content-Length":str(item["file_size"])},
+                )
+        if (not package or package["source_type"] != "uploaded" or not package["storage_key"]
+                or ((script_bound or package["imported_spec_json"] is not None)
+                    and package["managed_miner_type"] is None)):
             raise HTTPException(404, "Uploaded miner package not found")
+        _require_live_package(package)
         path = _package_storage_path(settings, package["storage_key"])
         if not path.is_file():
             raise HTTPException(410, "Uploaded miner package file is unavailable")
@@ -14653,6 +15104,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body: MinerPackageCreate,
         user: dict[str, Any] = Depends(require_role("operator")),
     ) -> dict[str, Any]:
+        _require_live_package({"name": body.name, "original_filename": Path(urlparse(body.download_url).path).name})
         package_id = str(uuid.uuid4())
         now = utcnow()
         # Keep the legacy NOT NULL database column without making SHA-256 a
@@ -14757,6 +15209,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     409,
                     "Miner package is used by an unfinished command",
                 )
+            imports.protect_delete(db, package)
             retirement = isolate(package)
             try:
                 db.execute("DELETE FROM miner_packages WHERE id=?", (package_id,))
@@ -14777,6 +15230,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return {"status": "cleanup_pending",
                     "detail": "矿工包已从列表移除，磁盘文件尚未清理，系统将自动重试。"}
         return {"status": "deleted"}
+    def prepare_script_release(body, algorithm, options, pool_url, user):
+        # This resolver receives only controller-generated assets. Never trust
+        # client URLs, filenames, digests, redirects or launch arguments.
+        def fetch(asset, entry):
+            return ensure_managed_miner_package(asset.miner_type,asset.os_family,asset.version,user,
+                                                variant=asset.variant,script_asset=asset,script_entry=entry)
+        return imports.prepare_github(body,algorithm,options,pool_url,database,settings,_imported_miner_target,
+                                      _plain_entry,_require_live_package,managed_miner_catalog,fetch)
+
     @app.get("/api/flight-sheets")
     def list_flight_sheets(
         user: dict[str, Any] = Depends(current_user),
@@ -14795,8 +15257,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                    ORDER BY fs.name, fs.created_at"""
             ).fetchall()
             package_rows = db.execute("SELECT * FROM miner_packages").fetchall()
+            active_scripts = imports.script_labels(db)
             agent_rows = db.execute("SELECT * FROM agents").fetchall()
         packages = {row["id"]: row for row in package_rows}
+        native_labels = managed_miner_catalog.native_labels()
+        for package in package_rows:
+            if not package["managed_miner_type"]:
+                continue
+            key=(package["managed_miner_type"],package["version"])
+            if package["managed_channel"]=="test":
+                native_labels.setdefault(key, {"origin":"local","prerelease":False,"version_label":"测试"})
+            elif imports.package_origin(package)=="github" and (
+                    not package["github_prerelease"] or _native_preview_allowed(package["managed_miner_type"])):
+                preview=bool(package["github_prerelease"])
+                if native_labels.get(key,{}).get("origin")!="github":
+                    native_labels[key]={"origin":"github","prerelease":preview,"version_label":"测试" if preview else "官方"}
         device_counts: defaultdict[str, int] = defaultdict(int)
         configured_device_counts: defaultdict[str, int] = defaultdict(int)
         for agent_row in agent_rows:
@@ -14812,6 +15287,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if row["secondary_coin"]:
                 secondary = {
                     "miner_type": row["secondary_miner_type"] or "generic",
+                    **native_labels.get((row["secondary_miner_type"],row["secondary_miner_version"]),{}),
                     "miner_version": row["secondary_miner_version"],
                     "coin": row["secondary_coin"],
                     "wallet_id": row["secondary_wallet_id"],
@@ -14842,6 +15318,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "name": row["name"],
                 "secondary_mode": row["secondary_mode"] or "integrated",
                 "miner_type": row["miner_type"] or "generic",
+                **(active_scripts.get(row["miner_profile"],{"script_retired":True}) if row["miner_type"]=="imported"
+                   else native_labels.get((row["miner_type"],row["miner_version"]),{})),
                 "miner_version": row["miner_version"],
                 "coin": row["coin"],
                 "wallet_id": row["wallet_id"],
@@ -14903,7 +15381,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
          secondary_algorithm, secondary_extra_config, gpu_oc) = _normalize_flight_input(
             body, miner_version, secondary_miner_version
         )
+        script_plan = prepare_script_release(body, algorithm, extra_config, pool_url, user)
         sheet_id = str(uuid.uuid4())
+        created_source = {}
         now = utcnow()
         with database.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -14915,6 +15395,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(404, "Wallet not found")
             if wallet["coin"].upper() != body.coin.upper():
                 raise HTTPException(422, "Flight sheet coin must match the wallet coin")
+            if body.miner_type == "imported":
+                imports.commit_github(db,settings,_imported_miner_target,script_plan,user,now)
+                _, assets = imports.check_reference(db, body.miner_profile, miner_version, algorithm, body.pool_password)
+                imports.check_selection(body, assets)
+                created_source=imports.script_labels(db).get(body.miner_profile,{})
+                imports.check_options_for_save(extra_config, assets)
+                for _, spec in assets.values():
+                    imports.values(wallet["address"], "worker", body.pool_password, spec, pool_url, body.coin)
             package = None
             if body.miner_package_id:
                 package = db.execute(
@@ -14923,8 +15411,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ).fetchone()
                 if not package:
                     raise HTTPException(404, "Primary miner package not found")
-                if body.miner_type == "seine":
-                    package = _load_seine_test_package(db, body.miner_package_id, miner_version)
+                _require_live_package(package)
+                imports.direct_package_allowed(db, package)
 
             secondary_wallet = None
             secondary_package = None
@@ -14946,10 +15434,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     ).fetchone()
                     if not secondary_package:
                         raise HTTPException(404, "Secondary miner package not found")
-                    if body.secondary.miner_type == "seine":
-                        secondary_package = _load_seine_test_package(
-                            db, body.secondary.miner_package_id, secondary_miner_version,
-                        )
+                    _require_live_package(secondary_package)
+                    imports.direct_package_allowed(db, secondary_package)
             db.execute(
                 """INSERT INTO flight_sheets
                    (id, name, miner_type, miner_version, coin, wallet_id, pool_url, miner_profile,
@@ -15057,6 +15543,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         return {
             "id": sheet_id,
+            **created_source,
             "name": body.name,
             "secondary_mode": body.secondary_mode,
             "miner_type": body.miner_type,
@@ -15121,6 +15608,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                    WHERE fs.id=?""",
                 (sheet_id,),
             ).fetchone()
+            if (existing_versions and existing_versions["miner_type"] == "imported"
+                    and existing_versions["miner_profile"] not in imports.active_profiles(db)):
+                raise HTTPException(409, "旧适配已停用，原飞行表仅可查看或删除")
         if not existing_versions:
             raise HTTPException(404, "Flight sheet not found")
         _validate_managed_flight_shape(body)
@@ -15149,6 +15639,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
          secondary_algorithm, secondary_extra_config, gpu_oc) = _normalize_flight_input(
             body, miner_version, secondary_miner_version
         )
+        script_plan = prepare_script_release(body, algorithm, extra_config, pool_url, user)
 
         now = utcnow()
         encoded_device_indices = json.dumps(body.device_indices, separators=(",", ":"))
@@ -15191,20 +15682,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ) != _flight_sheet_configuration_fingerprint(existing_versions):
                 raise HTTPException(409, "Flight sheet changed while it was being edited")
             wallet = db.execute(
-                "SELECT id, coin FROM wallets WHERE id=?", (body.wallet_id,)
+                "SELECT id, coin, address FROM wallets WHERE id=?", (body.wallet_id,)
             ).fetchone()
             if not wallet:
                 raise HTTPException(404, "Wallet not found")
             if wallet["coin"].upper() != body.coin.upper():
                 raise HTTPException(422, "Flight sheet coin must match the wallet coin")
+            if body.miner_type == "imported":
+                imports.commit_github(db,settings,_imported_miner_target,script_plan,user,now)
+                _, assets = imports.check_reference(db, body.miner_profile, miner_version, algorithm, body.pool_password)
+                imports.check_selection(body, assets)
+                imports.check_options_for_save(extra_config, assets)
+                for _, spec in assets.values():
+                    imports.values(wallet["address"], "worker", body.pool_password, spec, pool_url, body.coin)
             if body.miner_package_id:
                 package = db.execute(
                     "SELECT * FROM miner_packages WHERE id=?", (body.miner_package_id,),
                 ).fetchone()
                 if package is None:
                     raise HTTPException(404, "Primary miner package not found")
-                if body.miner_type == "seine":
-                    package = _load_seine_test_package(db, body.miner_package_id, miner_version)
+                _require_live_package(package)
+                imports.direct_package_allowed(db, package)
             if body.secondary:
                 secondary_wallet = db.execute(
                     "SELECT id, coin FROM wallets WHERE id=?",
@@ -15222,10 +15720,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     ).fetchone()
                     if secondary_package is None:
                         raise HTTPException(404, "Secondary miner package not found")
-                    if body.secondary.miner_type == "seine":
-                        secondary_package = _load_seine_test_package(
-                            db, body.secondary.miner_package_id, secondary_miner_version,
-                        )
+                    _require_live_package(secondary_package)
+                    imports.direct_package_allowed(db, secondary_package)
 
             current_config = {
                 "name": existing["name"],
@@ -15590,6 +16086,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                      AND status IN ('pending','preparing','queued','dispatched','running')""",
                 (deleted_at, deleted_at, sheet_id),
             )
+            # Remove only the explicit association. Shared templates outlive a sheet.
+            binding_rows = db.execute(
+                "SELECT id, oc_manager_config_json FROM agents WHERE oc_manager_config_json!='{}'"
+            ).fetchall()
+            for bound in binding_rows:
+                manager = oc.config(bound)
+                if manager["bindings"].pop(sheet_id, None) is not None:
+                    db.execute(
+                        "UPDATE agents SET oc_manager_config_json=? WHERE id=?",
+                        (json.dumps(manager, separators=(",", ":")), bound["id"]),
+                    )
             db.execute("DELETE FROM flight_sheets WHERE id=?", (sheet_id,))
             Database.audit(
                 db,
@@ -15642,7 +16149,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 miner_type
                 for miner_type in (primary_type, secondary_type)
                 if miner_type is not None
-                and miner_type != "generic"
+                and miner_type not in ("generic", "imported")
                 and miner_type not in MINER_TYPES
             }
             if unsupported_types:
@@ -15884,14 +16391,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         primary_variant = variant
                     else:
                         secondary_variant = variant
-            primary_seine_pin = sheet["miner_package_id"] if primary_type == "seine" else None
-            secondary_seine_pin = sheet["secondary_miner_package_id"] if secondary_type == "seine" else None
             primary_package: sqlite3.Row | dict[str, Any] | None = None
-            if primary_seine_pin:
-                primary_package = _load_seine_test_package(
-                    db, primary_seine_pin, sheet["miner_version"],
-                    target_os=primary_package_os, error_status=409,
-                )
             if primary_type not in MINER_TYPES and sheet["miner_package_id"]:
                 primary_package = db.execute(
                     "SELECT * FROM miner_packages WHERE id=?",
@@ -15899,12 +16399,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ).fetchone()
                 if not primary_package:
                     raise HTTPException(409, "Primary miner package no longer exists")
+                imports.direct_package_allowed(db, primary_package)
             secondary_package: sqlite3.Row | dict[str, Any] | None = None
-            if secondary_seine_pin:
-                secondary_package = _load_seine_test_package(
-                    db, secondary_seine_pin, sheet["secondary_miner_version"],
-                    target_os=secondary_package_os, error_status=409,
-                )
             if (
                 secondary_type not in MINER_TYPES
                 and sheet["secondary_miner_package_id"]
@@ -15915,8 +16411,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ).fetchone()
                 if not secondary_package:
                     raise HTTPException(409, "Secondary miner package no longer exists")
+                imports.direct_package_allowed(db, secondary_package)
 
-        if primary_type in MINER_TYPES and not primary_seine_pin:
+        if primary_type in MINER_TYPES:
             primary_package = ensure_managed_miner_package(
                 primary_type,
                 primary_package_os,
@@ -15924,12 +16421,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 user,
                 variant=primary_variant,
             )
-        if secondary_type in MINER_TYPES and not secondary_seine_pin:
+        if secondary_type in MINER_TYPES:
             if (
                 secondary_type == primary_type
                 and sheet["secondary_miner_version"] == sheet["miner_version"]
                 and secondary_variant == primary_variant
-                and secondary_seine_pin == primary_seine_pin
                 and normalize_os_family(str(secondary_package_os))
                 == normalize_os_family(str(primary_package_os))
             ):
@@ -15952,6 +16448,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "RigPilot Agent 0.6.48 or newer; upgrade this device first",
                     )
 
+        _require_live_package(primary_package)
+        _require_live_package(secondary_package)
         primary_package_payload = _miner_package_command_payload(primary_package)
         if primary_execution_mode == "wsl" and primary_package_payload is not None:
             primary_package_payload["managed_os_family"] = "linux"
@@ -16083,16 +16581,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 _json(latest_agent["capabilities_json"], [])
             )
             _validate_prepared_flight_hardware(latest_agent, payload)
-            for role, pin_id, current_version, package_os, prepared_package in (
-                ("primary", primary_seine_pin, current_sheet["miner_version"], primary_package_os, primary_package_payload),
-                ("secondary", secondary_seine_pin, current_sheet["secondary_miner_version"], secondary_package_os, secondary_package_payload),
-            ):
-                if pin_id:
-                    current_package = _load_seine_test_package(
-                        db, pin_id, current_version, target_os=package_os, error_status=409,
-                    )
-                    if _miner_package_command_payload(current_package) != prepared_package:
-                        raise HTTPException(409, f"Selected Seine {role} test package changed while command was prepared")
             if has_wsl_leg:
                 if WSL_GPU_MINING_CAPABILITY not in latest_capabilities:
                     raise HTTPException(
@@ -16102,6 +16590,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             payload["worker_name"] = _render_worker_name(
                 current_sheet["worker_name_template"], latest_agent
             )
+            if primary_type == "imported":
+                if (payload["secondary"] is not None or gpu_oc is not None or has_wsl_leg
+                        or current_sheet["miner_package_id"]
+                        or payload["primary"]["device_indices"] or secondary_mode != "integrated"):
+                    raise HTTPException(409, "导入矿工仅支持原生单主矿工，请重新核实配置")
+                _validate_pool_url(payload["primary"]["pool_url"], miner_type="imported")
+                package, description, item = imports.bind(
+                    db, latest_agent, current_sheet["miner_profile"], current_sheet["miner_version"],
+                    current_sheet["algorithm"], payload["primary"]["pool_password"],
+                    imports.stored_options(current_sheet),
+                )
+                _require_import_file(item)
+                imports.values(payload["primary"]["wallet_address"], payload["worker_name"],
+                               payload["primary"]["pool_password"], description["adapter"],
+                               payload["primary"]["pool_url"], payload["primary"]["coin"])
+                payload["primary"].update(miner_package=package, extra_config=description)
+                needs_v2 = import_contract.requires_v2(description["adapter"])
+                payload[CONTROLLER_FLIGHT_DISPATCH_MARKER]["minimum_agent_version"] = "0.9.7" if needs_v2 else "0.9.6"
+                required_capabilities.extend([MANAGED_MINING_CAPABILITY, import_contract.CAPABILITY])
+                if needs_v2:
+                    required_capabilities.append(import_contract.CAPABILITY_V2)
+            options = oc.config(latest_agent)
+            if options["enabled"]:
+                latest_agent = reconcile_gpu_oc_replay_blocks(db, agent_id=agent_id)
+                payload["oc_plan"] = oc.wire(resolve_oc_plan(db, latest_agent, current_sheet, options))
+                required_capabilities.append(oc.CAPABILITY)
+            try:
+                # This is a shared, local route lookup. Do not alter the
+                # frozen wire document or its hash for existing Agents.
+                for leg in (payload["primary"], payload["secondary"]):
+                    if leg and leg.get("miner_type"):
+                        execution.route_for_leg(leg)
+            except ValueError as exc:
+                raise HTTPException(409, "无法确认已登记的矿工适配和运行资源") from exc
             runtime_fingerprint = _flight_runtime_payload_fingerprint(payload)
             if MINING_CONFIG_FINGERPRINT_CAPABILITY in latest_capabilities:
                 payload[FLIGHT_RUNTIME_FINGERPRINT_FIELD] = runtime_fingerprint
@@ -16588,6 +17110,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         reported_gpus: list[dict[str, Any]],
         targets: list[tuple[str, dict[str, Any], dict[str, Any]]],
         user: dict[str, Any],
+        policy: GpuOcPolicy | None = None,
+        replace_all_fields: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
         """Apply explicit clears immediately; ordinary sets retain deferred behavior."""
 
@@ -16632,7 +17156,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             previous = previous_by_uuid.get(gpu_uuid)
             cleared_fields = {field for field, value in requested_setting.items() if field != "index" and value is None}
             merged_setting = {
-                **(previous["setting"] if previous is not None else {}),
+                **(previous["setting"] if previous is not None and not replace_all_fields else {}),
                 **{key: value for key, value in requested_setting.items() if value is not None},
                 "index": gpu_index,
             }
@@ -16651,6 +17175,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "setting": merged_setting, "intent_id": uuid.uuid4().hex,
                 }
             )
+            if not reset_all:
+                options = policy.model_dump() if policy is not None else (previous or {}).get("policy")
+                if options is not None:
+                    oc.require_manager(agent)
+                    oc.validate_policy(matched_gpu, merged_setting, options, _validate_agent_gpu_oc_setting)
+                    updated_entry["policy"] = options
             updated_desired.append(updated_entry)
             payload = {
                 "gpu_profile_id": f"device-oc-{uuid.uuid4().hex}",
@@ -16665,6 +17195,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ),
                 "settings": [{**previous["setting"], "index": gpu_index} if reset_all else merged_setting],
             }
+            if not reset_all and oc.supported(agent):
+                payload["oc_manager"] = oc.device_options(updated_entry, manual=True)
             command = None
             if apply_now:
                 command = queue_agent_command(
@@ -16712,6 +17244,192 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return commands, updated_desired, apply_now
 
+    @app.get("/api/oc-templates")
+    def list_oc_templates(user: dict[str, Any] = Depends(current_user)) -> list[dict]:
+        with database.connection() as db:
+            return oc.templates(db)
+
+    def save_oc_template(body: OcTemplate, user: dict, template_id: str | None = None) -> dict:
+        creating = template_id is None
+        template_id = template_id or uuid.uuid4().hex
+        with database.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if creating and db.execute("SELECT count(*) FROM oc_templates").fetchone()[0] >= oc.MAX_TEMPLATES:
+                raise HTTPException(409, "OC 模板数量已达上限")
+            values = (
+                body.name, body.algorithm, body.model, body.brand,
+                json.dumps(body.setting.model_dump(exclude_none=True), separators=(",", ":")),
+                body.policy.model_dump_json(), utcnow(), template_id,
+            )
+            try:
+                if creating:
+                    db.execute(
+                        """INSERT INTO oc_templates
+                           (name,algorithm,model,brand,setting_json,policy_json,updated_at,id)
+                           VALUES(?,?,?,?,?,?,?,?)""", values,
+                    )
+                elif not db.execute(
+                    """UPDATE oc_templates SET name=?,algorithm=?,model=?,brand=?,
+                       setting_json=?,policy_json=?,updated_at=? WHERE id=?""", values,
+                ).rowcount:
+                    raise HTTPException(404, "OC 模板不存在")
+            except sqlite3.IntegrityError as exc:
+                raise HTTPException(409, "已有名称或匹配条件相同的 OC 模板") from exc
+            Database.audit(
+                db, actor=user["username"], action="oc_template_created" if creating else "oc_template_updated",
+                target_type="oc_template", target_id=template_id,
+                details={"name": body.name, "fields": sorted(body.setting.model_fields_set)},
+            )
+            return next(t for t in oc.templates(db) if t["id"] == template_id)
+
+    @app.post("/api/oc-templates", status_code=201)
+    def create_oc_template(
+        body: OcTemplate, user: dict[str, Any] = Depends(require_role("operator")),
+    ) -> dict:
+        return save_oc_template(body, user)
+
+    @app.put("/api/oc-templates/{template_id}")
+    def update_oc_template(
+        template_id: str, body: OcTemplate, user: dict[str, Any] = Depends(require_role("operator")),
+    ) -> dict:
+        return save_oc_template(body, user, template_id)
+
+    @app.delete("/api/oc-templates/{template_id}")
+    def delete_oc_template(
+        template_id: str, user: dict[str, Any] = Depends(require_role("admin")),
+    ) -> dict:
+        with database.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for agent in db.execute("SELECT oc_manager_config_json FROM agents"):
+                if template_id in oc.config(agent)["bindings"].values():
+                    raise HTTPException(409, "该 OC 模板已被设备绑定，请先解除飞行表绑定")
+            if not db.execute("DELETE FROM oc_templates WHERE id=?", (template_id,)).rowcount:
+                raise HTTPException(404, "OC 模板不存在")
+            Database.audit(db, actor=user["username"], action="oc_template_deleted",
+                           target_type="oc_template", target_id=template_id)
+            return {"status": "deleted"}
+
+    @app.put("/api/agents/{agent_id}/gpu-oc/manager")
+    def save_oc_config(
+        agent_id: str, body: OcManagerConfig, user: dict[str, Any] = Depends(require_role("operator")),
+    ) -> dict:
+        with database.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            agent = db.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
+            if not agent:
+                raise HTTPException(404, "Agent not found")
+            if body.enabled:
+                oc.require_manager(agent)
+                require_oc_handoff(agent)
+            _ensure_agent_gpu_oc_idle(db, agent_id)
+            oc.check_bindings(db, body.bindings)
+            db.execute("UPDATE agents SET oc_manager_config_json=? WHERE id=?",
+                       (body.model_dump_json(), agent_id))
+            Database.audit(db, actor=user["username"], action="oc_manager_saved",
+                           target_type="agent", target_id=agent_id, details=body.model_dump())
+            return {"status": "saved", **body.model_dump()}
+
+    def require_oc_handoff(agent) -> None:
+        scope = _current_flight_oc_scope(agent)
+        if scope.get("miner_ids") or scope.get("models") or scope.get("uuids"):
+            raise HTTPException(
+                409, "设备仍有 SRBMiner OC，请先在普通模式下重新下发一份不含矿工 OC 的飞行表，再启用模板",
+            )
+
+    def resolve_oc_plan(db, agent, sheet, options: dict) -> list[dict]:
+        if options["enabled"]:
+            require_oc_handoff(agent)
+            if sheet["miner_type"] == "imported":
+                version = imports.record(db, sheet["miner_profile"])
+                if version["resource"] == "cpu":
+                    return []
+                sheet = {**dict(sheet), "_imported_resource": version["resource"]}
+        desired = _desired_gpu_oc_entries(agent["desired_gpu_oc_json"])
+        blocked = {item["gpu_uuid"] for item in desired if _gpu_oc_replay_is_blocked(item)}
+        return oc.resolve(db, agent, sheet, desired, options, _validate_agent_gpu_oc_setting, blocked)
+
+    def restart_oc_plan(agent, scope: dict) -> list[dict]:
+        """Rebind the last acknowledged launch, never a later unsent template edit."""
+        if not oc.config(agent)["enabled"] or not scope.get("oc_plan"):
+            return []
+        saved = _desired_gpu_oc_entries(agent["desired_gpu_oc_json"])
+        cards = oc.cards(_json(agent["metrics_json"], {}), strict=True)
+        blocked = oc.paused(agent)
+        rows = []
+        for uid, target in oc.targets(saved, {**scope, "stopped": False}).items():
+            if uid in blocked or target.get("blocked"):
+                continue
+            if uid not in cards:
+                raise HTTPException(409, "OC 模板中的显卡已缺失，请检查设备并重新下发飞行表")
+            gpu = cards[uid]
+            setting = {**target["setting"], "index": gpu["index"]}
+            options = target["oc_manager"]
+            _validate_agent_gpu_oc_setting(gpu, setting)
+            oc.validate_policy(gpu, setting, options["policy"], _validate_agent_gpu_oc_setting)
+            rows.append({"expected_gpu_uuid": uid, "setting": setting, "oc_manager": options})
+        return sorted(rows, key=lambda item: item["setting"]["index"])
+
+    @app.post("/api/agents/{agent_id}/gpu-oc/preview")
+    def preview_oc_plan(
+        agent_id: str, body: OcPreview, user: dict[str, Any] = Depends(require_role("operator")),
+    ) -> dict:
+        with database.connection() as db:
+            db.execute("BEGIN")
+            agent = db.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
+            if not agent:
+                raise HTTPException(404, "Agent not found")
+            sheet = _load_flight_sheet_for_dispatch(db, body.flight_sheet_id)
+            if not sheet:
+                raise HTTPException(404, "Flight sheet not found")
+            oc.check_bindings(db, body.bindings)
+            return {"rows": resolve_oc_plan(db, agent, sheet, body.model_dump())}
+
+    @app.post("/api/agents/{agent_id}/gpu-oc/restore", status_code=201)
+    def restore_oc_state(
+        agent_id: str, body: OcRestore, user: dict[str, Any] = Depends(require_role("operator")),
+    ) -> dict:
+        with database.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            agent, reported, by_uuid = _load_agent_gpu_oc_context(db, agent_id, operation="restore")
+            oc.require_manager(agent)
+            _ensure_agent_gpu_oc_idle(db, agent_id)
+            _require_device_oc_ownership(agent, {body.gpu_uuid})
+            gpu = _require_current_nvidia_gpu(by_uuid, body.gpu_uuid, expected_index=body.index)
+            view = _serialize_agent(agent, settings)
+            if _active_serialized_agent_flight_sheet_id(view) is None:
+                raise HTTPException(409, "请先确认该设备正在运行矿工")
+            row = next((r for r in view["oc_manager"]["rows"] if r["gpu_uuid"] == body.gpu_uuid), None)
+            if not row or row["observed_at"] != body.observed_at or not row[f"can_restore_{body.mode}"]:
+                raise HTTPException(409, "显卡状态已变化，或未确认可恢复，请刷新后重试")
+            if body.mode == "stable":
+                saved = row["stable"]
+                value = {**saved["setting"], "index": body.index}
+                _validate_agent_gpu_oc_setting(gpu, value)
+                commands, _, _ = _queue_agent_gpu_oc_apply_targets(
+                    db, agent=agent, reported_gpus=reported,
+                    targets=[(body.gpu_uuid, gpu, value)], user=user,
+                    policy=GpuOcPolicy.model_validate(saved["policy"]), replace_all_fields=True,
+                )
+                command = commands[0]
+            else:
+                target = oc.targets(view["desired_gpu_oc"], _current_flight_oc_scope(agent))[body.gpu_uuid]
+                value = {"index": body.index, "power_limit_w": target["setting"]["power_limit_w"]}
+                _validate_agent_gpu_oc_setting(gpu, value)
+                command = queue_agent_command(
+                    db, agent_id=agent_id, action="apply_gpu_profile", user=user, ttl_seconds=45,
+                    payload={
+                        "gpu_profile_id": f"device-oc-power-{uuid.uuid4().hex}",
+                        "name": _gpu_oc_profile_name(gpu, body.index), "vendor": "nvidia",
+                        "mode": "replace_one", "expected_gpu_uuid": body.gpu_uuid,
+                        "previous_index": body.index, "settings": [value],
+                        "oc_manager": {**target["oc_manager"], "manual": True, "power_only": True},
+                    },
+                )
+            Database.audit(db, actor=user["username"], action="oc_manager_restore",
+                           target_type="agent", target_id=agent_id,
+                           details={"command_id": command["id"], "mode": body.mode, "gpu_uuid": body.gpu_uuid})
+            return {"status": command["status"], "command_id": command["id"], "deferred": False}
+
     @app.post("/api/agents/{agent_id}/gpu-oc/apply", status_code=201)
     def apply_agent_gpu_oc(
         agent_id: str,
@@ -16737,6 +17455,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 reported_gpus=reported_gpus,
                 targets=[(body.gpu_uuid, matched_gpu, setting)],
                 user=user,
+                policy=body.policy,
             )
             if apply_now:
                 return {**commands[0], "deferred": False}
@@ -16776,6 +17495,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 reported_gpus=reported_gpus,
                 targets=targets,
                 user=user,
+                policy=body.policy,
             )
             Database.audit(
                 db,

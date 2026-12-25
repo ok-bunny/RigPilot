@@ -41,6 +41,8 @@ const state = {
   wallets: [],
   pools: [],
   minerPackages: [],
+  minerPackageCatalogStale: false,
+  minerScripts: [], minerScriptsStale: false, scriptView: null, scriptIndex: null,
   minerPackageLimits: null,
   minerPackageRepair: null,
   agentReleases: [],
@@ -73,6 +75,8 @@ const state = {
   liveMinerLogToken: 0,
   deviceGpuOcTarget: null,
   deviceGpuOcBatchTarget: null,
+  ocReport: null,
+  ocTemplates: null,
   miningControlBatchAction: "",
   configurationRefreshDismissals: {},
   editingWalletId: null,
@@ -455,7 +459,9 @@ function loginView(show, code = "expired", token = "") {
 function logout(showNotice = true, code = "expired") {
   const token = state.token;
   if (showNotice && !token) return;
+  if (state.ocReport?.watch) stopOcWatch(state.ocReport, "登录已结束");
   stopLiveMinerLogs();
+  if (state.scriptView) closeScriptDialog();
   state.authEpoch += 1;
   state.refreshId += 1;
   state.refreshController?.abort();
@@ -485,6 +491,8 @@ function logout(showNotice = true, code = "expired") {
     minerCacheCleanup: null, minerCacheCleanupToken: state.minerCacheCleanupToken + 1,
     deviceGpuOcTarget: null,
     deviceGpuOcBatchTarget: null,
+    minerPackageCatalogStale: false, minerScripts: [], minerScriptsStale: false, scriptView: null, scriptIndex: null,
+    ocReport: null, ocTemplates: null,
     configurationRefreshDismissals: {}, agentUpdateDismissals: {}, disclosureStates: new Map(),
     fleetNodesVisible: false,
     editingWalletId: null, editingPoolId: null, editingFlightSheetId: null,
@@ -561,6 +569,7 @@ async function refreshAll(silent = false) {
       request("wallets", "/api/wallets"),
       request("pools", "/api/pools"),
       request("minerPackages", "/api/miner-packages"),
+      request("minerScripts", "/api/miner-scripts"),
       request("minerPackageLimits", "/api/miner-packages/limits"),
       state.user?.role === "admin"
         ? request("agentReleases", "/api/agent-releases")
@@ -610,6 +619,8 @@ async function refreshAll(silent = false) {
     const failed = [];
     for (const result of secondaryResults) {
       if (!result.ok) {
+        if (result.key === "minerPackages") state.minerPackageCatalogStale = true;
+        if (result.key === "minerScripts") state.minerScriptsStale = true;
         if (result.key === "minerPackageLimits") state.minerPackageLimits = null;
         if (result.key === "settlementNote") {
           state.settlementNoteLoaded = false;
@@ -618,6 +629,8 @@ async function refreshAll(silent = false) {
         failed.push(result);
         continue;
       }
+      if (result.key === "minerPackages") state.minerPackageCatalogStale = false;
+      if (result.key === "minerScripts") state.minerScriptsStale = false;
       if (result.key === "hashrateHistory") {
         state.hashrateHistory = result.data;
         state.hashrateHistoryError = "";
@@ -682,11 +695,28 @@ function renderAll() {
   renderAgentReleases();
   renderAgentUpdates();
   renderFlightSheets();
+  const previousChoice=$("#flightMinerType").value;
   populateManagedMinerTypeSelect("flight");
   populateManagedMinerTypeSelect("flightSecondary");
-  if ($("#flightDialog").open) for (const prefix of ["flight", "flightSecondary"]) {
-    populateSeineFlightPackageSelect(prefix);
-    if (managedLegElements(prefix).type.value === "seine") renderManagedVersionCompatibility(prefix);
+  if ($("#flightDialog").open && $("#flightMinerType").value.startsWith("imported-")) {
+    if (previousChoice.startsWith("imported-empty-") && previousChoice!==$("#flightMinerType").value) {
+      syncManagedLeg("flight",{resetVersion:true});
+    } else {
+      const adapter=importedByProfile(previousChoice);
+      const fields=managedLegElements("flight");
+      if (adapter && !state.flightHistoricalReadOnly && adapter.script_sha256===fields.type.dataset.scriptSha
+          && fields.version.value===versionChoice(adapter) && document.activeElement!==fields.version) {
+        const choices=importedMinerVersions().filter(row=>row.script_key===adapter.script_key);
+        const options=scriptReleaseOptions(choices);
+        if (options!==fields.version.dataset.renderedVersions) {
+          fields.version.innerHTML=options;
+          fields.version.dataset.renderedVersions=options;
+          fields.version.value=versionChoice(adapter);
+          fields.version.disabled=choices.every(v=>versionChoice(v)===fields.version.value);
+        }
+      }
+      renderManagedVersionCompatibility("flight");
+    }
   }
   if ($("#deployDialog").open) syncDeploySelection();
   if ($("#flightBatchApplyDialog").open) syncFlightBatchApplySelection();
@@ -906,14 +936,16 @@ function pearlOwnerHashrate(agents, selection, assignments) {
 function pearlEstimates(hps, perPhDay, feeRate, price, fx) {
   const valid = n => Number.isFinite(n) && n >= 0;
   const daily = valid(hps) && valid(perPhDay) ? hps / 1e15 * perPhDay : null;
-  const canPrice = valid(price) && price > 0 && valid(fx) && fx > 0;
+  const canPrice = valid(price) && price > 0;
+  const canConvert = canPrice && valid(fx) && fx > 0;
   return [1 / 24, 1, 7, 30].map(days => {
     const gross = valid(daily) ? daily * days : null;
-    if (!valid(gross) || !valid(feeRate) || feeRate > 1) return {fee:null, net:null, cny:null};
+    if (!valid(gross) || !valid(feeRate) || feeRate > 1) return {fee:null, net:null, usd:null, cny:null};
     const fee = gross * feeRate;
     const net = gross - fee;
-    const cny = canPrice ? net * price * fx : null;
-    return {fee, net, cny: valid(cny) ? cny : null};
+    const usd = canPrice ? net * price : null;
+    const cny = canConvert ? usd * fx : null;
+    return {fee, net, usd: valid(usd) ? usd : null, cny: valid(cny) ? cny : null};
   });
 }
 
@@ -986,12 +1018,13 @@ function installPearlEstimate() {
     if (pool?.stale) notices.push("矿池数据已过期，使用最近缓存");
     if (!pool) notices.push(poolRequest ? "正在读取矿池数据" : "矿池数据暂不可用");
     else if (!Number.isFinite(output) || !Number.isFinite(fee)) notices.push("当前时段的产出或费率缺失");
-    else if (!fresh || !Number.isFinite(fx)) notices.push("行情或汇率暂不可用");
+    else if (!Number.isFinite(price) || price <= 0) notices.push("PEARL 行情暂不可用");
+    else if (!Number.isFinite(fx) || fx <= 0) notices.push("汇率暂不可用");
     const note = notices.join(" · ");
     if ($("#pearlNotice").textContent !== note) $("#pearlNotice").textContent = note;
     const estimates = pearlEstimates(rate.hps, output, fee, price, fx);
-    estimates.forEach(({fee, net, cny}, i) => {
-      [format(fee), format(net), format(cny, 2, 2)].forEach((text, j) => {
+    estimates.forEach(({fee, net, usd, cny}, i) => {
+      [format(fee), format(net), format(usd, 2, 2), format(cny, 2, 2)].forEach((text, j) => {
         const cell = rows[i].cells[j + 1];
         cell.textContent = text;
         cell.classList.toggle("prl-missing", text === "—");
@@ -2313,6 +2346,15 @@ function miningStatusForAgent(agent) {
   return status && typeof status === "object" ? status : null;
 }
 
+function deviceFlightSheetName(status) {
+  if (!status || status.configured === false) return "";
+  // Renaming a saved sheet does not reapply it to the device.
+  const id = typeof status.flight_sheet_id === "string" ? status.flight_sheet_id.trim() : "";
+  const saved = id && state.flightSheets.find((sheet) => sheet.id === id);
+  const reported = typeof status.flight_sheet_name === "string" ? status.flight_sheet_name.trim() : "";
+  return saved?.name?.trim() || reported;
+}
+
 function knownPackageBytes(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
@@ -2587,6 +2629,11 @@ function flightTargetEligibility(agent, sheet) {
   if (sheet.miner_type === "hiveos") {
     return { eligible: false, reason: "HiveOS 已于控制端 0.8.48 停止支持；此历史飞行表不可下发", warning: "" };
   }
+  if (sheet.miner_type === "imported") {
+    const adapter = importedByProfile(sheet.miner_profile);
+    const reason = importedFlightIssue(sheet) || importedDeviceIssue(agent, adapter, sheet.extra_config);
+    return {eligible: !reason, reason, warning: reason ? "" : `适配脚本 · ${adapter.name} ${adapter.release} · ${adapter.algorithm} · 原生运行`};
+  }
   return { eligible: true, reason: "", warning: "" };
 }
 
@@ -2642,6 +2689,22 @@ function miningControlPresentation(agent, status, miningState) {
   return { label, className, stopActive, stopReason };
 }
 
+function scriptRestartIssue(agent, status) {
+  const id = status?.flight_sheet_id;
+  const sheet = id && state.flightSheets?.find(row => row.id === id);
+  const route = status?.runtime_adapter;
+  if (sheet?.miner_type !== "imported" && status?.miner_type !== "imported" && route?.source !== "imported") return "";
+  if (sheet?.script_retired) return "旧适配已停用，仍可安全停止当前进程";
+  if (!sheet || sheet.miner_type !== "imported") return "无法确认原适配脚本，请重新核对飞行表";
+  const issue = importedFlightIssue(sheet);
+  if (issue) return issue;
+  const adapter = importedByProfile(sheet.miner_profile);
+  if (route && (route.source !== "imported" || route.adapter_id !== adapter.id || route.script_version !== adapter.script_version)) {
+    return "当前脚本与运行记录不一致，请核对并重新应用飞行表";
+  }
+  return importedDeviceIssue(agent, adapter, sheet.extra_config);
+}
+
 function miningControlButtons(agent) {
   const canOperate = state.user?.role === "operator" || state.user?.role === "admin";
   const miningStatus = miningStatusForAgent(agent);
@@ -2665,7 +2728,7 @@ function miningControlButtons(agent) {
   else if (!configured) unavailable = "设备尚未应用飞行表";
   else if (hasPendingControl) unavailable = "已有停止或重启挖矿任务正在执行";
   const stopUnavailable = unavailable || (!presentation.stopActive ? presentation.stopReason : "");
-  const restartUnavailable = unavailable || (miningStatusUsesHiveos(miningStatus) ? "HiveOS 已停止支持，不能重启该矿工" : "");
+  const restartUnavailable = unavailable || (miningStatusUsesHiveos(miningStatus) ? "HiveOS 已停止支持，不能重启该矿工" : scriptRestartIssue(agent, miningStatus));
   const button = (action, label, disabledReason, className = "") => `<button class="text-button mining-control-button ${className}" type="button" data-mining-action="${action}" data-agent-id="${escapeHtml(agent.id)}" data-agent-name="${escapeHtml(agent.name)}"${disabledReason ? ` disabled title="${escapeHtml(disabledReason)}"` : ""}>${label}</button>`;
   return stateMarkup
     + button("stop_mining", "停止挖矿", stopUnavailable, "danger-text")
@@ -2744,14 +2807,15 @@ function deviceMiningMinerIdentity(process, detail, status, role) {
   const leg = process || (single ? status?.primary : null);
   const reportedPackage = leg?.miner_package;
   const type = String(detail?.miner_type || leg?.miner_type || (single ? status?.miner_type : "") || "");
+  const imported = type === "imported" ? importedByProfile(leg?.miner_profile) : null;
   const hiveos = type === "hiveos";
   const name = String(detail?.miner_name || leg?.miner_name || (single ? status?.miner_name : "")
-    || reportedPackage?.name || minerPackageTypeLabel(type) || type || "矿工未上报").trim();
+    || reportedPackage?.name || imported?.name || minerPackageTypeLabel(type) || type || "矿工未上报").trim();
   const usable = (value) => typeof value === "string" && value.trim() && value.length <= 120
     && !/[\x00-\x1f\x7f]/.test(value) && !/^(?:sha256[-:]|[a-f0-9]{64}$)/i.test(value.trim())
     && !/^(?:unknown|null|undefined|n\/a|--|未上报)$/i.test(value.trim());
   const runtime = [detail?.version_source === "hiveos_stats" ? detail?.miner_version : "", leg?.miner_version, single ? status?.miner_version : "", detail?.miner_version].find(usable);
-  const packageVersion = reportedPackage?.version;
+  const packageVersion = reportedPackage?.version || imported?.release;
   const version = runtime || (hiveos ? "" : usable(packageVersion) ? packageVersion : "");
   const origin = runtime ? "runtime" : version ? "package" : "unknown";
   return { name: hiveos ? name.replace(/_custom$/i, "") : name, version: String(version).trim(), origin, hiveos };
@@ -2946,10 +3010,19 @@ function latestCompatibleAgentRelease(agent) {
 }
 
 function agentBootstrapLabel(agent) {
+  const diagnostic = agent?.inventory?.agent_update_readiness;
+  if (diagnostic?.reason === "bootstrap_pair_mismatch") {
+    return "Bootstrap 组件不匹配 · 需本地维护";
+  }
+  if (diagnostic?.reason === "bootstrap_maintenance") return "Bootstrap 本地维护中";
   const bootstrap = agent?.inventory?.agent_update_readiness?.bootstrap;
+  // The default metadata has no measurements when an early policy or ACL check failed.
+  if (diagnostic?.available === false && bootstrap && !bootstrap.launcher?.sha256 && !bootstrap.updater?.sha256) {
+    return "Bootstrap 未核实 · 更新未就绪";
+  }
   if (!bootstrap || typeof bootstrap !== "object"
-      || bootstrap.schema_version !== 1
-      || bootstrap.protocol !== "agent_bootstrap.v1") return "";
+      || ((bootstrap.schema_version !== 1 || bootstrap.protocol !== "agent_bootstrap.v1")
+        && (bootstrap.schema_version !== 2 || bootstrap.protocol !== "agent_bootstrap.v2"))) return "";
   const launcherVersion = Number.isInteger(bootstrap.launcher?.protocol_version)
     ? bootstrap.launcher.protocol_version : null;
   const updaterVersion = Number.isInteger(bootstrap.updater?.protocol_version)
@@ -3145,6 +3218,9 @@ function agentVersionCellMarkup(agent) {
     : versionMarkup;
   const eligibility = agentUpdateEligibility(agent, release);
   if (!eligibility.eligible) {
+    if (eligibility.localMaintenance) {
+      return `<div class="agent-version-stack">${versionMarkup}<span class="agent-update-needed is-disabled" title="${escapeHtml(eligibility.reason)}">需本地维护 · Agent ${escapeHtml(release.version)}</span></div>`;
+    }
     const blocker = eligibility.reason.includes("不在线")
       ? "设备离线"
       : eligibility.reason.includes("手动安装") || eligibility.reason.includes("完整包")
@@ -3194,7 +3270,9 @@ function gpuMiningHashrateSnapshot(agent, gpu) {
     ).trim().toLowerCase();
     const algorithm = String(detail.algorithm || "").trim().toLowerCase();
     if (["randomx", "rx", "rx/0", "rx0"].includes(algorithm)) continue;
-    const authority = ["srbminer", "pearlminer"].includes(minerType)
+    if (minerType === "imported" && (status.process_verified !== true || status.gpu_hashrate_status !== "reported"
+        || !agent.capabilities?.includes("managed_mining.flight_scripts.v1"))) continue;
+    const authority = ["srbminer", "pearlminer", "imported"].includes(minerType)
       ? 2
       : minerType ? 0 : 1;
     if (!authority) continue;
@@ -3220,6 +3298,8 @@ function gpuMiningHashrateSnapshot(agent, gpu) {
       readings.push({
         identity,
         authority,
+        rawRate: hashrate,
+        rawUnit: reading.hashrate_unit || detail.hashrate_unit || status.hashrate_unit,
         observedAt: Number.isFinite(observedAt) ? observedAt : Number.NEGATIVE_INFINITY,
         sequence: sequence++,
         amount: formatHashrateAmount(
@@ -3529,16 +3609,19 @@ function deviceTableRow(agent) {
   const metrics = agent.metrics || {};
   const resourcesOnline = agent.status === "online";
   const miningSnapshot = deviceTableMiningSnapshot(agent);
+  const flightName = escapeHtml(deviceFlightSheetName(miningStatusForAgent(agent)));
+  const cardFlight = flightName ? `<span class="fleet-card-flight">${flightName}</span>` : "";
+  const flightLabel = flightName ? `<span class="device-mining-flight" title="${flightName}">${flightName}</span>` : "";
   const usage = (value, detail = "") => `<div class="usage"><strong${detail ? ' class="usage-summary"' : ""}>${metric(value)}${detail ? `<em title="${escapeHtml(detail)}">· ${escapeHtml(detail)}</em>` : ""}</strong><div class="usage-line"><i style="width:${clampPercent(value)}%"></i></div></div>`;
   const cpuCell = resourcesOnline ? usage(metrics.cpu_percent, cpuTemperatureLabel(metrics)) : "-";
   const memoryCell = resourcesOnline ? usage(metrics.memory_percent) : "-";
   const gpuCell = resourcesOnline ? gpuUtilizationTableMarkup(agent)
     : gpuUtilizationPlaceholderMarkup("设备离线，GPU状态未确认");
   return `<tr data-agent-id="${escapeHtml(agent.id)}">
-    <td class="fleet-col-device"><div class="device-ident"><span class="os-badge ${os.className}">${os.short}</span><div><strong>${escapeHtml(agent.name)}</strong></div></div></td>
+    <td class="fleet-col-device"><div class="device-ident"><span class="os-badge ${os.className}">${os.short}</span><div><strong>${escapeHtml(agent.name)}</strong>${cardFlight}</div></div></td>
     <td class="fleet-col-status">${deviceStatusCellMarkup(agent, true)}</td>
     <td class="fleet-col-coin">${deviceMiningColumnMarkup(miningSnapshot, "coin")}</td>
-    <td class="fleet-col-miner">${deviceMiningColumnMarkup(miningSnapshot, "miner")}</td>
+    <td class="fleet-col-miner">${flightLabel}${deviceMiningColumnMarkup(miningSnapshot, "miner")}</td>
     <td class="fleet-col-hashrate">${deviceMiningColumnMarkup(miningSnapshot, "hashrate")}</td>
     <td class="fleet-col-cpu">${cpuCell}</td><td class="fleet-col-memory">${memoryCell}</td><td class="fleet-col-gpu">${gpuCell}${fleetCardMetrics(agent, miningSnapshot)}
       <button type="button" class="fleet-card-more" aria-expanded="${String(expandedFleetId === String(agent.id))}" aria-label="${escapeHtml(agent.name)} 的更多操作"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="4" cy="10" r="1.6"/><circle cx="10" cy="10" r="1.6"/><circle cx="16" cy="10" r="1.6"/></svg></button></td>
@@ -3978,6 +4061,10 @@ async function controlMining(action, agentId, agentName, button) {
   const agent = state.agents.find((item) => item.id === agentId);
   if (!agent || agent.status !== "online") { toast("设备离线，无法控制矿工", "error"); return; }
   if (pendingMiningControlReason(agent)) { toast(pendingMiningControlReason(agent), "error"); return; }
+  if (action === "restart_mining") {
+    const reason = scriptRestartIssue(agent, miningStatusForAgent(agent));
+    if (reason) { toast(reason, "error"); return; }
+  }
   const displayName = agentName || "未命名设备";
   const question = action === "stop_mining"
     ? `确认停止设备“${displayName}”当前的挖矿进程？\n\n停止矿工后会尝试把设备上的 NVML OC 恢复为硬件默认值；控制端保存的 OC 配置不会删除。恢复失败时任务会明确标记失败。`
@@ -4126,13 +4213,21 @@ function applySavedPoolToFlight(prefix) {
     return;
   }
   const minerType = $(secondary ? "#flightSecondaryMinerType" : "#flightMinerType").value;
-  if (pool.protocol === "pearl" && minerType !== "pearlminer") {
+  const imported = minerType.startsWith("imported-") ? importedByProfile(minerType) : null;
+  if (imported && scriptPoolReason(imported,pool.pool_url)) {
+    error.textContent=scriptPoolReason(imported,pool.pool_url);
+    $(selector).value="";
+    return;
+  }
+  if (pool.protocol === "pearl" && minerType !== "pearlminer" && imported?.launch.preset !== "pearlminer") {
     error.textContent = "pearl:// 矿池地址仅适用于 Pearl Miner，请选择兼容软件或另一矿池。";
     $(selector).value = "";
     return;
   }
   $(secondary ? "#flightSecondaryPool" : "#flightPool").value = pool.pool_url;
-  $(secondary ? "#flightSecondaryPoolPassword" : "#flightPoolPassword").value = pool.pool_password;
+  $(secondary ? "#flightSecondaryPoolPassword" : "#flightPoolPassword").value =
+    imported && !imported.launch.flags.password ? "" : pool.pool_password;
+  if (imported) syncManagedProtocolUI(prefix);
   toast(`已复制 ${pool.coin} 矿池到${secondary ? "第二矿工" : "主挖"}；保存前仍可核对原始地址与密码`);
 }
 
@@ -4143,7 +4238,7 @@ const MINER_PACKAGE_TYPE_LABELS = Object.freeze({
 });
 
 // These names remain displayable on user history, but never re-enter a catalog.
-const RETIRED_MINER_LABELS = Object.freeze({ lolminer: "lolMiner", forgeminer: "ForgeMiner", hiveos: "HiveOS" });
+const RETIRED_MINER_LABELS = Object.freeze({ lolminer: "lolMiner", forgeminer: "ForgeMiner", hiveos: "HiveOS", seine: "Seine" });
 
 function minerPackageTypeLabel(minerType) {
   const normalized = String(minerType || "").trim().toLowerCase();
@@ -4170,9 +4265,61 @@ function populateMinerPackageManagedTypeSelect(selectedType = "") {
   select.value = current;
 }
 
+function scriptVersionText(record) {
+  return record?.script_version ? "脚本 " + record.script_version : "旧适配已停用";
+}
+
+function scriptPlatformLabel(os) {
+  return ({windows:"Windows",linux:"Linux"})[os] || "未知平台";
+}
+
+function renderScriptLibrary() {
+  const list = $("#minerScriptList");
+  if (!list) return;
+  $("#uploadMinerScript")?.classList.toggle("hidden",state.user?.role!=="admin");
+  const scripts = state.minerScripts || [];
+  const stale = state.minerScriptsStale || state.minerPackageCatalogStale;
+  const count = $("#minerScriptCount");
+  const versions = importedMinerVersions();
+  const total = scripts.reduce((n, script) => n + script.bindings.length, 0);
+  count.textContent = stale ? "读取失败" : `${scripts.length} 套 · 已绑定 ${total} 个原包`;
+  const cards = stale ? "" : scripts.map(script => {
+    const records = versions.filter(v => v.script_key === script.key);
+    const profiles = new Set(records.map(v => v.miner_profile));
+    const used = (state.flightSheets || []).filter(s => !s.script_retired && s.miner_type === "imported" && profiles.has(s.miner_profile));
+    const github = new Set(records.filter(row=>row.origin==="github").map(row=>row.release));
+    const releases = [...new Set(script.bindings.filter(b=>b.origin!=="github").map(b=>b.release))]
+      .sort((a,b) => b.localeCompare(a,"en",{numeric:true}));
+    const availability = [github.size ? "GitHub "+github.size+" 个版本" : "",
+      releases.length ? "已上传 "+releases.length+" 个版本" : ""].filter(Boolean).join(" · ");
+    const sourceStatus=catalogStatus(script);
+    const platforms = script.platforms.map(os => {
+      const bound = [...new Set(records.filter(v=>v.platforms[os]).map(versionChoice))];
+      const available = bound.length>0;
+      return `<span class="script-system${available ? " ready" : ""}">${scriptPlatformLabel(os)}${bound.length ? " · "+bound.length : ""}</span>`;
+    }).join("");
+    const algorithms = script.algorithms.slice(0,4).map(a => `<span>${escapeHtml(a.name)} <small>${escapeHtml(a.resource.toUpperCase())}</small></span>`).join("");
+    return `<article class="script-item" data-script-key="${escapeHtml(script.key)}">
+      <div class="script-name"><strong>${escapeHtml(script.name)}</strong><span>v${escapeHtml(script.script_version)}</span></div>
+      <div class="script-algorithms" title="${escapeHtml(script.algorithms.map(a=>a.name).join(" · "))}">${algorithms}${script.algorithms.length>4 ? `<span class="script-extra-count">+${script.algorithms.length-4}</span>` : ""}</div>
+      <div class="script-coverage">${platforms}</div>
+      <div class="script-releases">${escapeHtml(availability || sourceStatus || "尚未绑定原包")}</div>
+      <div class="script-actions"><small class="${used.length ? "linked" : ""}" title="${escapeHtml(used.map(s=>s.name).join("、"))}">${used.length ? used.length+" 张飞行表" : "未关联飞行表"}</small>
+        <button type="button" class="text-button" data-manage-script="${escapeHtml(script.key)}">${state.user?.role==="admin"?"管理绑定":"查看原包"} <span aria-hidden="true">›</span></button>
+      </div>
+    </article>`;
+  }).join("");
+  const html = cards || `<p class="script-empty">${stale ? "脚本和原包信息暂时无法核对，请刷新重试。" : "还没有适配脚本。上传一套脚本，即可复用多个版本和算法。"}</p>`;
+  if (list.renderedMarkup !== html) {
+    list.innerHTML = html;
+    list.renderedMarkup = html;
+  }
+}
+
 function renderMinerPackages() {
   const body = $("#minerPackageTableBody");
   if (!body) return;
+  renderScriptLibrary();
   const isAdmin = state.user?.role === "admin";
   rememberDisclosures(body);
   body.innerHTML = state.minerPackages.map((minerPackage) => {
@@ -4186,8 +4333,16 @@ function renderMinerPackages() {
     const isTestPackage = ["test", "beta", "preview", "prerelease"].includes(managedChannel);
     const managedLabel = minerPackageTypeLabel(managedType);
     const classified = Boolean(managedLabel);
-    const classification = classified
-      ? [
+    const bindings = minerPackage.script_bindings || [];
+    const imported = bindings[0];
+    const reference = imported && state.minerScripts?.find(s=>s.key===imported.script_key)?.bindings.find(b=>b.package_id===minerPackage.id);
+    const releaseLabel = reference?.origin==="github" && reference?.label==="官方" && !reference?.prerelease ? "官方" : "测试";
+    const used = bindings.length || state.minerScripts?.some(s => s.bindings.some(b => b.package_id === minerPackage.id));
+    const algorithmNames = bindings.map(s=>s.algorithm);
+    const classification = imported
+      ? [scriptPlatformLabel(imported.platform), ...algorithmNames.slice(0,2),
+          algorithmNames.length>2 ? "另 "+(algorithmNames.length-2)+" 个算法" : ""].filter(Boolean).join(" · ")
+      : classified ? [
         managedLabel,
         managedOs === "windows" ? "Windows" : (managedOs === "linux" ? "Linux" : ""),
         managedVariant ? managedVariant.toUpperCase() : "",
@@ -4197,22 +4352,25 @@ function renderMinerPackages() {
     const displayName = classified ? managedLabel : minerPackage.name;
     const missing = minerPackage.storage_missing === true && sourceType === "uploaded";
     const repairing = state.minerPackageRepair?.id === minerPackage.id;
-    const repair = missing && isAdmin
+    const repair = missing && isAdmin && !minerPackage.retired && !RETIRED_MINER_LABELS[managedType]
       ? `<button type="button" class="text-button" data-repair-miner-package="${escapeHtml(minerPackage.id)}"${state.minerPackageRepair ? " disabled" : ""}>${repairing ? "正在补回…" : "补回原包"}</button>`
       : "";
     return `<tr>
-      <td><strong>${escapeHtml(displayName)}</strong>${isTestPackage ? '<span class="tag package-channel">测试版</span>' : ""}<small class="table-subline">版本 ${escapeHtml(minerPackage.version)}</small></td>
+      <td><strong>${escapeHtml(displayName)}</strong>${isTestPackage ? '<span class="tag package-channel">测试</span>' : ""}<small class="table-subline">版本 ${escapeHtml(imported?.release || minerPackage.version)}</small></td>
       <td><span class="tag">${escapeHtml(String(minerPackage.archive_type || "").toUpperCase())}</span></td>
-      <td><span class="tag package-source ${escapeHtml(sourceType)}">${escapeHtml(sourceLabel)}</span><small class="table-subline">${escapeHtml(classification)}</small></td>
+      <td><span class="tag package-source ${escapeHtml(sourceType)}">${escapeHtml(sourceLabel)}</span><small class="table-subline" title="${escapeHtml(algorithmNames.join(" · "))}">${escapeHtml(classification)}</small>${imported ? `<small class="table-subline">${escapeHtml(imported.name)} · ${escapeHtml(scriptVersionText(imported))} · ${releaseLabel}</small>` : ""}</td>
       <td><code class="address-cell package-url" title="${escapeHtml(filename)}">${escapeHtml(filename)}</code><small class="table-subline">${formatBytes(minerPackage.file_size)}${missing ? ' <span class="danger-text">文件缺失</span>' : ""}</small>${repair}</td>
       <td>${escapeHtml(minerPackage.note || "—")}</td>
       <td>${escapeHtml(minerPackage.created_by || "—")}</td>
-      <td>${isAdmin ? `<button class="text-button danger-text" data-delete-miner-package="${escapeHtml(minerPackage.id)}"${repairing ? " disabled" : ""}>删除</button>` : ""}</td>
+      <td>${isAdmin ? `<button class="text-button danger-text" data-delete-miner-package="${escapeHtml(minerPackage.id)}"${repairing || used ? " disabled" : ""}>删除</button>` : ""}</td>
     </tr>`;
   }).join("");
   restoreDisclosures(body);
   $("#minerPackageEmpty").classList.toggle("hidden", state.minerPackages.length > 0);
   setTableVisible(body.closest("table"), state.minerPackages.length > 0);
+  if (!state.minerPackages.length && (state.minerScripts?.length || state.minerScriptsStale)) {
+    body.closest(".table-wrap")?.classList.remove("hidden");
+  }
   $$('[data-delete-miner-package]', body).forEach((button) => button.addEventListener("click", () => deleteResource("minerPackage", button.dataset.deleteMinerPackage)));
   $$('[data-repair-miner-package]', body).forEach((button) => button.addEventListener("click", () => repairMinerPackage(button.dataset.repairMinerPackage)));
 }
@@ -4220,7 +4378,7 @@ function renderMinerPackages() {
 function repairMinerPackage(id) {
   const epoch = state.authEpoch, token = state.token;
   const current = () => state.authEpoch === epoch && state.token === token && state.user?.role === "admin";
-  const findMissing = () => state.minerPackages.find(item => item.id === id && item.storage_missing === true && item.source_type === "uploaded");
+  const findMissing = () => state.minerPackages.find(item => item.id === id && !item.retired && item.storage_missing === true && item.source_type === "uploaded");
   const item = findMissing();
   if (!token || !current() || !item || state.minerPackageRepair) return;
   const input = document.createElement("input");
@@ -4293,6 +4451,28 @@ function compareAgentVersions(left, right) {
   return 0;
 }
 
+function agentReleaseNeedsBootstrapV2(release) {
+  const comparison = compareAgentVersions(release?.version, "0.9.0");
+  return comparison !== null && comparison >= 0;
+}
+
+function agentBootstrapV2Ready(agent, platform) {
+  const readiness = agent?.inventory?.agent_update_readiness;
+  const bootstrap = readiness?.bootstrap;
+  const names = platform === "windows"
+    ? { launcher: "portable-agent.ps1", updater: "RigPilotAgentUpdater.ps1" }
+    : { launcher: "RigPilotAgentLauncher.sh", updater: "RigPilotAgentUpdater.py" };
+  return readiness?.schema_version === 1 && readiness.protocol === "agent_update.v1"
+    && readiness.available === true && readiness.reason == null
+    && bootstrap?.schema_version === 2 && bootstrap.protocol === "agent_bootstrap.v2"
+    && bootstrap.platform === platform && bootstrap.immutable === true
+    && Object.entries(names).every(([key, name]) => {
+      const component = bootstrap[key];
+      return component?.name === name && component.protocol_version === 2
+        && typeof component.sha256 === "string" && /^[0-9a-f]{64}$/.test(component.sha256);
+    });
+}
+
 function agentUpdateReadinessDetail(agent, platform) {
   const diagnostic = agent?.inventory?.agent_update_readiness;
   const reason = diagnostic?.schema_version === 1
@@ -4300,6 +4480,12 @@ function agentUpdateReadinessDetail(agent, platform) {
     && diagnostic?.available === false
     ? String(diagnostic.reason || "")
     : "";
+  if (reason === "bootstrap_pair_mismatch") {
+    return "Bootstrap 启动器和更新器不匹配，请在设备本地运行一次性维护包修复";
+  }
+  if (reason === "bootstrap_maintenance") {
+    return "设备正在进行 Bootstrap 本地维护，在线更新已暂停。请等待维护完成并重新上报。";
+  }
   const windowsReasons = {
     config_disabled: "本机配置已关闭 allow_agent_updates；请确认本地策略后再启用",
     marker_missing: "更新就绪标记缺失；请以管理员身份重新运行 Install-Autostart.bat",
@@ -4344,6 +4530,22 @@ function agentUpdateEligibility(agent, release = null) {
   const architecture = String(agent.inventory?.architecture || "").toLowerCase().replaceAll("-", "_");
   if (!["amd64", "x86_64", "x64"].includes(architecture)) {
     return { eligible: false, reason: "设备未报告 x86_64 架构" };
+  }
+  if (agentReleaseMatchesDevice(agent, release) && agentReleaseNeedsBootstrapV2(release)
+      && !agentBootstrapV2Ready(agent, platform)) {
+    const diagnostic = agent.inventory?.agent_update_readiness;
+    if (diagnostic?.available === false && (["bootstrap_pair_mismatch", "bootstrap_maintenance"].includes(diagnostic.reason)
+        || diagnostic.bootstrap?.protocol === "agent_bootstrap.v2"
+        || agentReleaseNeedsBootstrapV2({ version: agent.agent_version }))) {
+      return {
+        eligible: false, localMaintenance: diagnostic.reason === "bootstrap_pair_mismatch",
+        reason: agentUpdateReadinessDetail(agent, platform),
+      };
+    }
+    return {
+      eligible: false, localMaintenance: true,
+      reason: "Agent 0.9.0 及以上版本需要 Bootstrap v2。请先在设备本地运行一次性维护包，待设备重新上报后再检查更新。",
+    };
   }
   const linuxBridgeComparison = compareAgentVersions(agent.agent_version, "0.6.7");
   if (platform === "linux" && linuxBridgeComparison !== null && linuxBridgeComparison < 0) {
@@ -4412,7 +4614,7 @@ function renderAgentReleases() {
       <td class="release-identity">
         <span class="os-badge ${platform}" aria-hidden="true"></span>
         <div><strong>RigPilot Agent <b>${escapeHtml(release.version)}</b></strong>
-          <small class="release-readiness ${release.deployable ? "ready" : ""}">${release.deployable ? "支持在线更新" : "旧存档，仅下载"}</small>
+          <small class="release-readiness ${release.deployable ? "ready" : ""}">${!release.deployable ? "旧存档，仅下载" : agentReleaseNeedsBootstrapV2(release) ? "需 Bootstrap v2" : "支持在线更新"}</small>
         </div>
       </td>
       <td class="release-target"><span class="release-platform">${escapeHtml(agentReleaseTargetLabel(release))}</span><small>${archive}</small></td>
@@ -4933,6 +5135,9 @@ function miningControlBatchEligibility(agent, action) {
     if (!presentation.stopActive) return { eligible: false, reason: presentation.stopReason || "当前没有可确认运行的矿工进程" };
   } else if (miningStatusUsesHiveos(status)) {
     return { eligible: false, reason: "HiveOS 已停止支持，不能重启该矿工" };
+  } else {
+    const reason = scriptRestartIssue(agent, status);
+    if (reason) return { eligible: false, reason };
   }
   return { eligible: true, reason: "" };
 }
@@ -5118,6 +5323,7 @@ async function deleteAgentRelease(releaseId, version) {
 }
 
 function managedMinerDefinition(minerType) {
+  if (RETIRED_MINER_LABELS[minerType]) return null;
   return state.managedMiners.find((item) => item.id === minerType) || null;
 }
 
@@ -5149,10 +5355,20 @@ function managedMinerVersions(definition) {
 
 function managedVersionIsPreview(version) {
   return Boolean(
-    version?.prerelease
+    version?.origin === "local"
+    || version?.label === "测试"
+    || version?.prerelease
     || version?.is_prerelease
-    || ["beta", "preview", "prerelease", "test"].includes(String(version?.channel || "").toLowerCase())
+    || ["beta","preview","prerelease","test"].includes(String(version?.channel || "").toLowerCase())
+    || Object.values(version?.assets || {}).some(asset=>String(asset?.package_id || "").startsWith("test-"))
   );
+}
+
+function managedChannel(version) {
+  if (!version) return "";
+  if (managedVersionIsPreview(version)) return "测试";
+  // Official status must come from the trusted catalog, not the file name.
+  return version.origin==="github" || version.label==="官方" ? "官方" : "测试";
 }
 
 function managedVersionAsset(version, platform) {
@@ -5180,7 +5396,6 @@ function managedVersionEntry(minerType, version) {
 
 function managedVersionIsAvailable(minerType, version) {
   if (!version || minerType === "generic") return true;
-  if (minerType === "seine" && seineFlightPackages(version).length) return true;
   const entry = managedVersionEntry(minerType, version);
   return Boolean(entry && ["windows", "linux", "linux-nvidia", "linux-amd"].some((platform) => {
     const asset = managedVersionAsset(entry, platform);
@@ -5201,58 +5416,40 @@ function managedVersionOptionLabel(version, minerType = "") {
   if (managedVersionAsset(version, "windows")) platforms.push("Windows");
   if (managedVersionAsset(version, "linux-nvidia") || managedVersionAsset(version, "linux")) platforms.push(minerType === "pearlminer" ? "Linux NVIDIA" : "Linux");
   if (managedVersionAsset(version, "linux-amd")) platforms.push("Linux AMD");
-  const definition = managedMinerDefinition(minerType);
-  const isPreview = managedVersionIsPreview(version);
-  let releaseLabel = isPreview ? "测试版" : "";
-  if (minerType === "seine" && seineFlightPackages(version.version).length) {
-    releaseLabel = "含上传构建";
-  }
-  if (minerType === "pearlminer" && definition) {
-    const stableVersion = String(definition.latest_version || definition.version || "");
-    if (String(version.version) === stableVersion) {
-      releaseLabel = "默认稳定版";
-    } else if (isPreview) {
-      const latestPreview = managedMinerVersions(definition).find(managedVersionIsPreview);
-      releaseLabel = latestPreview?.version === version.version ? "最新测试版" : "历史测试版";
-    } else {
-      releaseLabel = "历史稳定版";
-    }
-  }
-  const versionLabel = `${version.version}${releaseLabel ? ` · ${releaseLabel}` : ""}`;
+  const releaseLabel = managedChannel(version);
+  const versionLabel = `${version.version} · ${releaseLabel}`;
   return `${versionLabel}${platforms.length ? ` · ${platforms.join(" / ")}` : " · 暂无平台包"}`;
 }
 
 function managedMinerLabel(minerType, version = "") {
   if (RETIRED_MINER_LABELS[minerType]) return `${RETIRED_MINER_LABELS[minerType]}${version ? ` ${version}` : ""} · 已退休`;
   const definition = managedMinerDefinition(minerType);
-  if (definition) return `${definition.name}${version ? ` ${version}` : ` ${definition.latest_version || definition.version || ""}`}`.trim();
+  if (definition) {
+    const resolved=version || definition.latest_version || definition.version || "";
+    const label=managedChannel(managedVersionEntry(minerType,resolved));
+    return [definition.name,resolved,label].filter(Boolean).join(" · ");
+  }
   const adapter = minerAdapterDefinition(minerType);
   if (adapter) return `${adapter.display_name || adapter.miner_type}${version ? ` ${version}` : ""}`.trim();
   return minerType === "generic" ? "旧版自定义" : `${minerType || "未知矿工"}${version ? ` ${version}` : ""} · 已移除或不受支持`;
 }
 
 function flightSheetVersionIssue(sheet) {
+  if (sheet?.miner_type === "imported") return importedFlightIssue(sheet);
   const retiredType = [sheet?.miner_type, sheet?.secondary?.miner_type].find((type) => RETIRED_MINER_LABELS[type]);
   if (retiredType) return `${RETIRED_MINER_LABELS[retiredType]} 已退休；历史记录保留，请创建副本并明确选择当前支持的矿工后下发`;
   if (!sheet || sheet.miner_type === "generic") return "";
-  for (const leg of [sheet, sheet.secondary]) {
-    if (leg?.miner_type === "seine" && leg.miner_package_id && !seineFlightPackages(leg.miner_version).some((item) => item.id === leg.miner_package_id)) {
-      return "绑定的 Seine 上传构建已缺失、不可用或与版本不匹配；请明确重新选择矿工包来源，不会自动改用官方包";
-    }
-  }
-  const primaryPinned = sheet.miner_type === "seine" && Boolean(sheet.miner_package_id);
-  if (!minerAdapterDefinition(sheet.miner_type) || (!primaryPinned && !managedMinerDefinition(sheet.miner_type))) {
+  if (!minerAdapterDefinition(sheet.miner_type) || !managedMinerDefinition(sheet.miner_type)) {
     return "该历史飞行表使用已移除或不受支持的矿工，必须改用当前支持的托管矿工后才能下发";
   }
-  if (!primaryPinned && sheet.miner_version && !managedVersionIsAvailable(sheet.miner_type, sheet.miner_version)) {
+  if (sheet.miner_version && !managedVersionIsAvailable(sheet.miner_type, sheet.miner_version)) {
     return `${managedMinerLabel(sheet.miner_type, sheet.miner_version)} 当前在控制端版本目录中不可用`;
   }
   const secondary = sheet.secondary;
-  const secondaryPinned = secondary?.miner_type === "seine" && Boolean(secondary.miner_package_id);
-  if (secondary?.miner_type && secondary.miner_type !== "generic" && (!minerAdapterDefinition(secondary.miner_type) || (!secondaryPinned && !managedMinerDefinition(secondary.miner_type)))) {
+  if (secondary?.miner_type && secondary.miner_type !== "generic" && (!minerAdapterDefinition(secondary.miner_type) || !managedMinerDefinition(secondary.miner_type))) {
     return "该历史飞行表的第二矿工已移除或不受支持，必须改用当前支持的托管矿工后才能下发";
   }
-  if (!secondaryPinned && secondary?.miner_version && !managedVersionIsAvailable(secondary.miner_type || "srbminer", secondary.miner_version)) {
+  if (secondary?.miner_version && !managedVersionIsAvailable(secondary.miner_type || "srbminer", secondary.miner_version)) {
     return `${managedMinerLabel(secondary.miner_type || "srbminer", secondary.miner_version)} 当前在控制端版本目录中不可用`;
   }
   return "";
@@ -5269,8 +5466,9 @@ function renderFlightSheets() {
     const primaryWalletAddress = sheet.wallet_address || "";
     const secondaryWalletName = secondary?.wallet_name || "钱包已移除";
     const secondaryWalletAddress = secondary?.wallet_address || "";
-    const primaryMiner = managedMinerLabel(sheet.miner_type || "generic", sheet.miner_version, sheet.miner_package_id) + (sheet.miner_type === "seine" && sheet.miner_package_id ? " · 上传构建" : "");
-    const secondaryMiner = secondary ? managedMinerLabel(secondary.miner_type || "generic", secondary.miner_version, secondary.miner_package_id) + (secondary.miner_type === "seine" && secondary.miner_package_id ? " · 上传构建" : "") : "";
+    const primaryMiner = sheet.miner_type === "imported" ? importedFlightLabel(sheet)
+      : managedMinerLabel(sheet.miner_type || "generic", sheet.miner_version);
+    const secondaryMiner = secondary ? managedMinerLabel(secondary.miner_type || "generic", secondary.miner_version) : "";
     const versionIssue = flightSheetVersionIssue(sheet);
     const role = (label) => secondary ? `<span class="flight-card-leg-role">${label}</span>` : "";
     return `<tr class="flight-sheet-card ${secondary ? "has-secondary" : "single-miner"}">
@@ -6238,15 +6436,19 @@ function gpuMiningHashrateMarkup(agent, gpu) {
 
 function gpuOcButtonMarkup(agent, gpu, canOperate) {
   const index = gpuMetricIndex(gpu);
+  // Read-only users and cards without an editable OC form keep a history link.
+  const history = () => agent.oc_manager && ocReading(agent, gpu)
+    ? `<button type="button" class="text-button oc-history-link" aria-haspopup="dialog" data-oc-report="${escapeHtml(gpuMetricUuid(gpu))}" data-oc-index="${index}">OC 记录</button>`
+    : "";
   if (!canOperate || index === null || !gpuMetricIsNvidia(gpu) || !gpuMetricUuid(gpu)
-      || !gpuOcCapabilities(gpu).length || gpu.driver_available === false) return "";
+      || !gpuOcCapabilities(gpu).length || gpu.driver_available === false) return history();
   if (agent.flight_gpu_oc_uuids?.includes(gpuMetricUuid(gpu))) {
-    return '<button class="btn btn-secondary btn-small" type="button" disabled title="请在当前飞行表中调整这张卡的参数">飞行表管理 OC</button>';
+    return '<button class="btn btn-secondary btn-small" type="button" disabled title="请在当前飞行表中调整这张卡的参数">飞行表管理 OC</button>' + history();
   }
   const online = agent.status === "online";
   const maintenanceReason = deviceRuntimePreparationReason(agent);
   const supportsSafePerGpuOc = agentVersionAtLeast(agent.agent_version, [0, 6, 16]);
-  return `<button class="btn btn-secondary btn-small" type="button" data-gpu-uuid="${escapeHtml(gpuMetricUuid(gpu))}" data-device-gpu-oc="${index}"${online && supportsSafePerGpuOc && !maintenanceReason ? "" : ` disabled title="${escapeHtml(maintenanceReason || (online ? "逐卡累计 OC 需要 Agent 0.6.16 或更高版本" : "设备离线时不能下发 OC"))}"`}>OC 设置</button>`;
+  return `<button class="btn btn-secondary btn-small" type="button" data-gpu-uuid="${escapeHtml(gpuMetricUuid(gpu))}" data-device-gpu-oc="${index}"${online && supportsSafePerGpuOc && !maintenanceReason ? "" : ` disabled title="${escapeHtml(maintenanceReason || (online ? "逐卡累计 OC 需要 Agent 0.6.16 或更高版本" : "设备离线时不能下发 OC"))}"`}>OC 设置</button>` + (online && supportsSafePerGpuOc && !maintenanceReason ? "" : history());
 }
 
 function gpuMissingDesiredOcMarkup(agent, canOperate) {
@@ -6267,6 +6469,821 @@ function gpuMissingDesiredOcMarkup(agent, canOperate) {
       : "";
     return `<div class="gpu-card"><div class="gpu-card-head"><strong>${escapeHtml(name)}</strong><div class="gpu-card-actions">${action}</div></div><div class="gpu-stats"><span>原 Index ${Number.isInteger(index) ? index : "—"}</span><span>${escapeHtml(summary || "已保存 NVML OC 参数")}</span></div><div class="gpu-hardware"><span title="${escapeHtml(uuid)}">UUID ${escapeHtml(uuid)}</span></div></div>`;
   }).join("")}</section>`;
+}
+
+// A policy is an explicit whole object. A missing policy preserves each GPU's
+// saved options. In particular a batch edit never copies the first card's policy.
+function supportsOcManager(agent) {
+  return Array.isArray(agent?.capabilities) && agent.capabilities.includes("gpu_oc.manager.v1");
+}
+
+function canManageOc(agent) {
+  return supportsOcManager(agent) && ["admin", "operator"].includes(state.user?.role);
+}
+
+function ocPolicySummary(policy) {
+  const tags = [];
+  if (policy?.delay_seconds) tags.push(`正偏移延迟 ${policy.delay_seconds} 秒`);
+  if (policy?.wait_for_load) tags.push("等待负载");
+  if (policy?.recover_power) tags.push("限额失效时尝试恢复一次");
+  if (policy?.fan) {
+    const fan = policy.fan;
+    tags.push(`温控 ${fan.target_c}°C${fan.memory_target_c == null ? "" : ` / 显存 ${fan.memory_target_c}°C`} · 风扇 ${fan.min_percent}–${fan.max_percent}%`);
+  }
+  return tags.join(" · ") || "未启用自动策略";
+}
+
+function ocPolicyField(root, key) {
+  return $(`[data-oc-policy="${key}"]`, root);
+}
+
+function mountOcPolicy(root, policy, {batch = false, fanAvailable = true} = {}) {
+  const delay = policy?.delay_seconds || 0;
+  const fan = policy?.fan;
+  const choice = (key, checked, label, note = "") => `<label class="oc-switch">
+    <input type="checkbox" data-oc-policy="${key}"${checked ? " checked" : ""}>
+    <span>${label}${note ? `<small>${note}</small>` : ""}</span></label>`;
+  const field = (key, label, value, min, max, required = true) => `<label>${label}
+    <input type="number" inputmode="numeric" data-oc-policy="${key}" min="${min}" max="${max}" step="1" value="${escapeHtml(value)}" placeholder="${min}–${max}"${required ? " required" : ""}></label>`;
+  root.innerHTML = `<details${fan || delay || policy?.wait_for_load || policy?.recover_power ? " open" : ""}>
+    <summary>运行策略<small data-oc-policy-caption></small></summary>
+    ${batch ? choice("edit", false, "统一覆盖所选卡的运行策略", "关闭时逐卡保留原有策略。") : ""}
+    <fieldset data-oc-policy-group>
+      ${choice("delay", Boolean(delay), "延迟应用正偏移", "先设置限额和锁频，再应用正核心与正显存偏移。")}
+      <fieldset data-oc-delay-fields>${field("seconds", "延迟秒数", delay || 30, 10, 300)}</fieldset>
+      ${choice("wait", policy?.wait_for_load, "等待负载建立")}
+      ${choice("recover", policy?.recover_power, "尝试恢复功耗上限", "限额丢失且通过安全检查时仅恢复一次，不会重新增加偏移。")}
+      ${choice("auto", Boolean(fan), "自动温控风扇", fanAvailable ? "使用自动温控前请清空固定风扇转速。" : "此卡未确认风扇控制能力。")}
+      <fieldset data-oc-fan-fields class="oc-inputs">
+        ${field("core", "核心目标（°C）", fan?.target_c ?? "", 40, 85)}
+        ${field("memory", "显存目标（°C，选填）", fan?.memory_target_c ?? "", 50, 100, false)}
+        ${field("min", "最低转速（%）", fan?.min_percent ?? "", 30, 100)}
+        ${field("max", "最高转速（%）", fan?.max_percent ?? "", 30, 100)}
+      </fieldset>
+    </fieldset></details>`;
+  const control = (key) => ocPolicyField(root, key);
+  if (!fanAvailable && !fan) control("auto").disabled = true;
+  const toggle = (selector, enabled) => {
+    const fields = $(selector, root);
+    fields.disabled = !enabled;
+    fields.classList.toggle("hidden", !enabled);
+  };
+  const sync = () => {
+    const editing = !batch || control("edit").checked;
+    toggle("[data-oc-policy-group]", editing);
+    toggle("[data-oc-delay-fields]", control("delay").checked);
+    toggle("[data-oc-fan-fields]", control("auto").checked);
+    const count = ["delay", "wait", "recover", "auto"].filter((key) => control(key).checked).length;
+    $("[data-oc-policy-caption]", root).textContent = !editing ? "保留各卡设置" : count ? `已选 ${count} 项` : "全部关闭";
+  };
+  root.onchange = sync;
+  root.querySelector("details").addEventListener("invalid", (event) => { event.currentTarget.open = true; }, true);
+  sync();
+}
+
+function readOcPolicy(root, setting, targets = []) {
+  const control = (key) => ocPolicyField(root, key);
+  if (control("edit")?.checked === false) return undefined;
+  const integer = (key) => {
+    const input = control(key);
+    if (input.validity?.badInput) throw new Error("运行策略需要填写有效整数。");
+    if (!input.required && !input.value.trim()) return null;
+    const value = Number(input.value);
+    if (!Number.isInteger(value) || value < Number(input.min) || value > Number(input.max)) {
+      throw new Error(`运行策略中的数值应为 ${input.min}–${input.max} 范围内的整数。`);
+    }
+    return value;
+  };
+  const policy = {
+    delay_seconds: control("delay").checked ? integer("seconds") : 0,
+    wait_for_load: control("wait").checked,
+    recover_power: control("recover").checked,
+    fan: null,
+  };
+  const effective = targets.length ? targets.map(({saved}) => ({ ...saved, ...setting })) : [setting];
+  if (policy.recover_power && effective.some((row) => !(row.power_limit_w > 0))) {
+    throw new Error("启用限额恢复前，请为每张目标卡设置功耗上限。");
+  }
+  if (control("auto").checked) {
+    if (effective.some((row) => row.fan_percent != null)) {
+      throw new Error("自动温控与固定转速互斥。请清空风扇转速，批量修改时可勾选恢复此项默认。");
+    }
+    const fan = {
+      target_c: integer("core"), memory_target_c: integer("memory"),
+      min_percent: integer("min"), max_percent: integer("max"),
+    };
+    if (fan.min_percent > fan.max_percent) throw new Error("最低转速不能高于最高转速。");
+    if (targets.some(({gpu}) => !gpuOcCapabilities(gpu).includes("fan_percent")
+        || fan.min_percent < (gpuNumberValue(gpu.fan_min_percent) ?? 30)
+        || fan.max_percent > (gpuNumberValue(gpu.fan_max_percent) ?? 100))) {
+      throw new Error("所选显卡不支持此风扇范围，请核对驱动上报的能力。");
+    }
+    policy.fan = fan;
+  }
+  return policy;
+}
+
+function ocPolicyRequest(agent, target, setting, selected, batch = false) {
+  if (!canManageOc(agent)) throw new Error("设备能力或权限已变化，请重新打开设置。");
+  const targets = selected.map(({uuid, index}) => {
+    const gpu = agent.metrics.gpus.find((item) => gpuMetricUuid(item) === uuid && gpuMetricIndex(item) === index);
+    if (!gpu || agent.flight_gpu_oc_uuids?.includes(uuid)) throw new Error("显卡身份或 OC 控制权已变化，请重新选择。");
+    return {gpu, saved: gpuDesiredOcEntry(agent, gpu)?.setting};
+  });
+  const policy = readOcPolicy($(batch ? "#ocBatchPolicy" : "#ocSinglePolicy"), setting, targets);
+  if (policy === undefined && setting.fan_percent != null
+      && targets.some(({gpu}) => gpuDesiredOcEntry(agent, gpu)?.policy?.fan)) {
+    throw new Error("已有显卡正在自动温控，请先关闭温控或统一覆盖运行策略。");
+  }
+  if (!batch && JSON.stringify(target.originalPolicy ?? null) !== JSON.stringify(gpuDesiredOcEntry(agent, targets[0].gpu)?.policy ?? null)) {
+    throw new Error("本卡的运行策略已变化，请关闭后重新载入。");
+  }
+  return policy;
+}
+
+// Only display readings belonging to this device and the same physical card.
+// The API has already checked intent freshness. Recheck sample age here too,
+// since the tab can stay open after its last successful refresh.
+function ocReading(agent, gpu) {
+  const uuid = gpuMetricUuid(gpu), index = gpuMetricIndex(gpu);
+  if (!supportsOcManager(agent) || !gpuMetricIsNvidia(gpu) || !uuid || index == null) return null;
+  const data = agent.oc_manager;
+  const rows = data?.version === 1 && Array.isArray(data.rows)
+    ? data.rows.filter((row) => row?.gpu_uuid === uuid) : [];
+  const row = rows.length === 1 && rows[0].index === index ? rows[0] : null;
+  const saved = gpuDesiredOcEntry(agent, gpu);
+  if (!row && !saved) return null;
+  const age = Date.now() - Date.parse(row?.observed_at);
+  const fresh = row?.stale === false && age >= -5000 && age <= 45000
+    && overviewFreshOnlineAgent(agent) && gpu.driver_available !== false;
+  const statuses = {
+    written: ["已写入", "pending"], waiting: ["等待生效", "pending"],
+    observing: ["验证中", "pending"], verified: ["持续生效", "good"],
+    drift: ["参数偏离", "warn"], reset: ["驱动复位", "warn"],
+    blocked: ["保护中", "warn"], failed: ["应用失败", "warn"],
+    unknown: ["待确认", "unknown"],
+  };
+  const status = !row ? ["已保存", "unknown"] : row.hold ? ["保护中", "warn"] : !fresh ? ["读数已过期", "unknown"]
+    : Object.hasOwn(statuses, row.status) ? statuses[row.status] : statuses.unknown;
+  return {uuid, index, row, fresh, status, desired: fresh ? row.desired || {} : saved?.setting || {},
+    observed: fresh ? row.observed || {} : {}};
+}
+
+function ocSourceText(source) {
+  const labels = {device: "单卡设置", flight: "飞行表模板", algorithm: "条件模板",
+    default: "默认模板", srbminer: "SRBMiner 参数"};
+  return Object.hasOwn(labels, source) ? labels[source] : "来源待确认";
+}
+
+function ocNumber(value, unit, signed = false) {
+  const number = gpuNumberValue(value);
+  if (number == null) return "—";
+  return (signed && number > 0 ? "+" : "") + Number(number.toFixed(2)) + unit;
+}
+
+function ocPowerMarkup(reading) {
+  const {observed, desired} = reading;
+  const fields = [
+    ["目标", desired.power_limit_w], ["驱动上限", observed.power_limit_w],
+    ["执行上限", observed.enforced_power_limit_w], ["实际功耗", observed.power_w],
+  ];
+  return `<span class="oc-power">${fields.map(([label, value], index) => {
+    const over = (index === 1 || index === 2) && desired.power_limit_w > 0
+      && gpuNumberValue(value) > Number(desired.power_limit_w) + 0.01;
+    return `<span><small>${label}</small><b${over ? ' class="oc-limit-over"' : ""}>${ocNumber(value, " W")}</b></span>`;
+  }).join("")}</span>`;
+}
+
+function ocStatusMarkup(reading) {
+  const [label, tone] = reading.status;
+  return `<span class="oc-state oc-state-${tone}">${label}</span>`;
+}
+
+function expireOcReadings(agent) {
+  // A report opened from settings must also age out when a refresh fails.
+  const view = state.ocReport;
+  if (view && view.agentId === agent.id && !currentOcReport(view)?.reading.fresh) renderOcReport();
+}
+
+function ocEventText(code) {
+  const labels = {
+    written: "参数已写入", verified: "通过持续验证",
+    delay_started: "开始等待正偏移", delay_cancelled: "已取消延迟任务", delay_timeout: "等待超时",
+    offset_applied: "正偏移已应用", power_lost: "功耗上限失效", power_restored: "功耗上限已恢复",
+    recovery_failed: "恢复失败", drift: "参数偏离", nvidia_tdr: "NVIDIA 驱动超时复位",
+    unattributed_reset: "检测到复位，暂无法定位显卡", xid_79: "GPU 总线连接中断（Xid 79）",
+    gpu_lost: "无法访问显卡", reset_required: "显卡需要复位", identity_changed: "显卡身份变化",
+    fan_released: "风扇控制已交还驱动", fan_failed: "风扇控制失败", sensor_missing: "缺少传感器读数",
+  };
+  return Object.hasOwn(labels, code) ? labels[code] : String(code || "未知事件");
+}
+
+function ocReportMarkup(reading) {
+  const {desired, observed, row, fresh} = reading;
+  const stable = row?.stable;
+  const events = Array.isArray(row?.events) ? row.events.filter((event) => event?.at && event?.code)
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 16) : [];
+  const measures = [
+    ["核心偏移", "core_clock_offset_mhz", "core_clock_offset_mhz", " MHz", true],
+    ["核心频率", "core_clock_lock_mhz", "graphics_clock_mhz", " MHz"],
+    ["显存偏移", "memory_clock_offset_mhz", "memory_clock_offset_mhz", " MHz", true],
+    ["显存频率", "memory_clock_lock_mhz", "memory_clock_mhz", " MHz"],
+    ["风扇转速", "fan_percent", "fan_percent", "%"],
+  ];
+  const context = [stable?.algorithm, stable?.driver_version ? `驱动 ${stable.driver_version}` : "",
+    stable?.seconds > 0 ? `持续 ${formatUptime(stable.seconds)}` : "",
+    stable?.avg_power_w != null ? `平均功耗 ${ocNumber(stable.avg_power_w, " W")}` : "",
+    stable?.avg_hashrate != null ? `平均算力 ${formatHashrate(stable.avg_hashrate)}` : "",
+  ].filter(Boolean).join(" · ");
+  return `<section class="oc-snapshot">
+    <div class="oc-line">${ocStatusMarkup(reading)}
+      <small>${row ? escapeHtml(ocSourceText(row.source)) + " · " + escapeHtml(formatTime(row.observed_at, false)) : "等待首次回读"}</small></div>
+    ${ocPowerMarkup(reading)}
+    ${row?.hold ? '<p class="oc-warning">已暂停自动应用。请先排查异常，再决定是否重新设置本卡。</p>' : ""}
+    ${fresh && row.pending_fields?.length ? '<p class="oc-note">正偏移正在等待应用，当前读数可能与目标不同。</p>' : ""}
+    ${fresh ? "" : '<p class="oc-note">当前没有可信的新读数。仅显示已保存目标和历史记录。</p>'}
+    <div class="oc-comparison">
+      <span>参数</span><span>目标</span><span>实测</span>
+      ${measures.map(([name, key, observedKey, unit, signed]) =>
+        `<span>${name}</span><b>${ocNumber(desired[key], unit, signed)}</b><b>${ocNumber(observed[observedKey], unit, signed)}</b>`
+      ).join("")}
+    </div>
+    <div class="oc-thermal"><span>核心 ${ocNumber(observed.temperature_c, "°C")}</span>
+      <span>显存 ${ocNumber(observed.memory_temperature_c, "°C")}</span></div>
+    ${fresh && row.policy ? `<p class="oc-note">${escapeHtml(ocPolicySummary(row.policy))}</p>` : ""}
+    <p class="oc-note">实际时钟会随负载、温度与功耗保护变化。缺失的读数以「—」显示。</p>
+  </section>
+  <section><h3>上一次稳定配置</h3>
+    ${stable?.setting ? `<div class="oc-saved"><b>${escapeHtml(gpuOcParameterSummary(stable.setting, true))}</b>
+      <span>${escapeHtml(ocPolicySummary(stable.policy))}</span>
+      <small>${escapeHtml([formatTime(stable.at, false), context].filter(Boolean).join(" · "))}</small></div>`
+      : '<p class="oc-note">尚未记录通过持续验证的配置。</p>'}
+  </section>
+  <section><h3>最近事件</h3>
+    ${events.length ? `<ol class="oc-timeline">${events.map((event) =>
+      `<li><time>${escapeHtml(formatTime(event.at, false))}</time><span>${escapeHtml(ocEventText(event.code))}</span></li>`).join("")}</ol>`
+      : '<p class="oc-note">暂无事件。</p>'}
+  </section>`;
+}
+
+function currentOcReport(view) {
+  if (!view || view !== state.ocReport || view.epoch !== state.authEpoch || state.selectedAgent?.id !== view.agentId) return null;
+  const agent = state.agents.find((item) => item.id === view.agentId);
+  const gpu = agent?.metrics?.gpus?.find((item) =>
+    gpuMetricIndex(item) === view.index && gpuMetricUuid(item) === view.uuid);
+  const reading = gpu && ocReading(agent, gpu);
+  return reading ? {agent, gpu, reading} : null;
+}
+
+function canRestoreOc(current, mode) {
+  if (!current || !["power", "stable"].includes(mode)) return false;
+  const {agent, reading} = current;
+  const {row, fresh, uuid, desired} = reading;
+  if (!fresh || !canManageOc(agent) || deviceRuntimePreparationReason(agent)
+      || agent.flight_gpu_oc_uuids?.includes(uuid) || row.source === "srbminer"
+      || row.hold || !["verified", "drift"].includes(row.status)) return false;
+  return mode === "power" ? row.can_restore_power === true && desired.power_limit_w > 0
+    : row.can_restore_stable === true && !!gpuOcParameterSummary(row.stable?.setting || {});
+}
+
+// A read-only window over the same telemetry already rendered by this drawer.
+// Keep the baseline fixed even if the Agent records a new stable configuration.
+function ocWatchKey({agent, gpu, reading}) {
+  const row = reading.row;
+  return JSON.stringify([agent.id, reading.uuid, reading.index, row?.intent_id, row?.source,
+    gpuOcFields.map((field) => row?.desired?.[field] ?? null), gpu.driver_version, agent.metrics?.boot_time,
+    miningStatusForAgent(agent)?.flight_sheet_id]);
+}
+
+function ocWatchUnavailable(current) {
+  if (!current) return "目标显卡已变化";
+  const {agent, reading} = current;
+  if (agent.status !== "online") return "设备已离线";
+  if (!reading.fresh || !reading.row?.intent_id) return "等待新的显卡读数";
+  if (reading.row.hold || !["verified", "observing", "drift"].includes(reading.row.status)) {
+    return "请在参数已应用且不处于保护状态时开始";
+  }
+  return "";
+}
+
+function ocWatchSample(watch, current, now) {
+  const unavailable = ocWatchUnavailable(current);
+  if (unavailable) return unavailable;
+  if (watch.key !== ocWatchKey(current)) return "显卡、配置或飞行表已变化";
+  const {agent, gpu, reading} = current;
+  const observedAt = Date.parse(reading.row.observed_at);
+  if (observedAt < watch.last) return "采样时间倒退";
+  if (observedAt > watch.started && observedAt > watch.last && observedAt <= watch.until && observedAt <= now) {
+    watch.last = observedAt;
+    watch.count++;
+    if (reading.row.status === "drift") watch.drift++;
+    const watts = gpuNumberValue(reading.observed.power_w);
+    if (watts > 0) {
+      watch.watts += watts;
+      watch.powerCount++;
+    }
+    const {readings} = gpuMiningHashrateSnapshot(agent, gpu);
+    const rate = readings.length === 1 && readings[0];
+    if (rate && rate.observedAt > watch.lastRate && rate.observedAt <= now && rate.observedAt <= watch.until
+        && Math.abs(observedAt - rate.observedAt) <= 10000) {
+      const hps = hashrateToHps(rate.rawRate, rate.rawUnit);
+      if (Number.isFinite(hps) && hps >= 0 && watts > 0) {
+        watch.lastRate = rate.observedAt;
+        watch.rates += hps;
+        watch.rateCount++;
+        watch.pairedWatts += watts;
+      }
+    }
+  }
+  if (now >= watch.until) return watch.count ? "观察结束" : "观察结束，未收到新样本";
+  return "";
+}
+
+function ocWatchSummary(watch) {
+  const cells = (power, rate, efficiency) => `<b>${ocNumber(power, " W")}</b><b>${formatHashrate(rate)}</b>
+    <b>${efficiency == null ? "—" : formatHashrateEfficiency(efficiency)}</b>`;
+  const avg = watch.powerCount ? watch.watts / watch.powerCount : null;
+  const hps = watch.rateCount ? watch.rates / watch.rateCount : null;
+  const stable = watch.stable || {};
+  const limit = Math.max(0, Math.ceil((watch.until - Date.now()) / 1000));
+  const stats = [watch.reason ? "" : `剩余 ${limit} 秒`, `${watch.count} 个样本`,
+    `${watch.rateCount} 组算力与功耗`, `偏离 ${watch.drift} 次`].filter(Boolean);
+  return `<p>${stats.join(" · ")}</p>
+    <div class="oc-comparison"><span>指标</span><span>本次均值</span><span>上次稳定</span>
+      <div><span>功耗</span><span>算力</span><span>能效</span></div>
+      <div>${cells(avg, hps, watch.pairedWatts > 0 ? watch.rates / watch.pairedWatts : null)}</div>
+      <div>${cells(stable.avg_power_w, stable.avg_hashrate,
+        stable.avg_power_w > 0 && stable.avg_hashrate != null ? stable.avg_hashrate / stable.avg_power_w : null)}</div>
+    </div><p class="oc-note">算力与能效仅统计同卡、单算法且时间相近的读数。短时观察无法保证长期稳定。</p>`;
+}
+
+function stopOcWatch(view, reason) {
+  const watch = view?.watch;
+  if (!watch || watch.reason) return;
+  clearInterval(watch.timer);
+  watch.timer = null;
+  watch.reason = reason;
+}
+
+function syncOcWatch(view, current) {
+  const watch = view.watch;
+  if (watch && !watch.reason) {
+    const reason = ocWatchSample(watch, current, Date.now());
+    if (reason) stopOcWatch(view, reason);
+  }
+  const running = !!watch && !watch.reason;
+  const unavailable = ocWatchUnavailable(current);
+  $("#ocWatchDuration").disabled = running;
+  $("#ocWatchToggle").disabled = !running && !!unavailable;
+  $("#ocWatchToggle").textContent = running ? "结束观察" : watch ? "重新观察" : "开始观察";
+  const note = watch?.reason || unavailable;
+  if ($("#ocWatchNote").textContent !== note) $("#ocWatchNote").textContent = note;
+  $("#ocWatchSummary").innerHTML = watch ? ocWatchSummary(watch) : "";
+}
+
+function toggleOcWatch() {
+  const view = state.ocReport, current = currentOcReport(view);
+  if (!current) return;
+  if (view.watch && !view.watch.reason) {
+    stopOcWatch(view, "已手动结束");
+  } else if (!ocWatchUnavailable(current)) {
+    const seconds = Number($("#ocWatchDuration").value);
+    if (![60, 300, 900].includes(seconds)) return;
+    const now = Date.now();
+    view.watch = {
+      key: ocWatchKey(current), stable: current.reading.row.stable, until: now + seconds * 1000,
+      started: now, last: Date.parse(current.reading.row.observed_at), lastRate: now,
+      count: 0, drift: 0, powerCount: 0, watts: 0, rates: 0, pairedWatts: 0, rateCount: 0,
+    };
+    view.watch.timer = setInterval(() => {
+      if (view !== state.ocReport || !$("#ocReportDialog").open || document.hidden) {
+        stopOcWatch(view, "已离开观察页");
+        return;
+      }
+      const live = currentOcReport(view);
+      syncOcWatch(view, live);
+      if (!live?.reading.fresh) renderOcReport();
+    }, 1000);
+  }
+  syncOcWatch(view, current);
+}
+
+function renderOcReport() {
+  const view = state.ocReport;
+  const current = currentOcReport(view);
+  if (!current) {
+    if (view?.watch && !view.watch.reason) {
+      stopOcWatch(view, "目标显卡已变化");
+      toast("目标显卡已变化，已结束计时观察");
+    }
+    $("#ocReportDialog").close();
+    state.ocReport = null;
+    return;
+  }
+  syncOcWatch(view, current);
+  $("#ocReportTitle").textContent = `GPU ${view.index} · ${current.gpu.name || current.agent.name}`;
+  $("#ocReportBody").innerHTML = ocReportMarkup(current.reading);
+  for (const [mode, id] of [["power", "#ocRestorePower"], ["stable", "#ocRestoreStable"]]) {
+    const allowed = canRestoreOc(current, mode);
+    $(id).classList.toggle("hidden", !allowed);
+    $(id).disabled = !allowed || view.pending;
+  }
+}
+
+function openOcReport(uuid, index) {
+  const agent = state.selectedAgent;
+  if (!supportsOcManager(agent)) return;
+  stopOcWatch(state.ocReport, "切换显卡");
+  state.ocReport = {uuid, index, agentId: agent.id, epoch: state.authEpoch, pending: false};
+  $("#ocReportError").textContent = "";
+  renderOcReport();
+  if (state.ocReport) $("#ocReportDialog").showModal();
+}
+
+async function restoreOcReport(mode) {
+  const view = state.ocReport;
+  if (!view || view.pending) return;
+  const current = currentOcReport(view);
+  if (!canRestoreOc(current, mode)) {
+    renderOcReport();
+    $("#ocReportError").textContent = "状态已变化，暂不可恢复。请等待下一次回读。";
+    return;
+  }
+  const {agent, reading} = current;
+  const row = reading.row;
+  const change = mode === "power"
+    ? `仅恢复功耗上限至 ${reading.desired.power_limit_w} W。不会重新应用高偏移。`
+    : `恢复 ${formatTime(row.stable.at, false)} 记录的稳定配置？\n${gpuOcParameterSummary(row.stable.setting, true)}\n${ocPolicySummary(row.stable.policy)}\n\n这会替换本卡的单卡设置和运行策略。`;
+  if (!window.confirm(`${agent.name} · GPU ${view.index}\n${view.uuid}\n\n${change}`)) return;
+  const latest = currentOcReport(view);
+  if (!canRestoreOc(latest, mode) || latest.reading.row.observed_at !== row.observed_at) {
+    $("#ocReportError").textContent = "读数已更新，请重新确认。";
+    return;
+  }
+  view.pending = true;
+  $("#ocReportError").textContent = "";
+  renderOcReport();
+  try {
+    const result = await api(`/api/agents/${encodeURIComponent(agent.id)}/gpu-oc/restore`, {
+      method: "POST", body: {gpu_uuid: view.uuid, index: view.index, mode, observed_at: row.observed_at},
+    });
+    if (state.ocReport !== view) return;
+    stopOcWatch(view, "已请求恢复配置");
+    $("#ocReportDialog").close();
+    // A successful restore supersedes the draft loaded before the report.
+    const target = state.deviceGpuOcTarget;
+    if (target && target.agentId === view.agentId && target.uuid === view.uuid && target.index === view.index
+        && $("#deviceGpuOcDialog").open) $("#deviceGpuOcDialog").close();
+    state.ocReport = null;
+    toast(result.deferred ? "已保存，等待下次应用" : "恢复请求已提交，请留意后续回读");
+    await refreshAll(true);
+  } catch (error) {
+    if (state.ocReport === view) $("#ocReportError").textContent = error.message;
+  } finally {
+    view.pending = false;
+    if (state.ocReport === view) renderOcReport();
+  }
+}
+
+function ocTemplateAgent(view) {
+  if (!view || state.ocTemplates !== view || view.epoch !== state.authEpoch
+      || state.selectedAgent?.id !== view.agentId || !$("#ocManagerDialog").open) return null;
+  const agent = state.agents.find((item) => item.id === view.agentId);
+  return canManageOc(agent) ? agent : null;
+}
+
+function ocBindingRules(agent) {
+  const settings = agent?.oc_manager || {};
+  return {enabled: settings.enabled === true, bindings: {...settings.bindings}};
+}
+
+function ocRuleKey(rules) {
+  return JSON.stringify([rules.enabled, Object.entries(rules.bindings).sort(([a], [b]) => a.localeCompare(b))]);
+}
+
+function renderOcBindings(view) {
+  const sheetId = $("#ocSheetSelect").value;
+  const select = $("#ocBindingSelect");
+  select.innerHTML = '<option value="">按条件自动匹配</option>' + view.templates.map((item) =>
+    `<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)}</option>`).join("");
+  const binding = view.rules.bindings[sheetId];
+  if (binding && !view.templates.some((item) => item.id === binding)) {
+    select.append(new Option("指定模板不可用，请重新选择", binding));
+  }
+  select.value = binding || "";
+  select.disabled = !sheetId;
+  $("#ocPreviewButton").disabled = !sheetId;
+  const count = Object.keys(view.rules.bindings).length;
+  $("#ocBindingHint").textContent = sheetId
+    ? `已指定 ${count} 张飞行表。指定模板仍需满足适用条件。`
+    : "暂无飞行表，可先创建共享模板。";
+  $("#ocPreviewRows").innerHTML = "";
+  $("#ocManagerError").textContent = "";
+}
+
+function renderOcLibrary(view) {
+  const list = $("#ocTemplateList");
+  list.innerHTML = view.templates.map((item) => {
+    const matches = [item.algorithm, item.model, item.brand].filter(Boolean).join(" · ") || "默认模板";
+    return `<article class="oc-library-row">
+      <div><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(matches)}</small></div>
+      <div class="oc-row-actions">
+        <button type="button" class="btn btn-small btn-secondary" data-oc-edit="${escapeHtml(item.id)}">编辑</button>
+        ${state.user?.role === "admin" ? `<button type="button" class="btn btn-small btn-secondary danger-text" data-oc-remove="${escapeHtml(item.id)}">删除</button>` : ""}
+      </div>
+      <p>${escapeHtml(gpuOcParameterSummary(item.setting, true))}</p>
+      <small>${escapeHtml(ocPolicySummary(item.policy))}</small>
+    </article>`;
+  }).join("") || '<p class="oc-empty">暂无共享模板。可按算法、显卡型号或品牌创建。</p>';
+  renderOcBindings(view);
+}
+
+function setOcTemplatePending(view, pending) {
+  view.pending = pending;
+  if (state.ocTemplates !== view) return;
+  $("#ocManagerControls").disabled = $("#ocManagerSave").disabled = pending || !view.ready;
+  $("#ocEditorControls").disabled = $("#ocEditorSave").disabled = pending;
+}
+
+async function loadOcLibrary(view) {
+  const templates = await api("/api/oc-templates");
+  if (!ocTemplateAgent(view)) return;
+  if (!Array.isArray(templates)) throw new Error("模板库响应不完整，请关闭重试。");
+  view.templates = templates;
+  renderOcLibrary(view);
+  view.ready = true;
+}
+
+async function openOcTemplates() {
+  const agent = state.selectedAgent;
+  if (!canManageOc(agent)) return;
+  const rules = ocBindingRules(agent);
+  const view = {agentId: agent.id, epoch: state.authEpoch, rules, original: ocRuleKey(rules),
+    templates: [], ready: false, editor: null, pending: false};
+  state.ocTemplates = view;
+  $("#ocManagerAgent").textContent = agent.name;
+  $("#ocManagerEnabled").checked = rules.enabled;
+  $("#ocManagerError").textContent = "";
+  $("#ocManagerNotice").textContent = "正在读取模板…";
+  $("#ocPreviewRows").innerHTML = $("#ocTemplateList").innerHTML = $("#ocBindingSelect").innerHTML = "";
+  $("#ocBindingHint").textContent = "";
+  const sheets = $("#ocSheetSelect");
+  sheets.innerHTML = state.flightSheets.map((sheet) => `<option value="${escapeHtml(sheet.id)}">${escapeHtml(sheet.name)}${sheet.algorithm ? ` · ${escapeHtml(sheet.algorithm)}` : ""}</option>`).join("")
+    || '<option value="">暂无飞行表</option>';
+  const activeId = miningStatusForAgent(agent)?.flight_sheet_id;
+  if (state.flightSheets.some((sheet) => sheet.id === activeId)) sheets.value = activeId;
+  setOcTemplatePending(view, true);
+  $("#ocManagerDialog").showModal();
+  try {
+    await loadOcLibrary(view);
+  } catch (error) {
+    if (ocTemplateAgent(view)) $("#ocManagerError").textContent = error.message;
+  } finally {
+    if (ocTemplateAgent(view)) {
+      $("#ocManagerNotice").textContent = "";
+      setOcTemplatePending(view, false);
+    }
+  }
+}
+
+function ocPreviewMarkup(rows, agent, active) {
+  const settings = rows.map((row) => {
+    const gpu = agent.metrics?.gpus?.find((item) => gpuMetricIndex(item) === row.index && gpuMetricUuid(item) === row.gpu_uuid);
+    if (!gpu) throw new Error("显卡已变化，请重新预览。");
+    const summary = gpuOcParameterSummary(row.setting || {}, true);
+    return `<article class="oc-preview-row"><b>GPU ${row.index}</b><div>
+      <strong>${escapeHtml([ocSourceText(row.source), row.template_name].filter(Boolean).join(" · "))}</strong>
+      <span>${escapeHtml(summary)}</span><small>${escapeHtml(ocPolicySummary(row.policy))}</small></div></article>`;
+  });
+  return `<p>${active ? "预览" : "试算 · 设备开关未选中"} · 命中 ${settings.length} 张显卡，未下发</p>${settings.join("")}`;
+}
+
+async function previewOcRules() {
+  const view = state.ocTemplates;
+  const agent = ocTemplateAgent(view);
+  if (!agent || view.pending || !view.ready) return;
+  const sheetId = $("#ocSheetSelect").value;
+  if (!sheetId) return;
+  $("#ocManagerError").textContent = "";
+  $("#ocPreviewRows").textContent = "正在核对显卡和飞行表…";
+  setOcTemplatePending(view, true);
+  try {
+    const result = await api(`/api/agents/${encodeURIComponent(agent.id)}/gpu-oc/preview`, {
+      method: "POST", body: {flight_sheet_id: sheetId, enabled: true, bindings: {...view.rules.bindings}},
+    });
+    const latest = ocTemplateAgent(view);
+    if (!latest) return;
+    $("#ocPreviewRows").innerHTML = ocPreviewMarkup(result.rows, latest, view.rules.enabled);
+  } catch (error) {
+    if (ocTemplateAgent(view)) {
+      $("#ocPreviewRows").textContent = "";
+      $("#ocManagerError").textContent = error.message;
+    }
+  } finally {
+    setOcTemplatePending(view, false);
+  }
+}
+
+async function saveOcRules(event) {
+  event.preventDefault();
+  const view = state.ocTemplates;
+  const agent = ocTemplateAgent(view);
+  if (!agent || view.pending || !view.ready) return;
+  const error = $("#ocManagerError");
+  error.textContent = "";
+  if (ocRuleKey(ocBindingRules(agent)) !== view.original) {
+    error.textContent = "设备规则已变化，请关闭后重新载入。";
+    return;
+  }
+  const {enabled, bindings} = view.rules;
+  const summary = Object.entries(bindings).map(([id, templateId]) => {
+    const name = state.flightSheets.find((sheet) => sheet.id === id)?.name || "未找到飞行表";
+    const template = view.templates.find((item) => item.id === templateId);
+    return `${name} → ${template?.name || "未找到模板"}`;
+  });
+  const prompt = [`确认${enabled ? "启用" : "关闭"}“${agent.name}”的统一 OC 管理？`,
+    ...summary, "设备规则在下次下发飞行表时生效。此次不下发任务。"].join("\n");
+  if (!window.confirm(prompt)) return;
+  setOcTemplatePending(view, true);
+  try {
+    await api(`/api/agents/${encodeURIComponent(agent.id)}/gpu-oc/manager`, {
+      method: "PUT", body: {enabled, bindings: {...bindings}},
+    });
+    if (!ocTemplateAgent(view)) return;
+    $("#ocManagerDialog").close();
+    state.ocTemplates = null;
+    toast("已保存设备规则，下次下发飞行表时生效");
+    await refreshAll(true);
+  } catch (requestError) {
+    if (ocTemplateAgent(view)) error.textContent = requestError.message;
+  } finally {
+    setOcTemplatePending(view, false);
+  }
+}
+
+function openOcEditor(item = null) {
+  const view = state.ocTemplates;
+  const agent = ocTemplateAgent(view);
+  if (!agent || view.pending || !view.ready) return;
+  view.editor = {item};
+  const form = $("#ocEditorForm");
+  form.reset();
+  $("#ocEditorTitle").textContent = item ? "编辑模板" : "新建模板";
+  $("#ocEditorError").textContent = "";
+  $("#ocTemplateName").value = item?.name || "";
+  $("#ocAlgorithm").value = item?.algorithm || "";
+  $("#ocModel").value = item?.model || "";
+  $("#ocBrand").value = item?.brand || "";
+  const options = (items) => [...new Set(items.filter(Boolean).filter((value) => value.length <= 64))]
+    .map((value) => `<option value="${escapeHtml(value)}"></option>`).join("");
+  const gpus = (agent.metrics?.gpus || []).filter(gpuMetricIsNvidia);
+  $("#ocAlgorithmList").innerHTML = options(state.flightSheets.flatMap((sheet) => [sheet.algorithm, sheet.secondary?.algorithm]));
+  $("#ocModelList").innerHTML = options(gpus.map((gpu) => gpu.name));
+  $("#ocBrandList").innerHTML = options(gpus.map((gpu) => gpu.board_vendor));
+  // Use the same general input limits as the single-card form. Actual hardware
+  // limits only become available once the rules resolve to particular UUIDs.
+  const fields = [
+    ["power_limit_w", "功耗上限（W）", 0, null, "any"],
+    ["core_clock_offset_mhz", "核心偏移（MHz）", -2000, 2000],
+    ["core_clock_lock_mhz", "核心锁频（MHz）", 100, 5000],
+    ["memory_clock_offset_mhz", "显存偏移（MHz）", -5000, 5000],
+    ["memory_clock_lock_mhz", "显存锁频（MHz）", 100, 20000],
+    ["fan_percent", "固定转速（%）", 30, 100],
+  ];
+  $("#ocTemplateSettings").innerHTML = fields.map(([key, label, min, max, step = 1]) =>
+    `<label>${label}<input type="number" data-oc-setting="${key}" step="${step}" min="${min}"${max ? ` max="${max}"` : ""}
+      value="${escapeHtml(item?.setting?.[key])}" placeholder="选填"></label>`).join("");
+  mountOcPolicy($("#ocTemplatePolicy"), item?.policy);
+  $("#ocEditorDialog").showModal();
+}
+
+function collectOcTemplate() {
+  const name = $("#ocTemplateName").value.trim();
+  if (!name) throw new Error("请输入模板名称。");
+  const setting = {};
+  for (const input of $$("[data-oc-setting]", $("#ocTemplateSettings"))) {
+    if (!input.value.trim()) continue;
+    const field = input.dataset.ocSetting;
+    const value = Number(input.value);
+    if (!gpuOcFields.includes(field) || !input.validity.valid || !gpuOcNumberIsValid(value, field)) {
+      throw new Error("请检查参数范围和功耗上限。");
+    }
+    setting[field] = value;
+  }
+  if (!Object.keys(setting).length) throw new Error("请至少填写一项显卡参数。");
+  return {name, algorithm: $("#ocAlgorithm").value.trim(), model: $("#ocModel").value.trim(),
+    brand: $("#ocBrand").value.trim(), setting, policy: readOcPolicy($("#ocTemplatePolicy"), setting)};
+}
+
+async function changeOcTemplate(remove = null) {
+  if (remove && state.user?.role !== "admin") return;
+  const view = state.ocTemplates;
+  if (!ocTemplateAgent(view) || view.pending || !view.ready) return;
+  const editor = view.editor;
+  if (!remove && (!editor || !$("#ocEditorDialog").open)) return;
+  const target = remove || editor.item;
+  const error = remove ? $("#ocManagerError") : $("#ocEditorError");
+  error.textContent = "";
+  let body;
+  try {
+    if (!remove) body = collectOcTemplate();
+  } catch (validationError) {
+    error.textContent = validationError.message;
+    return;
+  }
+  const prompt = remove ? `确认从共享模板库删除“${remove.name}”？`
+    : `确认${target ? "更新" : "新建"}共享模板“${body.name}”？\n${[body.algorithm, body.model, body.brand].filter(Boolean).join(" · ") || "默认模板，匹配所有未指定的显卡"}\n${gpuOcParameterSummary(body.setting, true)}\n${ocPolicySummary(body.policy)}`;
+  if (!window.confirm(`${prompt}\n\n此操作会影响所有启用模板的设备。已运行的矿工不会立即改变。`)) return;
+  setOcTemplatePending(view, true);
+  let changed = false;
+  try {
+    await api("/api/oc-templates" + (target ? "/" + encodeURIComponent(target.id) : ""), {
+      method: remove ? "DELETE" : target ? "PUT" : "POST", ...(remove ? {} : {body}),
+    });
+    if (!ocTemplateAgent(view)) return;
+    changed = true;
+    if (remove) {
+      for (const [id, value] of Object.entries(view.rules.bindings)) {
+        if (value === remove.id) delete view.rules.bindings[id];
+      }
+    } else if (view.editor === editor) {
+      view.editor = null;
+      $("#ocEditorDialog").close();
+    }
+    view.ready = false;
+    await loadOcLibrary(view);
+    if (ocTemplateAgent(view)) $("#ocManagerNotice").textContent = remove ? "已删除共享模板" : "已保存共享模板";
+  } catch (requestError) {
+    if (!ocTemplateAgent(view)) return;
+    if (changed) $("#ocManagerError").textContent = "模板已变更，重新读取失败。请关闭后重新打开模板库。";
+    else if (remove || view.editor === editor) error.textContent = requestError.message;
+  } finally {
+    setOcTemplatePending(view, false);
+  }
+}
+
+function bindOcManager() {
+  $("#deviceGpuOcReport").addEventListener("click", () => {
+    const target = state.deviceGpuOcTarget;
+    if (!target || target.pending || target.agentId !== state.selectedAgent?.id) return;
+    openOcReport(target.uuid, target.index);
+  });
+  $("#ocWatchToggle").addEventListener("click", toggleOcWatch);
+  const leave = () => {
+    const view = state.ocReport;
+    if (!view?.watch || view.watch.reason) return;
+    stopOcWatch(view, "已离开页面，观察已结束");
+    syncOcWatch(view, currentOcReport(view));
+  };
+  document.addEventListener("visibilitychange", () => { if (document.hidden) leave(); });
+  document.defaultView?.addEventListener("pagehide", leave);
+  $("#ocReportDialog").addEventListener("close", () => {
+    if (!$("#ocReportDialog").open) {
+      stopOcWatch(state.ocReport, "已关闭观察窗口");
+      state.ocReport = null;
+    }
+  });
+  $("#ocRestoreStable").addEventListener("click", () => restoreOcReport("stable"));
+  $("#ocRestorePower").addEventListener("click", () => restoreOcReport("power"));
+  $("#ocManagerDialog").addEventListener("close", () => {
+    if (!$("#ocManagerDialog").open) state.ocTemplates = null;
+  });
+  $("#ocEditorDialog").addEventListener("close", () => {
+    if (!$("#ocEditorDialog").open && state.ocTemplates) state.ocTemplates.editor = null;
+  });
+  $("#ocManagerEnabled").addEventListener("change", (event) => {
+    const view = state.ocTemplates;
+    if (!ocTemplateAgent(view) || view.pending) return;
+    view.rules.enabled = event.target.checked;
+    renderOcBindings(view);
+  });
+  $("#ocSheetSelect").addEventListener("change", () => {
+    if (ocTemplateAgent(state.ocTemplates)) renderOcBindings(state.ocTemplates);
+  });
+  $("#ocBindingSelect").addEventListener("change", (event) => {
+    const view = state.ocTemplates;
+    const sheetId = $("#ocSheetSelect").value;
+    if (!ocTemplateAgent(view) || view.pending || !sheetId) return;
+    if (event.target.value) view.rules.bindings[sheetId] = event.target.value;
+    else delete view.rules.bindings[sheetId];
+    renderOcBindings(view);
+  });
+  $("#ocPreviewButton").addEventListener("click", previewOcRules);
+  $("#ocManagerForm").addEventListener("submit", saveOcRules);
+  $("#ocTemplateAdd").addEventListener("click", () => openOcEditor());
+  $("#ocTemplateList").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-oc-edit], [data-oc-remove]");
+    if (!button || !ocTemplateAgent(state.ocTemplates)) return;
+    const item = state.ocTemplates.templates.find((template) =>
+      template.id === (button.dataset.ocEdit || button.dataset.ocRemove));
+    if (!item) return;
+    if (button.dataset.ocEdit) openOcEditor(item);
+    else changeOcTemplate(item);
+  });
+  $("#ocEditorForm").addEventListener("submit", (event) => {
+    event.preventDefault();
+    changeOcTemplate();
+  });
 }
 
 function gpuMemoryClockHint(gpus) {
@@ -6366,6 +7383,7 @@ function openDeviceGpuOc(index, selectedAgent = null) {
   }
   const desiredEntry = gpuDesiredOcEntry(agent, gpu);
   state.deviceGpuOcTarget = { agentId: agent.id, index, uuid: gpuMetricUuid(gpu), name: gpu.name || `GPU ${index}`, capabilities, hasSaved: Boolean(desiredEntry) };
+  $("#deviceGpuOcReport").classList.toggle("hidden", !ocReading(agent, gpu));
   $("#deviceGpuOcIndex").value = String(index);
   $("#deviceGpuOcTarget").textContent = `GPU ${index} · ${state.deviceGpuOcTarget.name}`;
   $("#deviceGpuOcTitle").textContent = `GPU ${index} OC 设置`;
@@ -6373,6 +7391,13 @@ function openDeviceGpuOc(index, selectedAgent = null) {
   const currentSetting = gpuStandaloneOcSetting(agent, gpu);
   state.deviceGpuOcTarget.initialSetting = { ...(currentSetting || {}) };
   fillDeviceGpuOcControls(form, state.deviceGpuOcTarget, gpu, currentSetting);
+  if (supportsOcManager(agent)) {
+    state.deviceGpuOcTarget.withPolicy = true;
+    state.deviceGpuOcTarget.originalPolicy = desiredEntry?.policy;
+    mountOcPolicy($("#ocSinglePolicy"), desiredEntry?.policy, {fanAvailable: capabilities.includes("fan_percent")});
+  } else {
+    $("#ocSinglePolicy").innerHTML = "";
+  }
   const hasCurrentSetting = Boolean(currentSetting);
   $("#deviceGpuOcCapabilityHint").textContent = desiredEntry
     ? `已载入控制端为该卡保存的参数；停止挖矿只恢复硬件默认值，不会删除这里的配置。清空已填字段会恢复该项默认；原本空白且未填写的字段保持不变，0是数值。`
@@ -6388,6 +7413,7 @@ function setDeviceGpuOcPending(target, pending) {
   target.pending = pending;
   if (state.deviceGpuOcTarget === target) {
     $("#applyDeviceGpuOcButton").disabled = pending;
+    $("#deviceGpuOcReport").disabled = pending;
     $("#deleteDeviceGpuOcButton").disabled = pending;
   } else if (state.deviceGpuOcBatchTarget === target) {
     syncDeviceGpuOcBatchSelection();
@@ -6468,21 +7494,28 @@ async function submitDeviceGpuOc(target, form, error, button) {
     return;
   }
   let setting;
+  let policy;
   try {
     setting = collectDeviceGpuOcSetting(target, form);
     if (setting.memory_clock_lock_mhz != null) validateGpuMemoryClock([currentGpu], setting);
+    if (target.withPolicy && gpuOcFields.some((field) => setting[field] != null)) {
+      policy = ocPolicyRequest(agent, target, setting, [target]);
+    }
   } catch (collectError) {
     error.textContent = collectError.message;
     return;
   }
-  const question = `确认向设备“${agent.name}”的 ${target.name}（GPU ${target.index}）下发以下 NVIDIA NVML 设置？\n\nGPU ${setting.index} · ${gpuOcEditSummary(setting)}\n\n超频可能导致不稳定、过热或硬件损坏；Agent 本地限制仍会再次校验。`;
+  const policyText = policy ? `\n运行策略 · ${ocPolicySummary(policy)}` : "";
+  const question = `确认向设备“${agent.name}”的 ${target.name}（GPU ${target.index}）下发以下 NVIDIA NVML 设置？\n\nGPU ${setting.index} · ${gpuOcEditSummary(setting)}${policyText}\n\n超频可能导致不稳定、过热或硬件损坏。Agent 本地限制仍会再次校验。`;
   if (!window.confirm(question)) return;
   setDeviceGpuOcPending(target, true);
   try {
-    const response = await api(`/api/agents/${encodeURIComponent(agent.id)}/gpu-oc/apply`, {
+    const request = {
       method: "POST",
       body: { vendor: "nvidia", gpu_uuid: target.uuid, setting },
-    });
+    };
+    if (policy !== undefined) request.body.policy = policy;
+    const response = await api(`/api/agents/${encodeURIComponent(agent.id)}/gpu-oc/apply`, request);
     if (state.deviceGpuOcTarget !== target) return;
     $("#deviceGpuOcDialog").close();
     state.deviceGpuOcTarget = null;
@@ -6548,7 +7581,9 @@ function openDeviceGpuOcBatch() {
   }
   const form = $("#deviceGpuOcBatchForm");
   form.reset();
-  state.deviceGpuOcBatchTarget = { agentId: agent.id, gpus };
+  state.deviceGpuOcBatchTarget = { agentId: agent.id, gpus, withPolicy: supportsOcManager(agent) };
+  if (state.deviceGpuOcBatchTarget.withPolicy) mountOcPolicy($("#ocBatchPolicy"), null, {batch: true});
+  else $("#ocBatchPolicy").innerHTML = "";
   $("#deviceGpuOcBatchError").textContent = "";
   $("#deviceGpuOcBatchResults").innerHTML = "";
   $("#deviceGpuOcBatchResults").classList.add("hidden");
@@ -6667,9 +7702,10 @@ async function applyDeviceGpuOcBatch() {
     error.textContent = "至少一张 GPU 的 Index、UUID 或驱动可用状态已变化，请关闭弹窗、刷新设备后重新选择。";
     return;
   }
-  let setting;
+  let setting, policy;
   try {
     setting = collectDeviceGpuOcBatchSetting();
+    if (target.withPolicy) policy = ocPolicyRequest(agent, target, setting, selected, true);
     if (setting.memory_clock_lock_mhz != null) {
       const current = batchDeviceGpuCandidates(agent).filter((gpu) => selected.some((item) => item.uuid === gpu.uuid));
       validateGpuMemoryClock(current, setting);
@@ -6678,12 +7714,13 @@ async function applyDeviceGpuOcBatch() {
     error.textContent = collectError.message;
     return;
   }
-  if (!window.confirm(`确认向设备“${agent.name}”明确选中的 ${selected.length} 张显卡应用同一组参数？\n\n${batchGpuConfirmationLines(selected)}\n\n参数：${gpuOcEditSummary(setting)}\n\n未勾选显卡绝不会改变。`)) return;
+  const policyText = policy ? `\n覆盖所选卡的运行策略 · ${ocPolicySummary(policy)}` : "";
+  if (!window.confirm(`确认向设备“${agent.name}”明确选中的 ${selected.length} 张显卡应用同一组参数？\n\n${batchGpuConfirmationLines(selected)}\n\n${gpuOcEditSummary(setting)}${policyText}\n\n未勾选显卡绝不会改变。`)) return;
   setDeviceGpuOcPending(target, true);
   try {
     const response = await api(`/api/agents/${encodeURIComponent(agent.id)}/gpu-oc/batch-apply`, {
       method: "POST",
-      body: { vendor: "nvidia", gpu_uuids: selected.map((gpu) => gpu.uuid), setting },
+      body: { vendor: "nvidia", gpu_uuids: selected.map((gpu) => gpu.uuid), setting, ...(policy === undefined ? {} : {policy}) },
     });
     if (state.deviceGpuOcBatchTarget !== target) return;
     renderBatchOperationResults(
@@ -7721,6 +8758,16 @@ async function cleanupMiningResidue(event) {
   const resetSrb = $("#miningResidueResetSrb").checked;
   const resetNvml = $("#miningResidueResetNvml").checked;
   const restart = $("#miningResidueRestart").checked;
+  const restartIssue = () => {
+    const device = state.agents.find(row => row.id === repair.agentId);
+    return device ? scriptRestartIssue(device, miningStatusForAgent(device)) : "设备状态已变化";
+  };
+  const blocked = restart && restartIssue();
+  if (blocked) {
+    state.miningResidueRepair.error = blocked + "。请取消清理后的自动重启。";
+    renderMiningResidueRepair();
+    return;
+  }
   if (!targets.length && !resetSrb && !resetNvml) {
     state.miningResidueRepair.error = "请至少选择一个已确认运行位或明确候选进程，或选择一项 OC 硬件复位。";
     renderMiningResidueRepair();
@@ -7777,6 +8824,8 @@ async function cleanupMiningResidue(event) {
       } else {
         state.miningResidueRepair = { ...state.miningResidueRepair, phase: "restarting", error: "" };
         renderMiningResidueRepair();
+        const reason = restartIssue();
+        if (reason) throw new Error("已完成清理，但未重启。" + reason);
         const restartCommand = await api(`/api/agents/${encodeURIComponent(repair.agentId)}/commands`, {
           method: "POST",
           body: { action: "restart_mining", payload: {} },
@@ -8506,18 +9555,37 @@ function deviceDetailGpuRow(agent, gpu, canOperate = ["admin", "operator"].inclu
   </tr>`;
 }
 
+// The controller retains a runtime report only after matching the launched
+// flight's immutable descriptor. Do not infer the route from the edited sheet.
+function runtimeAdapterMarkup(agent, status) {
+  if (!agent.capabilities?.includes("managed_mining.runtime.v1") || !miningProcessIsConfirmed(status, agent)) return "";
+  const roles = status.runtime_adapters;
+  const records = roles?.primary && roles.secondary ? [roles.primary,roles.secondary] : [status.runtime_adapter];
+  const items = [];
+  for (const record of records) {
+    if (record?.version !== 1 || !record.release || !/^[a-f0-9]{64}$/.test(record.digest)) return "";
+    const imported = record.source === "imported" && record.miner_type === "imported";
+    const adapter = imported ? importedByProfile("imported-" + record.adapter_id) : minerAdapterDefinition(record.miner_type);
+    if (!adapter || (imported ? adapter.release !== record.release
+        : record.source !== "builtin" || adapter.adapter_id !== record.adapter_id)) return "";
+    const name = imported ? adapter.name : adapter.display_name;
+    const version = imported ? " · " + escapeHtml(scriptVersionText(record)) : "";
+    items.push(`<strong>${escapeHtml(name)}</strong><small>${escapeHtml(record.release)} · ${imported ? "适配" : "内置"}${version}</small>`);
+  }
+  return items.join("");
+}
+
 function deviceFlightSummaryMarkup(agent, canOperate, preparationReason) {
   const status = miningStatusForAgent(agent);
   const snapshot = deviceTableMiningSnapshot(agent);
-  const sheet = state.flightSheets.find((item) => item.id === status?.flight_sheet_id);
-  const name = status?.flight_sheet_name || sheet?.name || (status?.configured ? "当前飞行表未上报名称" : "尚未配置飞行表");
+  const name = deviceFlightSheetName(status) || (status?.configured ? "当前飞行表未上报名称" : "尚未配置飞行表");
   const coins = [...new Set(snapshot.rows.map((row) => row.coin).filter((coin) => coin && coin !== "—"))];
   const miner = snapshot.rows[0]?.minerIdentity || null;
   const hiveos = miningStatusUsesHiveos(status);
   const environment = hiveos ? "HiveOS 已停止支持"
     : agent.status === "online" ? "设备在线" : "设备离线";
   const environmentReady = !hiveos && agent.status === "online";
-  return `<div class="device-flight-summary"><div><span>当前飞行表</span><strong>${escapeHtml(name)}</strong></div><div><span>币种</span><strong>${escapeHtml(coins.join(" / ") || status?.coin || "—")}</strong></div><div><span>挖矿软件</span><strong>${escapeHtml(miner?.name || status?.miner_name || "—")}</strong><small>${escapeHtml(miner?.version || status?.miner_version || "版本未上报")}${hiveos ? ' <span class="hiveos-badge">HiveOS</span>' : ""}</small></div><div class="device-flight-environment"><span>运行环境</span><strong class="${environmentReady ? "is-ready" : "is-pending"}">${escapeHtml(environment)}</strong></div>${canOperate ? `<button class="text-button" type="button" data-agent-config="flight"${preparationReason ? ` disabled title="${escapeHtml(preparationReason)}"` : ""}>${status?.configured ? "更换飞行表" : "应用飞行表"} →</button>` : ""}</div>`;
+  return `<div class="device-flight-summary"><div><span>当前飞行表</span><strong>${escapeHtml(name)}</strong></div><div><span>币种</span><strong>${escapeHtml(coins.join(" / ") || status?.coin || "—")}</strong></div><div><span>挖矿软件</span>${runtimeAdapterMarkup(agent,status) || `<strong>${escapeHtml(miner?.name || status?.miner_name || "—")}</strong><small>${escapeHtml(miner?.version || status?.miner_version || "版本未上报")}${hiveos ? ' <span class="hiveos-badge">HiveOS</span>' : ""}</small>`}</div><div class="device-flight-environment"><span>运行环境</span><strong class="${environmentReady ? "is-ready" : "is-pending"}">${escapeHtml(environment)}</strong></div>${canOperate ? `<button class="text-button" type="button" data-agent-config="flight"${preparationReason ? ` disabled title="${escapeHtml(preparationReason)}"` : ""}>${status?.configured ? "更换飞行表" : "应用飞行表"} →</button>` : ""}</div>`;
 }
 
 function switchDeviceDetailTab(tab) {
@@ -8596,7 +9664,9 @@ function renderDrawer(agent, preserveInputs = true) {
     ${deviceFlightSummaryMarkup(agent, canOperate, preparationReason)}
     <div class="device-detail-tabs" role="group" aria-label="设备详情分类"><button type="button" data-device-tab="overview">概览</button><button type="button" data-device-tab="gpus">显卡</button><button type="button" data-device-tab="logs">运行日志</button></div>
     ${alerts.length ? `<div class="alert-list">${alerts.map((alert) => `<div class="alert-item">${escapeHtml(alert.message)}</div>`).join("")}</div>` : ""}
-    ${gpus.length ? `<section class="drawer-section device-detail-gpus"><section class="device-hashrate-panel"><h4>24 小时设备算力</h4><div id="deviceHashrateChart" aria-live="polite"><div class="device-hashrate-empty">正在读取此设备的历史…</div></div></section><div class="drawer-section-head"><div><h4>GPU 硬件监控</h4><small>按设备上报显示；NVIDIA 可用参数支持逐卡设置，AMD 显示只读监控</small></div>${deviceGpuDriversMarkup(gpus)}${canOperate ? `<button class="btn btn-secondary btn-small" type="button" data-device-gpu-oc-batch${agent.status === "online" && !preparationReason && agentVersionAtLeast(agent.agent_version, [0, 6, 16]) && batchDeviceGpuCandidates(agent).length ? "" : ` disabled title="${escapeHtml(preparationReason || (agent.status !== "online" ? "设备离线时不能下发 OC" : "需要 Agent 0.6.16+ 且至少上报一张带 UUID 的 NVIDIA GPU"))}"`}>批量 OC</button>` : ""}</div><p class="device-gpu-oc-note device-gpu-oc-common-note">保存、声明和最近成功下发记录均不等同于当前生效参数。</p><div class="table-wrap"><table class="device-table device-gpu-table"><thead><tr><th>显卡型号</th><th>算力</th><th>温度 / 风扇</th><th>负载 / 显存</th><th>频率</th><th>功耗 / PL</th><th>硬件身份</th><th>OC 记录</th><th>状态 / 操作</th></tr></thead><tbody>${gpus.map((gpu) => deviceDetailGpuRow(agent, gpu, canOperate)).join("")}</tbody></table></div></section>` : ""}
+    ${gpus.length ? `<section class="drawer-section device-detail-gpus"><section class="device-hashrate-panel"><h4>24 小时设备算力</h4><div id="deviceHashrateChart" aria-live="polite"><div class="device-hashrate-empty">正在读取此设备的历史…</div></div></section><div class="drawer-section-head"><div><h4>GPU 硬件监控</h4><small>按设备上报显示；NVIDIA 可用参数支持逐卡设置，AMD 显示只读监控</small></div>${deviceGpuDriversMarkup(gpus)}
+      ${canManageOc(agent) && gpus.some(gpuMetricIsNvidia) ? `<button type="button" class="btn btn-secondary btn-small" data-oc-templates aria-haspopup="dialog">OC 模板${agent.oc_manager?.enabled ? " · 已启用" : ""}</button>` : ""}
+      ${canOperate ? `<button class="btn btn-secondary btn-small" type="button" data-device-gpu-oc-batch${agent.status === "online" && !preparationReason && agentVersionAtLeast(agent.agent_version, [0, 6, 16]) && batchDeviceGpuCandidates(agent).length ? "" : ` disabled title="${escapeHtml(preparationReason || (agent.status !== "online" ? "设备离线时不能下发 OC" : "需要 Agent 0.6.16+ 且至少上报一张带 UUID 的 NVIDIA GPU"))}"`}>批量 OC</button>` : ""}</div><p class="device-gpu-oc-note device-gpu-oc-common-note">保存、声明和最近成功下发记录均不等同于当前生效参数。</p><div class="table-wrap"><table class="device-table device-gpu-table"><thead><tr><th>显卡型号</th><th>算力</th><th>温度 / 风扇</th><th>负载 / 显存</th><th>频率</th><th>功耗 / PL</th><th>硬件身份</th><th>OC 记录</th><th>状态 / 操作</th></tr></thead><tbody>${gpus.map((gpu) => deviceDetailGpuRow(agent, gpu, canOperate)).join("")}</tbody></table></div></section>` : ""}
     <section class="drawer-section device-detail-mining"><div class="drawer-section-head"><div><h4>挖矿状态</h4><small>由 Agent 上报，异常时可安全扫描并修复旧进程记录</small></div>${canOperate ? `<div class="miner-log-actions"><button class="btn btn-secondary btn-small" type="button" data-agent-action="collect_diagnostics"${agent.status === "online" ? "" : ' disabled title="设备离线，无法采集诊断信息"'}>采集诊断</button><button class="btn btn-secondary btn-small" type="button" data-mining-residue-repair${residueRepairSupported ? "" : ` disabled title="${escapeHtml(residueRepairReason)}"`}>修复挖矿状态</button></div>` : ""}</div><div id="miningStatusContent">${miningStatusMarkup(agent)}</div></section>
     ${minerLogSectionMarkup(agent)}
     <section class="drawer-section device-detail-resources"><div class="drawer-section-head"><div><h4>${agent.status === "online" ? "实时资源" : "上次上报的资源"}</h4>${canOperate && cacheCleanupReason ? `<small class="miner-cache-unavailable">${escapeHtml(cacheCleanupReason)}</small>` : ""}</div>${canOperate ? `<button class="btn btn-secondary btn-small" type="button" data-miner-cache-cleanup${cacheCleanupReason ? ` disabled title="${escapeHtml(cacheCleanupReason)}"` : ""}>清理旧矿工</button>` : ""}</div><div class="metric-grid">
@@ -8658,6 +9728,11 @@ function renderDrawer(agent, preserveInputs = true) {
   restoreDrawerState(snapshot);
   restoreDeviceActivity(activity);
   state.controllerNodeView?.sync();
+  if (state.ocReport) renderOcReport();
+  if (state.ocTemplates && !ocTemplateAgent(state.ocTemplates)) {
+    $("#ocEditorDialog").close();
+    $("#ocManagerDialog").close();
+  }
 }
 
 function formatUptime(seconds) {
@@ -8893,6 +9968,12 @@ function closeDrawer() {
   if ($("#liveMinerLogDialog")?.open) $("#liveMinerLogDialog").close();
   if ($("#deviceGpuOcDialog")?.open) $("#deviceGpuOcDialog").close();
   if ($("#deviceGpuOcBatchDialog")?.open) $("#deviceGpuOcBatchDialog").close();
+  for (const id of ["#ocReportDialog", "#ocEditorDialog", "#ocManagerDialog"]) {
+    if ($(id)?.open) $(id).close();
+  }
+  stopOcWatch(state.ocReport, "已关闭设备详情");
+  state.ocReport = null;
+  state.ocTemplates = null;
   state.deviceGpuOcTarget = null;
   state.deviceGpuOcBatchTarget = null;
   state.deviceLogRequestId += 1;
@@ -9165,6 +10246,744 @@ async function saveWallet() {
   } finally {
     if (current()) button.disabled = false;
   }
+}
+
+// Imported versions are separate from the built-in catalogue. A flight references
+// only the immutable version ID. Never send a package path, spec or command text.
+// A script may serve several releases and algorithms. Its immutable profile is
+// the saved choice, while one platform is selected later on each device.
+// Public catalog rows contain identity, compatible platforms and option metadata.
+// They are never executable specifications. Download and verification stay server-side.
+function scriptCatalogRows(script, grouped) {
+  if (!/^[a-f0-9]{64}$/.test(script.script_sha256) || !script.key || !script.name) return;
+  const slots = new Map();
+  for (const version of script.versions) {
+    if (!version?.release || !["github","local"].includes(version.origin) || !Array.isArray(version.algorithms)) continue;
+    const github = version.origin === "github";
+    if (github && !["xmrig","srbminer","pearlminer"].includes(script.handler)) continue;
+    for (const row of version.algorithms) {
+      const algo = script.algorithms.find(a => a.name === row?.name);
+      if (!algo || !/^[a-f0-9]{32}$/.test(row.id) || row.miner_profile !== "imported-" + row.id
+          || row.resource !== algo.resource || !Array.isArray(row.coins) || !row.coins.length
+          || !row.coins.every(c=>algo.coins.includes(c)) || !Array.isArray(row.platforms) || !row.platforms.length
+          || typeof row.requires_v2 !== "boolean" || !row.launch?.flags) continue;
+      if (!row.platforms.every(os => ["windows","linux"].includes(os) && script.platforms.includes(os)
+          && row.programs?.[os] && row.programs[os]===script.entrypoints?.[os])) continue;
+      if (script.handler==="generic" ? !["argv","json"].includes(row.launch.format)
+          : row.launch.format!=="preset" || row.launch.preset!==script.handler) continue;
+      const key = version.origin + ":" + version.release + ":" + row.name;
+      if (slots.has(key)) {
+        grouped.set(slots.get(key),null);
+        grouped.set(row.id,null);
+        continue;
+      }
+      slots.set(key,row.id);
+      if (!github) {
+        const existing=grouped.get(row.id);
+        if (!existing || existing.script_key!==script.key || existing.release!==version.release
+            || existing.algorithm!==row.name || !!existing.launch.flags.password!==!!row.launch.flags.password) continue;
+        for (const os of Object.keys(existing.platforms)) {
+          if (!row.platforms.includes(os)) {
+            delete existing.platforms[os];
+            delete existing.programs[os];
+            delete existing.presetPlatforms[os];
+          }
+        }
+        if (!Object.keys(existing.platforms).length) grouped.set(row.id,null);
+        else Object.assign(existing,{origin:"local",label:"测试",requires_v2:row.requires_v2,coins:row.coins,catalogued:true});
+        continue;
+      }
+      if (grouped.has(row.id)) {
+        grouped.set(row.id,null);
+        continue;
+      }
+      const platforms=Object.fromEntries(row.platforms.map(os=>[os,true]));
+      const cached=script.bindings.filter(b=>b.origin==="github" && b.release===version.release && platforms[b.platform]);
+      grouped.set(row.id,{
+        id:row.id,miner_profile:row.miner_profile,script_key:script.key,script_sha256:script.script_sha256,
+        name:script.name,release:version.release,origin:"github",script_version:script.script_version,
+        algorithm:row.name,resource:row.resource,coins:row.coins,order:script.algorithms.indexOf(algo),
+        platforms,presetPlatforms:{...platforms},programs:row.programs,launch:row.launch,requires_v2:true,
+        label:version.label==="官方" && version.prerelease===false ? "官方" : "测试",
+        cached:row.platforms.every(os=>cached.some(b=>b.platform===os)),catalogued:true,
+      });
+    }
+  }
+}
+
+function versionChoice(adapter) {
+  return adapter.origin==="github" ? "github:"+adapter.release : adapter.release;
+}
+
+function scriptReleaseOptions(choices) {
+  const versions = new Map();
+  for (const item of choices) {
+    const value=versionChoice(item);
+    if (!versions.has(value)) versions.set(value,{item,platforms:{}});
+    Object.assign(versions.get(value).platforms,item.platforms);
+  }
+  const sources=[["github","GitHub"],["local","已上传的原包"]];
+  return sources.map(([key,label])=>{
+    const options=[...versions.entries()].filter(([,v])=>(v.item.origin || "local")===key)
+      .map(([value,{item,platforms}])=>`<option value="${escapeHtml(value)}">${escapeHtml(item.release)} · ${item.label==="官方" ? "官方" : "测试"} · ${escapeHtml(importedPlatforms({platforms}))}</option>`);
+    return options.length ? `<optgroup label="${label}">${options.join("")}</optgroup>` : "";
+  }).join("");
+}
+
+function catalogStatus(script) {
+  if (script?.refresh_error) return "GitHub 暂未同步，显示已有目录。";
+  if (script?.refreshing) return "正在同步 GitHub 版本。";
+  if (script?.catalog_source==="fallback") return "显示可用缓存，GitHub 同步后更新。";
+  return "";
+}
+
+function importedMinerVersions() {
+  if (state.minerPackageCatalogStale || state.minerScriptsStale) { state.scriptIndex=null; return []; }
+  const cached=state.scriptIndex;
+  if (cached && cached.packages===state.minerPackages && cached.scripts===state.minerScripts
+      && cached.epoch===state.authEpoch) return cached.rows;
+  const scripts = new Map((state.minerScripts || []).map(s=>[s.key,s]));
+  const grouped = new Map();
+  for (const pkg of state.minerPackages || []) {
+    if (pkg.retired || pkg.storage_missing || pkg.available === false || pkg.source_type !== "uploaded") continue;
+    for (const spec of pkg.script_bindings || []) {
+      const script = scripts.get(spec?.script_key);
+      if (!script || spec.origin==="github" || spec.version !== 2 || spec.name !== script.name || !spec.launch?.flags
+          || spec.release!==pkg.version || !scriptCandidatePlatforms({...pkg,origin:"local",script_bindings:[]},script).includes(spec.platform)
+          || spec.script_version !== script.script_version || spec.script_sha256 !== script.script_sha256
+          || !/^[a-f0-9]{64}$/.test(spec.script_sha256) || !/^[a-f0-9]{64}$/.test(spec.program_sha256)
+          || !["windows","linux"].includes(spec.platform) || !script.platforms.includes(spec.platform)
+          || script.entrypoints?.[spec.platform] !== spec.executable
+          || !/^[a-f0-9]{32}$/.test(spec.id) || spec.miner_profile !== "imported-"+spec.id
+          || !/^[0-9a-f]{64}$/.test(spec.archive_sha256) || spec.archive_sha256 !== pkg.sha256
+          || !script.bindings.some(b=>b.origin!=="github" && b.package_id===pkg.id && b.sha256===pkg.sha256
+              && b.release===spec.release && b.platform===spec.platform)) continue;
+      if (spec.launch.format==="preset") {
+        const flags = spec.launch.flags;
+        if (Object.keys(spec.launch).some(k=>!["format","preset","flags"].includes(k))
+            || (script.handler==="pearlminer" ? Object.keys(flags).length!==0
+              : Object.keys(flags).length!==1 || flags.password!=="--password")) continue;
+      }
+      const algorithm = script.algorithms.find(a=>a.name===spec.algorithm);
+      if (!algorithm || algorithm.resource!==spec.resource || !["gpu","cpu"].includes(spec.resource)
+          || !Array.isArray(spec.coins) || !spec.coins.length || JSON.stringify(algorithm.coins)!==JSON.stringify(spec.coins)
+          || (script.handler==="generic" ? !["argv","json"].includes(spec.launch.format)
+            : spec.launch.format!=="preset" || spec.launch.preset!==script.handler)) continue;
+      const {id,platform} = spec;
+      const group = grouped.get(id);
+      if (!grouped.has(id)) {
+        grouped.set(id,{...spec,origin:"local",label:"测试",platforms:{[platform]:true},programs:{[platform]:spec.executable},
+          presetPlatforms:{[platform]:spec.launch.format==="preset"},order:script.algorithms.indexOf(algorithm)});
+      } else if (group && group.script_key===script.key && group.release===spec.release && group.algorithm===spec.algorithm
+                 && !!group.launch.flags.password===!!spec.launch.flags.password && !group.platforms[platform]) {
+        group.platforms[platform]=true;
+        group.programs[platform]=spec.executable;
+        group.presetPlatforms[platform]=spec.launch.format==="preset";
+      } else grouped.set(id,null);
+    }
+  }
+  const hasCatalog=[...scripts.values()].some(s=>Array.isArray(s.versions));
+  if (hasCatalog) {
+    for (const script of scripts.values()) {
+      if (Array.isArray(script.versions)) scriptCatalogRows(script,grouped);
+    }
+  }
+  const rows=[...grouped.values()].filter(v=>v && (v.catalogued || !Array.isArray(scripts.get(v.script_key)?.versions)))
+    .sort((a,b)=>a.name.localeCompare(b.name,"zh-CN")
+      || Number(b.label==="官方")-Number(a.label==="官方")
+      || Number(b.origin==="github")-Number(a.origin==="github")
+      || b.release.localeCompare(a.release,"en",{numeric:true}) || a.order-b.order);
+  if (hasCatalog) state.scriptIndex={packages:state.minerPackages,scripts:state.minerScripts,epoch:state.authEpoch,
+    rows,byProfile:new Map(rows.map(row=>[row.miner_profile,row]))};
+  else state.scriptIndex=null;
+  return rows;
+}
+
+function importedByProfile(profile) {
+  if (state.minerPackageCatalogStale || state.minerScriptsStale) return null;
+  const rows=importedMinerVersions();
+  return state.scriptIndex?.byProfile.get(profile) || (!state.scriptIndex && rows.find(item=>item.miner_profile===profile)) || null;
+}
+
+function importedPlatforms(adapter) {
+  return [adapter?.platforms?.windows && "Windows", adapter?.platforms?.linux && "Linux"].filter(Boolean).join(" / ") || "平台包缺失";
+}
+
+function presetMatchesPlatform(adapter, platform, options) {
+  if (!adapter?.presetPlatforms?.[platform]) return false;
+  if (adapter.launch.preset !== "pearlminer") return true;
+  const entry = adapter.programs?.[platform];
+  const backend = options.gpu_backend || "auto";
+  const cuda = options.cuda_variant || "auto";
+  const required = entry === "miner" ? "amd" : "nvidia";
+  return (backend === "auto" || backend === required)
+    && (cuda === "auto" || entry === "miner-" + cuda);
+}
+
+function importedDeviceIssue(agent, adapter, options) {
+  if (!adapter) return "适配版本或对应平台包不可用";
+  const caps = Array.isArray(agent?.capabilities) ? agent.capabilities : [];
+  if (adapter.requires_v2 && (!agentVersionAtLeast(agent?.agent_version, [0,9,7])
+      || !caps.includes("managed_mining.flight_scripts.v2"))) return "此版本和算法需 Agent 0.9.7+ 并上报新版适配脚本能力";
+  if (!agentVersionAtLeast(agent?.agent_version, [0,9,6]) || !caps.includes("managed_mining.flight_scripts.v1")
+      || !caps.includes("managed_mining.dual_process.v1")) return "需 Agent 0.9.6+ 并支持适配脚本与托管进程";
+  if (!["linux","windows"].includes(agent.os_family) || !adapter.platforms?.[agent.os_family]) {
+    return "没有对应系统的原生包，仅提供 " + importedPlatforms(adapter);
+  }
+  if (options && Object.keys(options).length && !presetMatchesPlatform(adapter, agent.os_family, options)) {
+    return "此平台绑定的程序与所选参数不匹配";
+  }
+  return "";
+}
+
+function importedAvailability(adapter, options) {
+  const agents = state.agents || [];
+  const count = agents.filter((agent) => !importedDeviceIssue(agent, adapter, options)).length;
+  return agents.length ? `平台及能力匹配 ${count} / ${agents.length} 台` : "暂无设备可核对";
+}
+
+function importedFlightIssue(sheet) {
+  if (sheet.script_retired) return "旧适配已停用";
+  if (state.minerPackageCatalogStale || state.minerScriptsStale) return "软件库读取失败，请刷新重试";
+  const adapter = importedByProfile(sheet.miner_profile);
+  if (!adapter || adapter.release !== sheet.miner_version || adapter.algorithm.toLowerCase() !== String(sheet.algorithm).toLowerCase()
+      || (sheet.script_origin && adapter.origin!==sheet.script_origin)
+      || (sheet.script_key && adapter.script_key!==sheet.script_key)
+      || !adapter.coins.includes(String(sheet.coin || "").toUpperCase())) {
+    return "原脚本、算法、币种或软件包不可用，请核对软件库";
+  }
+  if (sheet.secondary || sheet.gpu_oc || sheet.device_indices?.length || sheet.execution_mode === "wsl") {
+    return "适配脚本仅支持主矿工原生运行，不允许双挖、选卡或矿工 OC";
+  }
+  return "";
+}
+
+function importedFlightLabel(sheet) {
+  const adapter = importedByProfile(sheet.miner_profile);
+  const channel=sheet.script_retired ? "" : (sheet.prerelease || sheet.script_origin==="local" ? "测试" : adapter?.label || sheet.version_label || "");
+  return [adapter?.name || sheet.script_key, sheet.miner_version, channel, sheet.algorithm, sheet.script_retired ? "旧适配已停用" : "适配脚本"].filter(Boolean).join(" · ");
+}
+
+// The rule file only identifies a trusted preset. Job settings stay on the flight.
+function readPresetOptions(elements, kind) {
+  const options = {};
+  const saved = new Set((elements.type.dataset?.storedOptions || "").split(","));
+  const set = (name, value, fallback) => {
+    if (value !== fallback || saved.has(name)) options[name] = value;
+  };
+  for (const input of $$("[data-adapter-option]", adapterOptionContainer("flight"))) {
+    if (input.disabled) continue;
+    const key=input.dataset.adapterOption;
+    if (input.type === "checkbox") set(key, input.checked, false);
+    else if (input.value !== "" && ["cpu_threads_reduce","cpu_threads_intensity"].includes(key)) options[key]=Number(input.value);
+  }
+  if (kind === "xmrig" || (kind==="srbminer" && (elements.type.dataset?.scriptResource==="cpu" || elements.algorithm.value==="randomx"))) {
+    if (elements.cpuThreads.value) options.cpu_threads = Number(elements.cpuThreads.value);
+    if (kind==="xmrig" && elements.cpuHint.value) options.cpu_max_threads_hint = Number(elements.cpuHint.value);
+    set("huge_pages", elements.hugePages.checked, true);
+  }
+  if (kind === "pearlminer") {
+    set("gpu_backend", elements.gpuBackend.value, "auto");
+    set("cuda_variant", elements.cudaVariant.value, "auto");
+  }
+  const text = elements.extraArgs.value.trim();
+  if (text) options.extra_args = text;
+  return options;
+}
+
+function validatePresetOptions(adapter, options) {
+  const args = options.extra_args || "";
+  if (args.length > 4096 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(args)) {
+    throw new Error("额外参数过长或包含控制字符，请检查后重试。");
+  }
+  if (options.cpu_threads_reduce!=null && (options.cpu_threads!=null || !Number.isInteger(options.cpu_threads_reduce) || options.cpu_threads_reduce<0 || options.cpu_threads_reduce>1024)) {
+    throw new Error("减少 CPU 线程数须为 0–1024，且不能同时指定线程数。");
+  }
+  if (options.cpu_threads_intensity!=null && ![1,2,4].includes(options.cpu_threads_intensity)) throw new Error("CPU 线程强度可选 1、2 或 4。");
+  if (adapter.launch.preset==="pearlminer" && adapter.algorithm!=="pearlhash"
+      && /(?:^|\s)["']?--(?:power-save|stratum-dialect|proxy|pearl[^=\s]*)(?:[\s="' ]|$)/i.test(args)) {
+    throw new Error("当前算法不支持 PearlHash 专用参数，请移除后重试。");
+  }
+  if (options.randomx_1gb_pages && adapter.launch.preset==="srbminer" && !["randomx","randomarq"].includes(adapter.algorithm)) {
+    throw new Error("此算法不支持 RandomX 1 GB 大页。");
+  }
+  if ((options.pearl_k1!=null || /(?:^|\s)["']?--pearl-k1(?:[\s="' ]|$)/i.test(args)) && !(adapter.launch.preset==="srbminer" && adapter.algorithm==="pearlhash")) {
+    throw new Error("Pearl K1 仅适用于 SRBMiner 的 PearlHash。");
+  }
+  if (options.pearl_k1 && /(?:^|\s)["']?--pearl-k1(?:[\s="' ]|$)/i.test(args)) {
+    throw new Error("Pearl K1 已勾选，请移除额外参数里的 --pearl-k1。");
+  }
+  if (/[\\/;$`|&<>@!^%]/.test(args) || /(?:^|\s)["']?--?(?:o|u|p|c|a|algo|algorithm|pool|url|wallet|proxy|address|worker|password|keepalive|api(?:-[a-z-]+)?|log-file|config|startup-script|gpu-(?:id|cclock|mclock|fan|plimit|reset-oc)|tls)(?:[\s="']|$)/i.test(args)) {
+    throw new Error("请勿在额外参数中覆盖连接、身份、日志或受管启动设置。");
+  }
+  for (const [key, max] of [["cpu_threads", 1024], ["cpu_max_threads_hint", 100]]) {
+    const value = options[key];
+    if (value != null && (!Number.isInteger(value) || value < 1 || value > max)) {
+      throw new Error(`${key === "cpu_threads" ? "CPU 线程数" : "CPU 使用百分比"}必须是 1–${max} 的整数。`);
+    }
+  }
+  if (!Object.keys(adapter.platforms).some(platform => presetMatchesPlatform(adapter, platform, options))) {
+    throw new Error("当前脚本没有匹配的原生包，请核对 GPU 后端和 CUDA 构建。");
+  }
+}
+
+function syncPresetFields(elements, adapter) {
+  const preset = adapter?.launch.format === "preset" ? adapter.launch.preset : "";
+  const info = $("#flightScriptInfo");
+  if (elements.extraArgs.dataset.placeholder == null) elements.extraArgs.dataset.placeholder = elements.extraArgs.placeholder;
+  elements.extraArgs.placeholder = elements.extraArgs.dataset.placeholder;
+  info.classList.toggle("hidden", !adapter);
+  if (preset) info.dataset.preset = preset;
+  else delete info.dataset.preset;
+  if (adapter) {
+    info.innerHTML = `<strong>${escapeHtml(adapter.name)} ${escapeHtml(adapter.release)}</strong>
+      <span>${escapeHtml(scriptVersionText(adapter))} · ${escapeHtml(adapter.algorithm)}</span>
+      <small>需 Agent ${adapter.requires_v2 ? "0.9.7" : "0.9.6"} 及以上。${preset ? "采用原生单挖，TLS 由矿池协议决定。" : "脚本负责启动和统计，不支持自定义参数。"}</small>`;
+  }
+  const pearl = preset === "pearlminer";
+  const pearlHints = $$("#flightPearlGpuFields .field-hint");
+  pearlHints.forEach((hint, i) => {
+    if (!hint.dataset.initial) hint.dataset.initial = hint.textContent;
+    hint.textContent = !pearl ? hint.dataset.initial : i === 0
+      ? "仅可选择当前绑定的后端，自动沿用各平台的原包。"
+      : "手动选择仅适用于已绑定相应 CUDA 构建的 Linux 设备。";
+  });
+  for (const [select, key] of [[elements.gpuBackend, "gpu_backend"], [elements.cudaVariant, "cuda_variant"]]) {
+    for (const option of select.options) {
+      option.disabled = pearl && !Object.keys(adapter.platforms).some(os =>
+        presetMatchesPlatform(adapter, os, {[key]:option.value}));
+    }
+  }
+  $("#flightPearlGpuFields").classList.toggle("hidden", !pearl);
+  elements.gpuBackend.disabled = !pearl;
+  const amd = pearl && elements.gpuBackend.value === "amd";
+  if (amd) elements.cudaVariant.value = "auto";
+  elements.cudaVariant.disabled = !pearl || amd;
+  $("#flightCudaVariantField").classList.toggle("hidden", amd);
+  if (!adapter) {
+    info.innerHTML="";
+    delete info.dataset.script;
+    return;
+  }
+  info.dataset.script=adapter.script_key;
+  elements.extraArgs.disabled = !preset;
+  $("#flightExtraArgsField").classList.toggle("hidden", !preset);
+  if (preset) {
+    const example = {srbminer:"--hashrate-report-interval 30", xmrig:"--print-time=30", pearlminer:adapter.algorithm==="pearlhash"?"--startup-bench":""}[preset];
+    elements.extraArgs.placeholder = example ? "例如 " + example : "留空使用此算法的默认设置";
+    $("#flightExtraArgsField").querySelectorAll(".field-hint")[1].textContent =
+      "按当前软件校验。连接、身份、配置路径、API 和超频由系统管理，不可在此覆盖。";
+  }
+  syncCpuRandomxFields("flight", preset);
+  if (preset === "srbminer" && adapter.resource==="cpu") {
+    $("#flightCpuRandomxHeading").textContent="CPU / "+adapter.algorithm;
+    $("#flightCpuThreadsHint").textContent = "留空自动分配。手动指定线程时，请清空“减少 CPU 线程数”。";
+    $("#flightCpuRandomxHint").textContent = "使用 SRBMiner 的 CPU 模式。参数仅适用于当前算法。";
+  }
+  if (preset === "xmrig") {
+    $("#flightCpuRandomxHint").textContent = "按当前 XMRig 脚本的线程与内存设置运行";
+    elements.cpuHint.placeholder = "自动";
+  }
+}
+
+function selectScriptProfile(elements, selectedVersion, resetVersion, preserveAlgorithm) {
+  const current = importedByProfile(elements.type.value);
+  if (!current) return null;
+  const candidates = importedMinerVersions().filter(v=>v.script_key===current.script_key);
+  // Restore only within the original source, even if the other channel has the same number.
+  const explicit = selectedVersion && current.origin==="github" && !selectedVersion.startsWith("github:")
+    ? "github:"+selectedVersion : selectedVersion;
+  const key = explicit || (!resetVersion && elements.version.value) || versionChoice(current);
+  const algorithms = candidates.filter(v=>versionChoice(v)===key);
+  const desired = preserveAlgorithm ? elements.algorithm.value : current.algorithm;
+  const match = algorithms.find(v=>v.algorithm===desired);
+  const adapter = match || algorithms[0];
+  if (!adapter || (selectedVersion && adapter.origin!==current.origin)) return null;
+  const missing = Boolean(preserveAlgorithm && desired && !match);
+  const previous = elements.type.dataset;
+  if (!resetVersion && previous.scriptKey===adapter.script_key && previous.scriptSha!==adapter.script_sha256) return null;
+  if (previous.scriptKey===adapter.script_key && previous.currentAlgorithm && previous.currentAlgorithm!==adapter.algorithm) {
+    setManagedExtra("flight",{});
+  }
+  previous.scriptKey=adapter.script_key;
+  previous.scriptSha=adapter.script_sha256;
+  previous.scriptResource=adapter.resource;
+  previous.currentAlgorithm=adapter.algorithm;
+  elements.type.selectedOptions[0].value=adapter.miner_profile;
+  elements.type.value=adapter.miner_profile;
+  previous.currentProfile=adapter.miner_profile;
+  elements.version.innerHTML=scriptReleaseOptions(candidates);
+  if (elements.version.dataset) elements.version.dataset.renderedVersions=elements.version.innerHTML;
+  elements.version.value=key;
+  elements.version.disabled=candidates.every(v=>versionChoice(v)===key);
+  elements.algorithm.innerHTML=(missing ? '<option value="">请重新选择算法</option>' : '') + algorithms.map(a=>
+    `<option value="${escapeHtml(a.algorithm)}">${escapeHtml(a.algorithm)} · ${escapeHtml(a.resource.toUpperCase())}</option>`).join("");
+  elements.algorithm.value=missing ? "" : adapter.algorithm;
+  elements.algorithm.disabled=!missing && algorithms.length<2;
+  elements.algorithm.setCustomValidity?.(missing ? "原算法不支持所选版本，请重新选择。" : "");
+  return adapter;
+}
+
+function syncImportedLeg(elements, selectedVersion, resetVersion, preserveAlgorithm) {
+  const profile=elements.type.value;
+  const imported=profile.startsWith("imported-");
+  const secondary=$("#flightSecondaryEnabled");
+  secondary.disabled=imported;
+  secondary.closest(".flight-editor-add-row")?.classList.toggle("hidden",imported);
+  $("#flightPoolPassword").disabled=false;
+  const hint=$("#flightPackageHint");
+  if (hint.dataset.original==null) hint.dataset.original=hint.textContent;
+  hint.textContent=imported?"设备按系统使用已绑定的原包。":hint.dataset.original;
+  const field=$("#flightAlgorithmField");
+  const algorithmHint=field.querySelector("small");
+  if (algorithmHint.dataset.original==null) algorithmHint.dataset.original=algorithmHint.textContent;
+  if (imported) $("#flightSoftwareGrid").append(field);
+  else {
+    $("#flightAdvanced .inline-grid").prepend(field);
+    algorithmHint.textContent=algorithmHint.dataset.original;
+  }
+  $("#flightSoftwareGrid").classList.toggle("script-choice",imported);
+  if (!imported) {
+    for (const key of ["imported","scriptSha","scriptKey","scriptResource","currentAlgorithm"]) delete elements.type.dataset[key];
+    delete elements.version.dataset.renderedVersions;
+    elements.version.disabled=false;
+    elements.algorithm.setCustomValidity("");
+    syncPresetFields(elements,null);
+    $("#flightSecondaryHint").textContent="可使用受支持矿工的同进程双挖，或启动第二个独立托管矿工进程。";
+    return false;
+  }
+  if (secondary.checked) setSecondaryEnabled(false);
+  elements.type.dataset.imported="true";
+  const oldAlgorithm=elements.type.dataset.currentAlgorithm;
+  const oldCoin=elements.coin.value;
+  const adapter=selectScriptProfile(elements,selectedVersion,resetVersion,preserveAlgorithm);
+  elements.version.dataset.catalogMissing=String(!adapter);
+  if (!adapter) {
+    syncPresetFields(elements,null);
+    elements.version.disabled=elements.algorithm.disabled=true;
+    const waiting=(state.minerScripts || []).find(row=>"imported-empty-"+row.key===profile);
+    elements.version.innerHTML=`<option>${escapeHtml(selectedVersion || "暂无可用版本")}</option>`;
+    elements.algorithm.innerHTML='<option value="">暂无可用算法</option>';
+    elements.algorithm.setCustomValidity("");
+    $("#flightMinerVersionHint").textContent=waiting ? scriptVersionText(waiting) : "适配脚本不可用或已更新，请重新打开。";
+    hint.textContent=waiting ? catalogStatus(waiting) || "请刷新目录或先绑定适用原包。" : "请核对软件库。";
+    elements.wallet.setCustomValidity("请重新核对适配脚本");
+    renderManagedVersionCompatibility("flight");
+    return true;
+  }
+  elements.devices.value="";
+  elements.devices.disabled=true;
+  const coins=adapter.coins;
+  algorithmHint.textContent=elements.algorithm.value?"支持币种 "+coins.join(" / "):"此版本不支持原算法，请重新选择。";
+  const walletCoin=()=>elements.wallet.selectedOptions[0]?.dataset.coin?.toUpperCase();
+  if (!coins.includes(walletCoin()) && !selectedVersion) {
+    const option=[...elements.wallet.options].find(o=>coins.includes(o.dataset.coin?.toUpperCase()));
+    if (option) elements.wallet.value=option.value;
+  }
+  elements.wallet.setCustomValidity(coins.includes(walletCoin()) ? "" : "请选择 "+coins.join(" / ")+" 钱包");
+  syncFlightCoin("#flightWallet","#flightCoin");
+  if (!selectedVersion && oldAlgorithm && oldAlgorithm!==adapter.algorithm
+      && (oldCoin!==elements.coin.value || scriptPoolReason(adapter,$("#flightPool").value))) {
+    $("#flightSavedPool").value="";
+    $("#flightPool").value="";
+    $("#flightPoolPassword").value=adapter.launch.flags.password ? "x" : "";
+    delete $("#flightPoolPassword").dataset.dirty;
+  }
+  syncPresetFields(elements, adapter);
+  syncManagedExecutionMode("flight");
+  syncFlightGpuOcVisibility();
+  $("#flightDeviceIndicesHint").textContent = "适配脚本由矿工选择设备，无法在此指定编号。";
+  $("#flightMinerVersionHint").textContent = adapter ? scriptVersionText(adapter) : "此适配暂不可用";
+  $("#flightExecutionModeHint").textContent = "按目标系统选择 Windows 或 Linux x64 原生软件包。";
+  const password = !!adapter?.launch?.flags?.password;
+  $("#flightPoolPasswordField").classList.toggle("hidden", !password);
+  $("#flightPoolPassword").disabled = !password;
+  if (!password) $("#flightPoolPassword").value = "";
+  $("#flightPoolLabelText").textContent = "矿池地址";
+  const pf=adapter.launch.preset==="pearlminer";
+  $("#flightPool").placeholder = pf && adapter.algorithm==="proxima" ? "pearl://pool.example.test:3333"
+    : pf && adapter.algorithm==="tenrai" ? "stratum+tls://pool.example.test:4444" : "stratum+tcp://pool.example.test:3333";
+  $("#flightPoolHint").textContent=scriptPoolHint(adapter);
+  renderManagedVersionCompatibility("flight");
+  syncManagedProtocolUI("flight");
+  return true;
+}
+
+function scriptPoolReason(adapter, pool) {
+  const scheme = String(pool || "").trim().match(/^([a-z][a-z0-9+.-]*):\/\//i)?.[1]?.toLowerCase();
+  const preset = adapter?.launch?.preset;
+  let allowed=["stratum+tcp","stratum+ssl","stratum","tcp","ssl","pearl"];
+  if (preset==="srbminer") allowed=["stratum+tcp","stratum+ssl","stratum+tls"];
+  if (preset==="xmrig") allowed=["stratum+tcp","stratum+ssl","stratum+tls"];
+  if (preset==="pearlminer") {
+    allowed=({proxima:["pearl"],quantus:["pearl","stratum+tcp","stratum+ssl","stratum+tls"],
+              tenrai:["stratum+tls","stratum+ssl"],pearlhash:["pearl","stratum+tcp","stratum+ssl"]})[adapter.algorithm] || [];
+  }
+  return allowed.includes(scheme) ? "" : "请使用当前算法支持的协议 "+allowed.map(s=>s+"://").join("、");
+}
+
+function scriptPoolHint(adapter) {
+  switch (adapter.launch.preset) {
+    case "pearlminer": {
+      const native="PF 原生地址请填 pearl://pool.example.test:3333，由程序自动协商协议。";
+      if (adapter.algorithm==="proxima") return native+"钱包地址为 0x 加 64 位十六进制字符。";
+      if (adapter.algorithm==="tenrai") return "仅支持 stratum+tls:// 或 stratum+ssl://，请使用加密端口。";
+      if (adapter.algorithm==="quantus") return native+"指定 Stratum 时可用 tcp、ssl 或 tls。";
+      return native+"也支持 stratum+tcp:// 与 stratum+ssl://。";
+    }
+    case "srbminer": return "支持 stratum+tcp://、stratum+ssl:// 和 stratum+tls://，请按矿池提供的协议填写。";
+    case "xmrig": return "支持 stratum+tcp://、stratum+ssl:// 和 stratum+tls://，请填写域名和端口。";
+    default: return adapter.launch.flags.password ? "请确认脚本支持当前协议，密码按启动参数传递。" : "此脚本不传递矿池密码。";
+  }
+}
+
+function buildImportedLeg(elements) {
+  const adapter = importedByProfile(elements.type.value);
+  if (!adapter || versionChoice(adapter) !== elements.version.value || adapter.algorithm !== elements.algorithm.value
+      || adapter.script_sha256 !== elements.type.dataset.scriptSha || elements.version.dataset?.catalogMissing === "true") {
+    throw new Error("适配版本已变化，请关闭后重新核对软件库。");
+  }
+  if ($("#flightSecondaryEnabled").checked || elements.executionMode.value !== "native") {
+    throw new Error("适配脚本仅支持单个原生主矿工。");
+  }
+  const pool = $("#flightPool").value.trim();
+  const poolError=scriptPoolReason(adapter,pool);
+  if (poolError) throw new Error(poolError);
+  const coin=elements.wallet.selectedOptions[0]?.dataset.coin?.toUpperCase() || "";
+  if (!adapter.coins.includes(coin)) throw new Error("请为该算法选择 "+adapter.coins.join(" / ")+" 钱包。");
+  if (adapter.launch.preset==="pearlminer" && adapter.algorithm==="proxima"
+      && !/^0x[0-9a-fA-F]{64}$/.test(state.wallets?.find(w=>w.id===elements.wallet.value)?.address || "")) {
+    throw new Error("Proxima 需要以 0x 开头、后接 64 位十六进制字符的钱包。");
+  }
+  const options = adapter.launch.format === "preset" ? readPresetOptions(elements, adapter.launch.preset) : {};
+  if (adapter.launch.format === "preset") validatePresetOptions(adapter, options);
+  return {
+    miner_type:"imported", miner_version:adapter.release, miner_profile:adapter.miner_profile,
+    ...(adapter.catalogued ? {script_origin:adapter.origin,script_key:adapter.script_key,script_sha256:adapter.script_sha256} : {}),
+    miner_package_id:null, execution_mode:"native", algorithm:adapter.algorithm,
+    coin,
+    wallet_id:elements.wallet.value, pool_url:pool,
+    pool_password:adapter.launch?.flags?.password ? $("#flightPoolPassword").value : "",
+    device_indices:[], extra_config:options,
+  };
+}
+
+function scriptCandidatePlatforms(pkg, script) {
+  if (pkg.source_type !== "uploaded" || pkg.origin==="github" || pkg.retired || pkg.storage_missing || pkg.available === false
+      || !/^[0-9a-f]{64}$/.test(pkg.sha256) || !["zip","tar.gz"].includes(pkg.archive_type)
+      || pkg.script_bindings?.length || !pkg.version) return [];
+  const platform = pkg.archive_type === "zip" ? "windows" : "linux";
+  if (!pkg.managed_miner_type) return !pkg.managed_os_family && !pkg.managed_variant
+      && (!pkg.managed_channel || pkg.managed_channel==="stable") && script.platforms.includes(platform) ? [platform] : [];
+  const os = pkg.managed_os_family;
+  if (!script.platforms.includes(os) || script.handler !== pkg.managed_miner_type
+      || !["test","stable"].includes(pkg.managed_channel)
+      || pkg.archive_type !== (os === "windows" ? "zip" : "tar.gz")) return [];
+  if (script.handler === "pearlminer" && os === "linux") {
+    const entry = script.entrypoints[os];
+    if (pkg.managed_variant !== (entry === "miner" ? "amd" : "nvidia")) return [];
+  } else if (pkg.managed_variant) return [];
+  return [os];
+}
+
+function scriptCurrent(view) {
+  return !!view && state.scriptView === view && state.authEpoch === view.epoch;
+}
+
+function closeScriptDialog() {
+  state.scriptView = null;
+  const dialog = $("#minerScriptDialog");
+  if (dialog?.open) dialog.close();
+  $("#minerScriptForm")?.reset();
+}
+
+function openScriptDialog(key = "") {
+  const isAdmin = state.user?.role === "admin";
+  if (state.scriptView?.pending || (!isAdmin && !key)) return;
+  const script = key && state.minerScripts.find(s => s.key === key);
+  if (key && (!script || state.minerScriptsStale || state.minerPackageCatalogStale)) return toast("请刷新软件库后再试。","error");
+  const dialog = $("#minerScriptDialog");
+  const view = {script,epoch:state.authEpoch,pending:false,candidates:[]};
+  state.scriptView = view;
+  $("#minerScriptForm").reset();
+  $("#scriptDialogTitle").textContent = script ? script.name : "上传适配脚本";
+  $("#scriptDialogKicker").textContent = script ? "适配脚本 · v"+script.script_version : "矿工软件库";
+  $("#minerScriptError").textContent = "";
+  $("#scriptUploadPane").classList.toggle("hidden",!!script);
+  $("#scriptBindPane").classList.toggle("hidden",!script);
+  $("#scriptCandidates").classList.toggle("hidden",!isAdmin);
+  $("#submitMinerScript").classList.toggle("hidden",!isAdmin);
+  $("#submitMinerScript").textContent = script ? "绑定所选原包" : "确认上传";
+  $("#submitMinerScript").disabled = true;
+  $("#removeMinerScript").classList.toggle("hidden",!script || !isAdmin || !!script.bindings.length);
+  $("#cancelMinerScript").textContent = script ? "完成" : "取消";
+  for (const button of $$("#minerScriptForm button, #minerScriptForm input")) {
+    if (button.id !== "submitMinerScript") button.disabled=false;
+  }
+  if (script) {
+    const esc = escapeHtml;
+    const occupied = new Set(state.minerScripts.flatMap(s=>s.bindings.map(b=>b.package_id)));
+    const versions = importedMinerVersions();
+    $("#scriptMetadata").innerHTML = script.platforms.map(os =>
+      `<span>${scriptPlatformLabel(os)} <code>${esc(script.entrypoints[os])}</code></span>`).join("")
+      + `<small>${esc(script.algorithms.map(a=>a.name).join(" · "))}</small>`
+      + (script.versions?.some(v=>v.origin==="github") ? '<small>飞行表可直接选 GitHub 版本，无需提前上传原包。</small>' : "");
+    $("#scriptCurrentPackages").innerHTML = script.bindings.map((b,i) => {
+      const pkg = state.minerPackages.find(p=>p.id===b.package_id);
+      const linked = versions.filter(row=>row.script_key===key && row.release===b.release && row.origin===(b.origin || "local") && row.platforms[b.platform]);
+      const used = state.flightSheets.some(sheet => linked.some(v=>v.miner_profile===sheet.miner_profile));
+      const label = !pkg || pkg.storage_missing || pkg.available===false ? "原包不可用" : used ? "飞行表使用中" : "已绑定";
+      return `<div class="script-bind-row">
+        <div><strong>${scriptPlatformLabel(b.platform)} · ${esc(b.release)} · ${b.origin==="github" && !b.prerelease && b.label==="官方" ? "官方" : "测试"}</strong>
+          <small>${esc(pkg?.original_filename || pkg?.name || label)}</small></div>
+        <span class="script-bind-tag">${label}</span>
+        ${isAdmin ? `<button class="text-button danger-text" type="button" data-unbind="${i}"${used?" disabled":""}>解除</button>` : ""}
+      </div>`;
+    }).join("") || '<p class="field-hint">尚未选择原包。</p>';
+    view.candidates = state.minerPackages.filter(pkg=>!occupied.has(pkg.id)).flatMap(pkg=>{
+      const platforms = scriptCandidatePlatforms(pkg,script).filter(os=>!script.bindings.some(b=>b.origin!=="github" && b.release===pkg.version && b.platform===os));
+      return platforms.length ? [{pkg,platforms}] : [];
+    });
+    $("#scriptCandidateRows").innerHTML = isAdmin ? view.candidates.map(({pkg,platforms},i) =>
+      `<div class="script-bind-row">
+        <label><input type="checkbox" value="${i}"><span><strong>${esc(pkg.name)} · ${esc(pkg.version)}</strong>
+          <small>${esc(pkg.original_filename || pkg.id)} · ${esc(pkg.sha256.slice(0,10))}…</small></span></label>
+        <select aria-label="${esc(pkg.name)} ${esc(pkg.version)} 对应平台"${platforms.length===1 ? " disabled" : ""}>
+          ${platforms.length>1 ? '<option value="">选择平台</option>' : ""}
+          ${platforms.map(os=>`<option value="${os}">${scriptPlatformLabel(os)}</option>`).join("")}
+        </select></div>`).join("") : "";
+    $("#scriptNoCandidate").classList.toggle("hidden",!!view.candidates.length);
+  }
+  dialog.showModal();
+}
+
+function selectedScriptBindings(view) {
+  const rows = $$("#scriptCandidateRows input:checked");
+  if (!rows.length || rows.length>32) throw new Error("每次可选择 1–32 个原包。");
+  const seen = new Set();
+  return rows.map(box=>{
+    const {pkg,platforms} = view.candidates[Number(box.value)];
+    const os = box.closest(".script-bind-row").querySelector("select").value;
+    if (!platforms.includes(os)) throw new Error("请为每个勾选的原包选择平台。");
+    const current = state.minerPackages.find(x=>x.id===pkg.id);
+    if (!current || current.sha256!==pkg.sha256 || current.version!==pkg.version
+        || state.minerScripts.some(s=>s.bindings.some(b=>b.package_id===pkg.id))
+        || !scriptCandidatePlatforms(current,view.script).includes(os)) throw new Error("原包已变化，请关闭后重新核对。");
+    const slot = os+"/"+pkg.version;
+    if (seen.has(slot)) throw new Error("同一版本的同一平台只能选一个原包。");
+    seen.add(slot);
+    return {package_id:pkg.id,platform:os,sha256:pkg.sha256};
+  });
+}
+
+async function submitScriptAction(action,index) {
+  const view=state.scriptView;
+  if (!scriptCurrent(view) || view.pending || state.user?.role!=="admin") return;
+  const script=view.script;
+  const error=$("#minerScriptError");
+  error.textContent="";
+  try {
+    let path="/api/miner-scripts";
+    let options={method:"POST"},prompt,message;
+    if (action==="upload" && !script) {
+      const file=$("#minerScriptFile").files[0];
+      if (!file || !/\.zip$/i.test(file.name) || file.size<1 || file.size>65536) throw new Error("请上传不超过 64 KiB 的 ZIP 脚本包。");
+      options.body=file;
+      options.headers={"Content-Type":"application/octet-stream"};
+      path+="/upload";
+      prompt=`确认上传“${file.name}”？同标识的更高版本将替换该脚本并重新校验关联原包。不会向设备下发任务。`;
+      message="脚本包已核验";
+    } else {
+      const current=state.minerScripts.find(s=>s.key===script?.key);
+      if (state.minerScriptsStale || state.minerPackageCatalogStale || !current || current.script_sha256!==script.script_sha256
+          || JSON.stringify(current.bindings)!==JSON.stringify(script.bindings)) throw new Error("脚本或绑定已变化，请关闭后重新核对。");
+      path+="/"+encodeURIComponent(script.key);
+      if (action==="delete" && !script.bindings.length) {
+        options.method="DELETE";
+        path+="?script_sha256="+encodeURIComponent(script.script_sha256);
+        prompt=`确认删除未绑定的脚本“${script.name}”？已登记的原包不会被删除。`;
+        message="已删除适配脚本";
+      } else {
+        if (!["bind","unbind"].includes(action)) throw new Error("请重新核对操作。");
+        const bindings=action==="bind"?selectedScriptBindings(view):[script.bindings[index]].map(({package_id,platform,sha256,origin})=>({package_id,platform,sha256,...(origin==="github"?{origin}:{})}));
+        path+="/"+action;
+        options.body={script_sha256:script.script_sha256,bindings};
+        prompt=action==="bind"?`确认将 ${bindings.length} 个原包绑定到“${script.name}”？不会下发到设备。`:
+          `确认解除“${script.name}”的 ${scriptPlatformLabel(bindings[0].platform)} ${script.bindings[index].release} 绑定？保留原包。`;
+        message=action==="bind"?"已绑定原包":"已解除绑定，原包已保留";
+      }
+    }
+    if (!window.confirm(prompt) || !scriptCurrent(view) || state.user?.role!=="admin") return;
+    view.pending=true;
+    const enabled=$$("#minerScriptForm button:enabled, #minerScriptForm input:enabled, #minerScriptForm select:enabled");
+    enabled.forEach(el=>{el.disabled=true;});
+    try {
+      const result=await api(path,options);
+      if (!scriptCurrent(view)) return;
+      const confirmed = action==="delete" ? result?.status==="deleted"
+        : !!result?.key && !!result?.script_version && Array.isArray(result.bindings)
+        && (action==="upload" || (result.key===script.key && result.script_sha256===script.script_sha256 &&
+            options.body.bindings.every(b=>result.bindings.some(r=>r.package_id===b.package_id && r.sha256===b.sha256 && r.platform===b.platform)===(action==="bind"))));
+      if (!confirmed) throw new Error("未确认操作结果，请刷新后核对。");
+      closeScriptDialog();
+      state.minerScriptsStale=true;
+      // A refresh that started before the mutation may still hold the old pair
+      // of package and script responses. Replace it with a single fresh read.
+      if (state.refreshing && state.refreshController) {
+        state.refreshId++;
+        state.refreshController.abort();
+        state.refreshing=false;
+        state.refreshController=null;
+      }
+      toast(action==="upload"?message+" · "+result.name+" v"+result.script_version:message);
+      await refreshAll(false);
+    } finally {
+      if (scriptCurrent(view)) {
+        view.pending=false;
+        enabled.forEach(el=>{el.disabled=false;});
+      }
+    }
+  } catch (e) {
+    if (scriptCurrent(view)) error.textContent=e.message || "操作失败，请刷新后核对。";
+  }
+}
+
+function bindScriptLibrary() {
+  $("#uploadMinerScript").addEventListener("click",()=>openScriptDialog());
+  $("#minerScriptList").addEventListener("click",event=>{
+    const key=event.target.closest("[data-manage-script]")?.dataset.manageScript;
+    if (key) openScriptDialog(key);
+  });
+  $("#minerScriptForm").addEventListener("submit",event=>{
+    event.preventDefault();
+    submitScriptAction(state.scriptView?.script?"bind":"upload");
+  });
+  $("#minerScriptDialog").addEventListener("cancel",event=>{
+    event.preventDefault();
+    if (!state.scriptView?.pending) closeScriptDialog();
+  });
+  for (const id of ["closeMinerScript","cancelMinerScript"]) $("#"+id).addEventListener("click",()=>{if(!state.scriptView?.pending)closeScriptDialog();});
+  $("#minerScriptFile").addEventListener("change",event=>{$("#submitMinerScript").disabled=!event.target.files.length;});
+  $("#removeMinerScript").addEventListener("click",()=>submitScriptAction("delete"));
+  $("#scriptCurrentPackages").addEventListener("click",event=>{
+    const button=event.target.closest("button[data-unbind]");
+    if (button && !button.disabled) submitScriptAction("unbind",Number(button.dataset.unbind));
+  });
+  $("#scriptPackageQuery").addEventListener("input",event=>{
+    const query=event.target.value.trim().toLowerCase();
+    let found=false;
+    for (const row of $$("#scriptCandidateRows .script-bind-row")) {
+      row.hidden=!row.querySelector("label").textContent.toLowerCase().includes(query);
+      if (!row.hidden) found=true;
+    }
+    $("#scriptNoCandidate").classList.toggle("hidden",found);
+  });
+  $("#scriptCandidateRows").addEventListener("change",event=>{
+    if (event.target.matches("select")) event.target.closest(".script-bind-row").querySelector("input").checked=!!event.target.value;
+    const count=$$("#scriptCandidateRows input:checked").length;
+    $("#submitMinerScript").disabled=!count;
+    $("#submitMinerScript").textContent=count?"绑定所选原包（"+count+"）":"绑定所选原包";
+  });
 }
 
 function openMinerPackageDialog() {
@@ -9645,7 +11464,6 @@ const legacyMinerAdapterOrder = new Map([
 ]);
 
 const algorithmDisplayNames = Object.freeze({
-  "blocknet-argon2id": "Argon2id (BNT)",
   dynex: "Dynex",
   xelishashv3: "XelisHashV3",
   cryptix_ox8: "Cryptix OX8",
@@ -9741,10 +11559,25 @@ function populateManagedMinerTypeSelect(prefix, selectedType = "") {
     const minerType = String(adapter.miner_type || "").trim().toLowerCase();
     return `<option value="${escapeHtml(minerType)}" data-adapter-id="${escapeHtml(adapter.adapter_id || "")}">${escapeHtml(minerAdapterOptionLabel(adapter))}</option>`;
   }).join("");
-  if (current && !adapters.some((item) => String(item.miner_type).trim().toLowerCase() === current)) {
-    select.insertAdjacentHTML("beforeend", `<option value="${escapeHtml(current)}" data-history-adapter="true">${escapeHtml(RETIRED_MINER_LABELS[current] || current)} · 已退休 / 历史适配器</option>`);
+  const imports = prefix === "flight" && state.minerScripts?.length ? importedMinerVersions() : [];
+  const pending = prefix==="flight" && !state.minerScriptsStale ? (state.minerScripts || []).filter(s=>!imports.some(v=>v.script_key===s.key)) : [];
+  let restored = "";
+  if (imports.length || pending.length) {
+    const byScript = new Map();
+    for (const item of imports) {
+      if (!byScript.has(item.script_key) || item.miner_profile===current) byScript.set(item.script_key,item);
+    }
+    const waiting=pending.map(script=>`<option value="imported-empty-${escapeHtml(script.key)}">脚本 · ${escapeHtml(script.name)}（暂无版本）</option>`);
+    if (current.startsWith("imported-empty-")) restored=byScript.get(current.slice("imported-empty-".length))?.miner_profile || "";
+    select.insertAdjacentHTML("beforeend", `<optgroup label="适配脚本">${[...byScript.values()].map((item) =>
+      `<option value="${escapeHtml(item.miner_profile)}">脚本 · ${escapeHtml(item.name)}</option>`).join("")}${waiting.join("")}</optgroup>`);
   }
-  const preferred = current
+  if (current && !restored && !pending.some(s=>"imported-empty-"+s.key===current)
+      && !imports.some((item) => item.miner_profile === current)
+      && !adapters.some((item) => String(item.miner_type).trim().toLowerCase() === current)) {
+    select.insertAdjacentHTML("beforeend", `<option value="${escapeHtml(current)}" data-history-adapter="true">${current.startsWith("imported-") ? "旧适配已停用" : escapeHtml(RETIRED_MINER_LABELS[current] || current)+" · 已退休 / 历史适配器"}</option>`);
+  }
+  const preferred = restored || current
     || (prefix === "flightSecondary" && minerAdapterDefinition("pearlminer") ? "pearlminer" : "")
     || (minerAdapterDefinition("xmrig") ? "xmrig" : "")
     || String(adapters[0]?.miner_type || "");
@@ -9827,6 +11660,7 @@ function managedLegProtocolReason(prefix, { requirePin = true } = {}) {
   const url = $(`#${prefix}Pool`)?.value.trim() || "";
   const scheme = url.match(/^([a-z][a-z0-9+.-]*):\/\//i)?.[1]?.toLowerCase();
   if (!scheme) return "";
+  if (type.startsWith("imported-")) return scriptPoolReason(importedByProfile(type),url);
   if (adapter?.pool_schemes?.length && !adapter.pool_schemes.includes(scheme)) return "当前矿工不支持此矿池协议";
   const rule = adapter?.protocol_requirements?.[scheme];
   if (!rule) return "";
@@ -9905,7 +11739,6 @@ const cpuRandomxAdapterOptions = new Set([
 ]);
 
 const adapterOptionPresentations = Object.freeze({
-  cpu_profile: ["CPU 性能策略", "balanced 为平衡，throughput 为吞吐优先，efficiency 为节能优先；线程留空时由矿工按所选策略与 CPU、内存自动选择。"],
   randomx_1gb_pages: ["启用 RandomX 1GB Pages", "默认关闭；仅在受支持的 Linux 原生、CPU、内存与权限环境中生效，Agent 不会代替系统配置大页。"],
   pause_on_battery: ["使用电池时暂停（XMRig）", "笔记本切换到电池供电时暂停 CPU 挖矿。"],
   cpu_threads_reduce: ["减少 CPU 线程数（SRBMiner）", "在自动线程数基础上减少指定数量；与显式 CPU 线程数不要同时填写。"],
@@ -9968,25 +11801,32 @@ function preserveRenderedAdapterOptionValues(prefix) {
   container.dataset.optionValues = JSON.stringify(values);
 }
 
-function renderAdapterOptionControls(prefix) {
+function renderAdapterOptionControls(prefix, preset = "") {
   const container = adapterOptionContainer(prefix);
   if (!container) return;
   preserveRenderedAdapterOptionValues(prefix);
-  const usesCpuRandomx = managedLegUsesCpuRandomX(prefix);
-  const adapter = minerAdapterDefinition(managedLegElements(prefix).type.value);
+  const srbCpu = preset === "srbminer" && managedLegElements(prefix).type.dataset?.scriptResource === "cpu";
+  const usesCpuRandomx = preset ? preset === "xmrig" || srbCpu : managedLegUsesCpuRandomX(prefix);
+  const adapter = minerAdapterDefinition(preset || managedLegElements(prefix).type.value);
+  const whitelist = preset === "xmrig" ? ["keepalive","randomx_1gb_pages","pause_on_battery"]
+    : srbCpu ? ["keepalive","extended_log","cpu_threads_reduce","cpu_threads_intensity",
+        ...(["randomx","randomarq"].includes(managedLegElements(prefix).algorithm.value) ? ["randomx_1gb_pages"] : [])]
+    : preset === "srbminer" ? ["keepalive","extended_log"] : [];
   const options = Array.isArray(adapter?.options)
     ? adapter.options.filter((option) => (
       option && typeof option === "object"
       && (option.scope || "job") === "job"
+      && (!preset || whitelist.includes(option.name))
       && !specializedAdapterOptions.has(String(option.name || ""))
       && (usesCpuRandomx || !cpuRandomxAdapterOptions.has(String(option.name || "")))
     ))
     : [];
+  if (preset === "srbminer" && !srbCpu && managedLegElements(prefix).algorithm.value === "pearlhash") options.unshift({name:"pearl_k1",type:"boolean",label:"Pearl K1",description:"启用 --pearl-k1，已在额外参数中填写时请勿重复勾选。"});
   options.sort((left, right) => Number(cpuRandomxAdapterOptions.has(String(right.name || ""))) - Number(cpuRandomxAdapterOptions.has(String(left.name || ""))));
   let cpuHeadingRendered = false;
   container.innerHTML = options.map((option) => {
     const name = String(option.name || "");
-    const value = adapterSchemaOptionValue(prefix, name, adapterOptionDefault(option));
+    const value = adapterSchemaOptionValue(prefix, name, preset ? false : adapterOptionDefault(option));
     const presentation = adapterOptionPresentations[name];
     const label = String(presentation?.[0] || option.label || name);
     const description = String(presentation?.[1] || option.description || "由矿工适配器定义");
@@ -10090,11 +11930,11 @@ function managedLegUsesCpuRandomX(prefix) {
   return managedLegElements(prefix).type.value === "xmrig" || managedLegResource(prefix) === "cpu";
 }
 
-function syncCpuRandomxFields(prefix) {
+function syncCpuRandomxFields(prefix, preset = "") {
   const elements = managedLegElements(prefix);
-  const minerType = elements.type.value;
+  const minerType = preset || elements.type.value;
   const adapterOptions = minerAdapterOptionNames(minerType);
-  const usesCpuRandomx = managedLegUsesCpuRandomX(prefix);
+  const usesCpuRandomx = preset ? preset === "xmrig" || (preset === "srbminer" && elements.type.dataset?.scriptResource === "cpu") : managedLegUsesCpuRandomX(prefix);
   const suffix = prefix === "flight" ? "" : "Secondary";
   $(`#flight${suffix}CpuRandomxSection`)?.classList.toggle("hidden", !usesCpuRandomx);
   $(`#flight${suffix}CpuHintField`)?.classList.toggle("hidden", !usesCpuRandomx || !adapterOptions.has("cpu_max_threads_hint"));
@@ -10106,7 +11946,7 @@ function syncCpuRandomxFields(prefix) {
   const threadSpec = minerAdapterOptionSpec(minerType, "cpu_threads");
   const schemaMaximum = Number.isInteger(threadSpec?.maximum) && threadSpec.maximum >= 1 ? threadSpec.maximum : null;
   const maximum = minerType === "xmrig" ? Math.min(schemaMaximum ?? 256, 256) : schemaMaximum;
-  elements.cpuThreads.max = maximum === null ? "" : String(maximum);
+  elements.cpuThreads.max = preset === "xmrig" ? "1024" : maximum === null ? "" : String(maximum);
   const legacyCpu = minerType === "xmrig" || minerType === "srbminer";
   const heading = $(`#flight${suffix}CpuRandomxHeading`);
   const hint = $(`#flight${suffix}CpuRandomxHint`);
@@ -10118,9 +11958,10 @@ function syncCpuRandomxFields(prefix) {
   if (threadsHint) threadsHint.textContent = legacyCpu
     ? (prefix === "flight" ? "留空为自动；XMRig 界面上限 256，SRBMiner 上限 1024，通常不要超过逻辑核心数。" : "留空为自动；XMRig 界面上限 256，SRBMiner 上限 1024。")
     : (String(threadSpec?.description || "").trim() || "留空由矿工自动选择线程数；按实际 CPU 和内存资源设置。");
+  if (preset === "xmrig" && threadsHint) threadsHint.textContent = "留空自动选择，手动范围 1–1024，建议不超过逻辑核心数。";
   if (!usesCpuRandomx || !adapterOptions.has("cpu_threads")) elements.cpuThreads.value = "";
   if (!usesCpuRandomx || !adapterOptions.has("cpu_max_threads_hint")) elements.cpuHint.value = "100";
-  renderAdapterOptionControls(prefix);
+  renderAdapterOptionControls(prefix, preset);
   return usesCpuRandomx;
 }
 
@@ -10285,86 +12126,60 @@ function syncManagedExtraArgsHint(prefix) {
   hint.textContent = `非空额外参数需要目标设备运行 Agent 0.8.31 或更新版本，并已上报能力 managed_mining.extra_args.v1。${modeHint}`;
 }
 
-function seineFlightPackages(version) {
-  return (Array.isArray(state.minerPackages) ? state.minerPackages : []).filter((item) => (
-    item && item.managed_miner_type === "seine" && String(item.version || "") === String(version || "")
-    && item.managed_channel === "test" && item.source_type === "uploaded" && item.available === true
-    && ["linux", "windows"].includes(item.managed_os_family) && (item.managed_variant == null || item.managed_variant === "")
-    && typeof item.id === "string" && Boolean(item.id) && /^[a-f0-9]{64}$/i.test(item.sha256 || "")
-  ));
-}
-
-function seineFlightPackageLabel(minerPackage) {
-  const platform = {linux: "Linux", windows: "Windows"}[minerPackage.managed_os_family] || "平台未声明";
-  return `上传构建（非官方） · ${platform} · ${minerPackage.name || minerPackage.id} ${minerPackage.version || ""} · SHA256 ${String(minerPackage.sha256 || "").slice(0, 12)}`;
-}
-
-function populateSeineFlightPackageSelect(prefix, selectedId) {
-  const select = $(`#${prefix}NativePackageId`);
-  const field = $(`#${prefix}NativePackageField`);
-  if (!select || !field) return;
-  const elements = managedLegElements(prefix);
-  const minerType = elements.type.value;
-  const version = elements.version.value;
-  const sameIdentity = select.dataset.minerType === minerType && select.dataset.minerVersion === version;
-  const selected = minerType === "seine" ? String(selectedId !== undefined ? (selectedId || "") : (sameIdentity ? select.value : "")) : "";
-  const packages = minerType === "seine" ? seineFlightPackages(version) : [];
-  const missing = Boolean(selected && !packages.some((item) => item.id === selected));
-  const automaticLabel = packages.length
-    ? "按目标平台自动选择（优先上传构建组）"
-    : "自动选择官方包";
-  select.innerHTML = `<option value="">${automaticLabel}</option>` + packages.map((item) => (
-    `<option value="${escapeHtml(item.id)}">${escapeHtml(seineFlightPackageLabel(item))}</option>`
-  )).join("") + (missing ? `<option value="${escapeHtml(selected)}">绑定上传构建不可用 · ${escapeHtml(selected)}</option>` : "");
-  select.value = selected;
-  select.dataset.minerType = minerType;
-  select.dataset.minerVersion = version;
-  select.dataset.packageMissing = String(missing);
-  select.disabled = minerType !== "seine" || Boolean(state.flightHistoricalReadOnly);
-  field.classList.toggle("hidden", minerType !== "seine");
-  const hint = $(`#${prefix}NativePackageHint`);
-  if (hint) {
-    const automatic = packages.length
-      ? "留空时按目标设备系统选择该版本已上传且通过 SHA256 校验的构建；缺少对应平台时不会自动改用官方包。"
-      : "";
-    const compatibility = minerType === "seine" && ["0.2.15", "0.2.44", "0.2.45"].includes(version)
-      ? `${version} 官方 Linux 包需要更高 GLIBC；Ubuntu 22.04（GLIBC 2.35）请仅选择已验证的同版本兼容构建。上传构建为非官方包，按平台和 SHA256 区分。`
-      : "";
-    hint.textContent = automatic || compatibility
-      || "上传构建为非官方包，按名称、平台和 SHA256 固定选择；留空使用官方包。";
-    if (automatic && compatibility) hint.textContent = `${automatic}${compatibility}`;
-  }
-}
-
 function renderManagedVersionCompatibility(prefix) {
   const elements = managedLegElements(prefix);
   const output = $(`#${prefix}MinerVersionCompatibility`);
   if (!output) return;
-  const packageId = elements.type.value === "seine" ? $(`#${prefix}NativePackageId`)?.value : "";
-  if (packageId) {
-    const minerPackage = (state.minerPackages || []).find((item) => item.id === packageId);
-    const available = seineFlightPackages(elements.version.value).some((item) => item.id === packageId);
-    output.classList.toggle("warning", !available);
-    const details = minerPackage
-      ? `<span>${escapeHtml(seineFlightPackageLabel(minerPackage))}</span><span>SHA256 <code>${escapeHtml(minerPackage.sha256 || "未知")}</code></span>`
-      : `<span>包 ID：${escapeHtml(packageId)}</span>`;
-    output.innerHTML = `<strong>${available ? "固定上传构建（非官方）" : "绑定上传构建不可用"}</strong>${details}<span>${available ? "仅使用所选软件包；不自动替换为同版本官方包。" : "请明确选择有效上传包，或选择自动官方包以清除绑定；不会静默退回官方包。"}</span>`;
+  const badge=$("#"+prefix+"VersionChannel");
+  const mark = label => {
+    if (!badge) return;
+    badge.textContent=label;
+    badge.hidden=!label;
+    badge.dataset.channel=label==="官方"?"official":"test";
+  };
+  output.classList.toggle("script-compat",prefix === "flight" && elements.type.value.startsWith("imported-"));
+  if (prefix === "flight" && elements.type.value.startsWith("imported-")) {
+    const adapter = importedByProfile(elements.type.value);
+    const preset = adapter?.launch.format === "preset";
+    const stale = adapter && elements.type.dataset.scriptSha!==adapter.script_sha256;
+    mark(!stale && adapter ? adapter.label : "");
+    const hint=$("#flightPackageHint");
+    if (adapter && hint && !stale) {
+      const script=state.minerScripts?.find(row=>row.key===adapter.script_key);
+      const source=adapter.origin==="github" ? (adapter.cached ? "GitHub · 原包已缓存" : "GitHub · 保存时下载并校验原包") : "已上传的原包";
+      hint.textContent=[source,catalogStatus(script)].filter(Boolean).join(" · ");
+    }
+    if (stale) {
+      output.classList.add("warning");
+      output.textContent = "适配脚本已更新，请重新打开飞行表核对参数。";
+      return;
+    }
+    const options = preset ? readPresetOptions(elements, adapter.launch.preset) : {};
+    const custom = Object.keys(options).length > 0;
+    const compatible = custom ? Object.keys(adapter.platforms).filter(os => presetMatchesPlatform(adapter, os, options)) : [];
+    const platforms = custom ? compatible.map(os => os === "windows" ? "Windows" : "Linux").join(" / ") : importedPlatforms(adapter);
+    if (adapter && !elements.algorithm.value) {
+      output.classList.add("warning");
+      output.textContent="当前版本不支持原算法，请重新选择后核对钱包与矿池。";
+      return;
+    }
+    output.classList.toggle("warning", !adapter || !platforms);
+    output.innerHTML = adapter ? `<strong>${escapeHtml(platforms || "无匹配平台")}</strong>
+      <span>原生单挖 · Agent ${adapter.requires_v2 ? "0.9.7" : "0.9.6"}+ · 需适配脚本能力</span>
+      <span>${escapeHtml(importedAvailability(adapter, options))}</span>`
+      : "<strong>当前没有可用的适配版本。请刷新 GitHub 目录，或在软件库中核对原包绑定。</strong>";
     return;
   }
   const entry = managedVersionEntry(elements.type.value, elements.version.value);
+  mark(managedChannel(entry));
   if (!entry) {
     output.classList.add("warning");
     output.innerHTML = `<strong>版本 ${escapeHtml(elements.version.value || "未知")} 当前在控制端版本目录中不可用</strong><span>编辑时可原样保留；重新下载或下发前请改选当前可用版本。</span>`;
     return;
   }
-  const versionAvailable = managedVersionIsAvailable(elements.type.value, elements.version.value);
-  const genericTestGroup = ["windows", "linux", "linux-nvidia", "linux-amd"]
+  const testGroup = ["windows", "linux", "linux-nvidia", "linux-amd"]
     .some((platform) => String(managedVersionAsset(entry, platform)?.package_id || "").startsWith("test-"));
-  const seineUploads = elements.type.value === "seine"
-    ? Object.fromEntries(seineFlightPackages(elements.version.value).map((item) => [item.managed_os_family, item]))
-    : {};
-  const testGroup = genericTestGroup || Boolean(Object.keys(seineUploads).length);
-  output.classList.toggle("warning", elements.type.value === "seine" && !versionAvailable);
+  output.classList.remove("warning");
   const usesWsl = elements.executionMode?.value === "wsl";
   const platforms = usesWsl
     ? [[elements.type.value === "pearlminer" ? "linux-nvidia" : "linux", "WSL · Linux NVIDIA"]]
@@ -10376,24 +12191,16 @@ function renderManagedVersionCompatibility(prefix) {
       ? (managedVersionAsset(entry, "linux-nvidia") || managedVersionAsset(entry, "linux"))
       : managedVersionAsset(entry, platform);
     const filename = managedAssetFilename(asset);
-    const uploadedPackage = seineUploads[platform] || null;
-    const genericUploadedBuild = elements.type.value !== "seine"
-      && String(asset?.package_id || "").startsWith("test-");
-    const assetAvailable = Boolean(asset) && asset.available !== false;
-    const uploadedBuild = Boolean(uploadedPackage) || (genericUploadedBuild && assetAvailable);
-    const available = uploadedBuild || (!testGroup && assetAvailable);
-    const description = uploadedBuild
-      ? uploadedPackage
-        ? `${uploadedPackage.name || uploadedPackage.id} · 上传构建（非官方）`
-        : `${filename || "上传构建"} · 上传构建（非官方）`
-      : elements.type.value === "seine" && Object.keys(seineUploads).length
-        ? "缺少此平台上传构建；不会自动改用官方包"
-        : available ? (filename || "可用，文件名由控制端管理") : "此版本无对应安装包";
+    const uploadedBuild = String(asset?.package_id || "").startsWith("test-");
+    const available = !!asset && asset.available !== false && (uploadedBuild || !testGroup);
+    const description = !available ? "此版本无对应安装包"
+      : uploadedBuild ? `${filename || "上传构建"} · 上传构建（非官方）`
+      : filename || "可用，文件名由控制端管理";
     return `<span class="platform-asset ${available ? "available" : "unavailable"}"><strong>${label}</strong><code>${escapeHtml(description)}</code></span>`;
   }).join("");
   output.innerHTML = (testGroup
     ? "<strong>同一上传构建版本按目标设备系统分发软件包；缺少对应平台时明确失败，不会自动改用官方包。WSL 使用 Linux 包。</strong>"
-    : elements.type.value === "seine" && !versionAvailable ? "<strong>当前平台没有可用软件包；请选择当前可用版本或上传对应平台构建。</strong>" : "") + platformMarkup;
+    : "") + platformMarkup;
 }
 
 function pearlMinerPoolUrlSupported(value) {
@@ -10403,6 +12210,10 @@ function pearlMinerPoolUrlSupported(value) {
 function syncManagedLeg(prefix, { preserveAlgorithm = false, selectedVersion = "", resetVersion = false } = {}) {
   const elements = managedLegElements(prefix);
   const minerType = elements.type.value;
+  if (prefix === "flight" && elements.type.dataset) elements.type.dataset.currentProfile = minerType;
+  if (prefix === "flight" && (minerType.startsWith("imported-") || elements.type.dataset?.imported)) {
+    if (syncImportedLeg(elements, selectedVersion, resetVersion, preserveAlgorithm)) return;
+  }
   const isXmrig = minerType === "xmrig";
   const isPearl = minerType === "pearlminer";
   const hasAdapter = Boolean(minerAdapterDefinition(minerType));
@@ -10415,7 +12226,6 @@ function syncManagedLeg(prefix, { preserveAlgorithm = false, selectedVersion = "
     resetVersion = false;
   }
   populateManagedVersionSelect(prefix, selectedVersion, resetVersion);
-  populateSeineFlightPackageSelect(prefix);
   const requiredCoin = isXmrig ? "XMR" : (isPearl ? "PEARL" : "");
   const requiredCoins = requiredCoin ? [requiredCoin] : [];
   if (requiredCoins.length && !requiredCoins.includes(elements.wallet.selectedOptions[0]?.dataset.coin?.toUpperCase())) {
@@ -10450,17 +12260,14 @@ function syncManagedLeg(prefix, { preserveAlgorithm = false, selectedVersion = "
 
   if (prefix === "flight") {
     const definition = managedMinerDefinition(minerType);
-    const latestPreview = isPearl
-      ? managedMinerVersions(definition).find(managedVersionIsPreview)
-      : null;
     $("#flightMinerVersionHint").textContent = definition
-      ? (isPearl
-        ? `${definition.name} 默认稳定版 ${definition.latest_version || definition.version || "未知"}${latestPreview ? `；最新测试版 ${latestPreview.version}` : ""}；测试版需显式选择。`
-        : `${definition.name} 最新版 ${definition.latest_version || definition.version || "未知"}；共 ${managedMinerVersions(definition).length} 个可用版本，可任意选择。`)
+      ? `${definition.name} · ${managedMinerVersions(definition).length} 个版本`
       : "控制端暂未同步到可用版本。";
+    $("#flightPackageHint").textContent = definition
+      ? "GitHub 正式发布标为官方，预发布和上传包标为测试。"
+      : "版本目录暂不可用。";
     $("#flightPearlGpuFields").classList.toggle("hidden", !isPearl);
-    $("#flightPoolPasswordField").classList.toggle("hidden", isPearl || minerType === "seine");
-    if (minerType === "seine") $("#flightPoolPassword").value = "";
+    $("#flightPoolPasswordField").classList.toggle("hidden", isPearl);
     $("#flightPoolLabelText").textContent = isPearl
       ? "Pearl Proxy / Stratum TCP/SSL 地址"
       : "Stratum 矿池地址";
@@ -10468,15 +12275,10 @@ function syncManagedLeg(prefix, { preserveAlgorithm = false, selectedVersion = "
     const tcpOnlyPool = Array.isArray(poolSchemes) && poolSchemes.length > 0 && poolSchemes.every((scheme) => scheme === "stratum+tcp");
     $("#flightPool").placeholder = tcpOnlyPool ? "stratum+tcp://pool.example.com:3333" : "stratum+ssl://pool.example.com:443";
     $("#flightPoolHint").innerHTML = isPearl
-      ? '<code>pearl://</code> 使用 Pearl Proxy；也可直接填写 <code>stratum+tcp://host:port</code> 或 <code>stratum+ssl://host:port</code>。官方 Proxy：<code>pearl://global.pearlfortune.org:443</code>、<code>pearl://jp.pearlfortune.org:443</code>；地址必须包含协议和端口。'
+      ? '<code>pearl://</code> 使用 Pearl Proxy；也可直接填写 <code>stratum+tcp://host:port</code> 或 <code>stratum+ssl://host:port</code>。请按矿池说明填写自己的地址，包含协议和端口。'
       : tcpOnlyPool
         ? '当前矿工仅支持 Stratum TCP；请填写 <code>stratum+tcp://host:port</code>，地址必须包含协议和端口。'
         : '必须包含协议和端口；使用 <code>stratum+ssl://</code> 或 <code>stratum+tls://</code> 时自动启用 TLS。';
-    if (isPearl && !$("#flightPool").value.trim()) {
-      $("#flightPool").value = "pearl://global.pearlfortune.org:443";
-    } else if (!isPearl && !preserveAlgorithm && $("#flightPool").value.trim() === "pearl://global.pearlfortune.org:443") {
-      $("#flightPool").value = "";
-    }
     if (elements.gpuBackend) {
       const isAmd = isPearl && elements.gpuBackend.value === "amd";
       $("#flightCudaVariantField").classList.toggle("hidden", isAmd);
@@ -10486,8 +12288,7 @@ function syncManagedLeg(prefix, { preserveAlgorithm = false, selectedVersion = "
     }
   } else {
     $("#flightSecondaryPearlGpuFields").classList.toggle("hidden", !isPearl);
-    $("#flightSecondaryPoolPasswordField").classList.toggle("hidden", isPearl || minerType === "seine");
-    if (minerType === "seine") $("#flightSecondaryPoolPassword").value = "";
+    $("#flightSecondaryPoolPasswordField").classList.toggle("hidden", isPearl);
     $("#flightSecondaryPoolLabelText").textContent = isPearl
       ? "Pearl Proxy / Stratum TCP/SSL 地址"
       : "Stratum 矿池地址";
@@ -10495,15 +12296,10 @@ function syncManagedLeg(prefix, { preserveAlgorithm = false, selectedVersion = "
     const tcpOnlyPool = Array.isArray(poolSchemes) && poolSchemes.length > 0 && poolSchemes.every((scheme) => scheme === "stratum+tcp");
     $("#flightSecondaryPool").placeholder = isPearl ? "stratum+ssl://pool.example.com:443" : tcpOnlyPool ? "stratum+tcp://secondary-pool.example.com:3333" : "stratum+ssl://secondary-pool.example.com:443";
     $("#flightSecondaryPoolHint").innerHTML = isPearl
-      ? '<code>pearl://</code> 使用 Pearl Proxy；也可直接填写 <code>stratum+tcp://host:port</code> 或 <code>stratum+ssl://host:port</code>。官方 Proxy：<code>pearl://global.pearlfortune.org:443</code>、<code>pearl://jp.pearlfortune.org:443</code>；地址必须包含协议和端口。'
+      ? '<code>pearl://</code> 使用 Pearl Proxy；也可直接填写 <code>stratum+tcp://host:port</code> 或 <code>stratum+ssl://host:port</code>。请按矿池说明填写自己的地址，包含协议和端口。'
       : tcpOnlyPool
         ? '当前矿工仅支持 Stratum TCP；请填写 <code>stratum+tcp://host:port</code>，地址必须包含协议和端口；独立矿工可使用与主矿工不同的矿池。'
         : '必须包含协议和端口；独立矿工可使用与主矿工不同的矿池。';
-    if (isPearl && !$("#flightSecondaryPool").value.trim()) {
-      $("#flightSecondaryPool").value = "pearl://global.pearlfortune.org:443";
-    } else if (!isPearl && !preserveAlgorithm && $("#flightSecondaryPool").value.trim() === "pearl://global.pearlfortune.org:443") {
-      $("#flightSecondaryPool").value = "";
-    }
     const isAmd = isPearl && elements.gpuBackend.value === "amd";
     $("#flightSecondaryCudaVariantField").classList.toggle("hidden", isAmd);
     elements.cudaVariant.disabled = !isPearl || isAmd;
@@ -10517,13 +12313,15 @@ function syncManagedLeg(prefix, { preserveAlgorithm = false, selectedVersion = "
 
 function setManagedExtra(prefix, extra = {}) {
   const elements = managedLegElements(prefix);
+  if (elements.type.dataset) elements.type.dataset.storedOptions = Object.keys(extra).join(",");
   if (elements.extraArgs) elements.extraArgs.value = typeof extra.extra_args === "string" ? extra.extra_args : "";
   // Controls are generated per adapter.  Remove controls from the previously
   // rendered adapter before seeding values, otherwise their live DOM values
   // can overwrite the flight sheet that is being opened next.
   resetAdapterSchemaOptionValues(prefix, extra);
   elements.cpuThreads.value = Number.isInteger(extra.cpu_threads) ? String(extra.cpu_threads) : "";
-  elements.cpuHint.value = Number.isInteger(extra.cpu_max_threads_hint) ? String(extra.cpu_max_threads_hint) : "100";
+  elements.cpuHint.value = Number.isInteger(extra.cpu_max_threads_hint) ? String(extra.cpu_max_threads_hint)
+    : elements.type.value.startsWith("imported-") ? "" : "100";
   elements.hugePages.checked = extra.huge_pages !== false;
   if (elements.gpuBackend) elements.gpuBackend.value = ["auto", "nvidia", "amd"].includes(extra.gpu_backend) ? extra.gpu_backend : "auto";
   if (elements.cudaVariant) elements.cudaVariant.value = ["auto", "cuda12", "cuda13"].includes(extra.cuda_variant) ? extra.cuda_variant : "auto";
@@ -10630,6 +12428,7 @@ function setFlightAlgorithmValue(selector, algorithm) {
 
 function flightSheetMigrationReason(sheet) {
   if (!sheet) return "";
+  if (sheet.miner_type === "imported") return importedFlightIssue(sheet);
   if (sheet.miner_type === "generic") return "旧版 generic / profile 飞行表";
   const unsupported = [sheet.miner_type, sheet.secondary?.miner_type].find(
     (minerType) => minerType && minerType !== "generic" && !minerAdapterDefinition(minerType),
@@ -10676,6 +12475,7 @@ function openFlightDialog(sheetId = null) {
   closeFlightMinerConfig({ restoreFocus: false });
   resetResourceEditor($("#createFlightButton"));
   $("#flightForm").reset();
+  for (const key of ["scriptKey","scriptSha","scriptResource","currentAlgorithm"]) delete $("#flightMinerType").dataset[key];
   $("#flightError").textContent = "";
   const sheet = sheetId ? state.flightSheets.find((item) => item.id === sheetId) : null;
   state.editingFlightSheetId = sheet?.id || null;
@@ -10717,7 +12517,7 @@ function openFlightDialog(sheetId = null) {
   });
 
   if (sheet) {
-    const primaryType = sheet.miner_type || "generic";
+    const primaryType = sheet.miner_type === "imported" ? sheet.miner_profile || "imported-missing" : sheet.miner_type || "generic";
     populateManagedMinerTypeSelect("flight", primaryType);
     $("#flightName").value = sheet.name || "";
     $("#flightMinerType").value = primaryType;
@@ -10764,10 +12564,6 @@ function openFlightDialog(sheetId = null) {
     });
   } else {
     syncManagedLeg("flightSecondary", { resetVersion: true });
-  }
-  for (const [prefix, leg] of [["flight", sheet], ["flightSecondary", sheet?.secondary]]) {
-    populateSeineFlightPackageSelect(prefix, leg?.miner_type === "seine" ? leg.miner_package_id || "" : "");
-    if (leg?.miner_type === "seine") renderManagedVersionCompatibility(prefix);
   }
   const migrationReason = flightSheetMigrationReason(sheet);
   if (sheet && migrationReason) {
@@ -10863,18 +12659,16 @@ function editingFlightVersionIsUnchanged(prefix, minerType, minerVersion) {
 function buildManagedLeg(prefix, label) {
   const elements = managedLegElements(prefix);
   const minerType = elements.type.value;
+  if (prefix === "flight" && minerType.startsWith("imported-")) return buildImportedLeg(elements);
   if (!minerAdapterDefinition(minerType)) throw new Error(`${label}矿工 ${RETIRED_MINER_LABELS[minerType] || minerType || "未知"} 已退休或不受支持；请明确选择当前支持的矿工。`);
   const adapterOptions = minerAdapterOptionNames(minerType);
   const usesCpuRandomx = managedLegUsesCpuRandomX(prefix);
   const minerVersion = elements.version.value;
-  const packageId = minerType === "seine" ? String($(`#${prefix}NativePackageId`)?.value || "") : "";
-  const pinnedPackage = packageId ? seineFlightPackages(minerVersion).find((item) => item.id === packageId) : null;
   const poolUrl = $(`#${prefix}Pool`).value.trim();
   const coin = elements.wallet.selectedOptions[0]?.dataset.coin?.toUpperCase() || "";
   const executionMode = elements.executionMode?.value === "wsl" ? "wsl" : "native";
   if (!minerVersion) throw new Error(`${label}没有可用的矿工版本。`);
-  if (packageId && !pinnedPackage) throw new Error(`${label}绑定的上传构建不可用或与当前类型/版本不匹配；请明确选择矿工包来源，不会自动改用官方包。`);
-  if (!pinnedPackage && !managedVersionIsAvailable(minerType, minerVersion) && !editingFlightVersionIsUnchanged(prefix, minerType, minerVersion)) {
+  if (!managedVersionIsAvailable(minerType, minerVersion) && !editingFlightVersionIsUnchanged(prefix, minerType, minerVersion)) {
     throw new Error(`${label}矿工版本 ${minerVersion} 当前不可下载或未在控制端缓存；请选择当前可用版本。`);
   }
   if (minerType === "xmrig" && coin !== "XMR") throw new Error(`${label}使用 XMRig 时必须选择 XMR 钱包。`);
@@ -10933,12 +12727,12 @@ function buildManagedLeg(prefix, label) {
     wallet_id: elements.wallet.value,
     pool_url: poolUrl,
     miner_profile: "default",
-    miner_package_id: packageId || null,
+    miner_package_id: null,
     algorithm,
     // The form is initialized to "x", but an operator may deliberately clear
     // it for a pool that requires an empty password.  Do not turn that valid
     // explicit value back into the default during serialization.
-    pool_password: minerType === "seine" ? "" : $(`#${prefix}PoolPassword`).value,
+    pool_password: $(`#${prefix}PoolPassword`).value,
     device_indices: minerAdapterHasCapability(minerType, "device_selection") ? parseDeviceIndices(`#${prefix}DeviceIndices`, `${label} GPU 索引`) : [],
     extra_config: extraConfig,
   };
@@ -10976,8 +12770,10 @@ async function saveFlightSheet() {
   const editing = state.editingFlightSheetId;
   const migrating = Boolean(!editing && state.flightMigrationSourceId);
   try {
+    if (primary.script_origin==="github") button.textContent="正在核对 GitHub 原包…";
     const result = await api(editing ? `/api/flight-sheets/${encodeURIComponent(editing)}` : "/api/flight-sheets", {
       method: editing ? "PUT" : "POST",
+      ...(primary.script_origin==="github" ? {timeoutMs:300000} : {}),
       body: {
         name: $("#flightName").value.trim(),
         ...primary,
@@ -11101,6 +12897,8 @@ async function createUser() {
 }
 
 function bindEvents() {
+  bindScriptLibrary();
+  bindOcManager();
   $("#logoutButton").addEventListener("click", () => logout());
   $("#fleetNodeVisibility").addEventListener("click", () => {
     if (state.page !== "devices" || !state.user) return;
@@ -11113,6 +12911,15 @@ function bindEvents() {
     if (event.target.id === "agentDisplayName") event.target.dataset.dirty = "true";
   });
   $("#drawerContent").addEventListener("click", (event) => {
+    if (event.target.closest("[data-oc-templates]")) {
+      openOcTemplates();
+      return;
+    }
+    const report = event.target.closest("[data-oc-report]");
+    if (report) {
+      openOcReport(report.dataset.ocReport, Number(report.dataset.ocIndex));
+      return;
+    }
     if (event.target.closest("[data-controller-node-open]")) {
       openControllerNodeDialog();
       return;
@@ -11236,6 +13043,8 @@ function bindEvents() {
   });
   $("#migrateFlightButton").addEventListener("click", beginFlightMigrationCopy);
   $("#flightDialog").addEventListener("close", () => {
+    // A queued close from the last save must not turn a reopened edit into a new sheet.
+    if ($("#flightDialog").open) return;
     closeFlightMinerConfig({ restoreFocus: false });
     state.editingFlightSheetId = null;
     state.flightMigrationSourceId = null;
@@ -11274,18 +13083,33 @@ function bindEvents() {
   });
   $("#addFlightButton").addEventListener("click", openFlightDialog);
   $("#flightMinerType").addEventListener("change", (event) => {
-    resetAdapterSchemaOptionValues("flight");
+    const select = event.currentTarget;
+    const previous = select.dataset.currentProfile || "";
+    const presetFor = profile => profile.startsWith("imported-") ? importedByProfile(profile)?.launch.preset : profile;
+    const kind = presetFor(select.value);
+    if (previous.startsWith("imported-") || select.value.startsWith("imported-")) {
+      const fields = managedLegElements("flight");
+      const carried = kind && kind === presetFor(previous) ? readPresetOptions(fields, kind) : {};
+      if (["srbminer","xmrig"].includes(kind) && kind === presetFor(previous) && !select.value.startsWith("imported-") && !("keepalive" in carried)) carried.keepalive = false;
+      if (!select.value.startsWith("imported-") && carried.pearl_k1) {
+        carried.extra_args = [carried.extra_args, "--pearl-k1"].filter(Boolean).join(" ");
+        delete carried.pearl_k1;
+      }
+      setManagedExtra("flight", carried);
+      if ($("#flightPoolPassword").disabled && kind !== "pearlminer") $("#flightPoolPassword").value = "x";
+    } else {
+      resetAdapterSchemaOptionValues("flight");
+    }
     const pool = $("#flightPool");
-    if (event.currentTarget.value === "pearlminer") {
-      if (!pearlMinerPoolUrlSupported(pool.value)) pool.value = "pearl://global.pearlfortune.org:443";
-    } else if (pool.value.trim().startsWith("pearl://")) {
+    if (kind === "pearlminer" && !select.value.startsWith("imported-")) {
+      if (!pearlMinerPoolUrlSupported(pool.value)) pool.value = "";
+    } else if (kind !== "pearlminer" && pool.value.trim().startsWith("pearl://")) {
       pool.value = "";
     }
     syncManagedLeg("flight", { resetVersion: true });
     if ($("#flightSecondaryEnabled").checked) syncSecondaryMode({ preserveAlgorithm: true });
   });
   for (const prefix of ["flight", "flightSecondary"]) {
-    $(`#${prefix}NativePackageId`).addEventListener("change", () => renderManagedVersionCompatibility(prefix));
     for (const suffix of ["Pool", "PoolPassword"]) $(`#${prefix}${suffix}`).addEventListener("input", (event) => {
       if (suffix === "PoolPassword") event.target.dataset.dirty = "true";
       syncManagedProtocolUI(prefix);
@@ -11303,6 +13127,9 @@ function bindEvents() {
       syncManagedProtocolUI(prefix);
     });
   }
+  $("#flightAdvanced").addEventListener("input", () => {
+    if ($("#flightMinerType").value.startsWith("imported-")) renderManagedVersionCompatibility("flight");
+  });
   $("#flightMinerVersion").addEventListener("change", () => {
     syncManagedLeg("flight", { preserveAlgorithm: true });
     renderManagedVersionCompatibility("flight");
@@ -11318,7 +13145,7 @@ function bindEvents() {
     resetAdapterSchemaOptionValues("flightSecondary");
     const pool = $("#flightSecondaryPool");
     if (event.currentTarget.value === "pearlminer") {
-      if (!pearlMinerPoolUrlSupported(pool.value)) pool.value = "pearl://global.pearlfortune.org:443";
+      if (!pearlMinerPoolUrlSupported(pool.value)) pool.value = "";
     } else if (pool.value.trim().startsWith("pearl://")) {
       pool.value = "";
     }
@@ -11337,6 +13164,11 @@ function bindEvents() {
   $("#flightGpuBackend").addEventListener("change", () => syncManagedLeg("flight", { preserveAlgorithm: true }));
   $("#flightSecondaryGpuBackend").addEventListener("change", () => syncManagedLeg("flightSecondary", { preserveAlgorithm: true }));
   $("#flightAlgorithm").addEventListener("change", () => {
+    if ($("#flightMinerType").value.startsWith("imported-")) {
+      syncManagedLeg("flight", {preserveAlgorithm:true});
+      populateSavedPoolSelectors();
+      return;
+    }
     syncManagedExecutionMode("flight");
     syncCpuRandomxFields("flight");
     renderManagedVersionCompatibility("flight");
@@ -11464,6 +13296,7 @@ async function boot() {
   bindEvents();
   const refreshVisibleApp = () => {
     if (document.hidden || $("#appView").classList.contains("hidden")) return;
+    if (state.selectedAgent?.oc_manager) expireOcReadings(state.selectedAgent);
     refreshAll(true);
     const agent = state.selectedAgent;
     if (agent && $("#deviceDrawer")?.classList.contains("open") && state.deviceDetailTab === "logs") {
@@ -11519,6 +13352,10 @@ function installConsoleViews() {
     emblem.append(icon("flight"));
     title.prepend(emblem);
     if (row.classList.contains('has-secondary')) title.append(make("span","sheet-dual","双挖"));
+    if (sheet?.miner_type === "imported") {
+      const adapter = importedByProfile(sheet.miner_profile);
+      title.append(make("span","sheet-script",sheet.script_retired ? "旧适配已停用" : adapter ? scriptVersionText(adapter) : "脚本不可用"));
+    }
     for (const kind of ["coin","miner","wallet","pool","devices"]) {
       const td = row.querySelector(".flight-card-" + kind);
       const header = make("div","sheet-field");
@@ -11545,7 +13382,27 @@ function installConsoleViews() {
       code.setAttribute("aria-label",address);
       code.textContent = address.slice(0,15) + "…" + address.slice(-8);
     });
-    row.querySelectorAll(".flight-card-miner code").forEach(code => {
+    row.querySelectorAll(".flight-card-miner code").forEach((code,index) => {
+      const leg=legs[index];
+      const imported=leg?.miner_type==="imported";
+      const script=imported && !leg.script_retired ? importedByProfile(leg.miner_profile) : null;
+      const builtIn=leg && !imported ? managedMinerDefinition(leg.miner_type) : null;
+      const name=script?.name || builtIn?.name;
+      if (name && leg.miner_version) {
+        const copy=make("div","sheet-software");
+        copy.title=code.textContent;
+        const details=make("small","sheet-release",leg.miner_version);
+        const label=leg.prerelease || leg.origin==="local" || leg.script_origin==="local" ? "测试" :
+          script?.label || leg.version_label || managedChannel(managedVersionEntry(leg.miner_type,leg.miner_version));
+        if (label==="官方" || label==="测试") {
+          const badge=make("span","release-origin",label);
+          badge.dataset.channel=label==="官方"?"official":"test";
+          details.append(badge);
+        }
+        copy.append(make("strong","",name),details);
+        code.replaceWith(copy);
+        return;
+      }
       const parts = code.textContent.match(/^(.+?)\s+(v?\d+(?:\.\d+){1,4}(?:-\w+)?)$/);
       if (!parts) return;
       const copy = make("div","sheet-software");
@@ -11604,6 +13461,18 @@ function installConsoleViews() {
         item.row.classList.toggle("hidden",hide);
         if (!hide) shown++;
       }
+      if (kind === "miners") {
+        const matches = new Set();
+        items.forEach(({row}, index) => {
+          if (!row.classList.contains("hidden")) {
+            for (const record of state.minerPackages[index]?.script_bindings || []) matches.add(record.script_key);
+          }
+        });
+        const library = document.getElementById("minerScriptLibrary");
+        const cards = Array.from(library.querySelectorAll(".script-item"));
+        for (const card of cards) card.hidden = !!query && !matches.has(card.dataset.scriptKey) && !card.textContent.toLowerCase().includes(query);
+        library.hidden = !!query && cards.every(card => card.hidden);
+      }
       const n = items.length;
       total.textContent = String(n);
       const noMatch = !!n && shown === 0;
@@ -11620,8 +13489,8 @@ function installConsoleViews() {
         scope.textContent = "已使用 " + used + " 份　·　未使用 " + (n-used) + " 份";
       } else if (kind === "miners") {
         const packages=state.minerPackages || [];
-        const linux=packages.filter(p=>p.managed_os_family==="linux").length;
-        const windows=packages.filter(p=>p.managed_os_family==="windows").length;
+        const linux=packages.filter(p=>(p.script_bindings?.[0]?.platform || p.managed_os_family)==="linux").length;
+        const windows=packages.filter(p=>(p.script_bindings?.[0]?.platform || p.managed_os_family)==="windows").length;
         if (linux+windows) scope.textContent = "Linux " + linux + "　·　Windows " + windows + (linux+windows<n ? "　·　其他 " + (n-linux-windows) : "");
       } else {
         for (const item of items) {

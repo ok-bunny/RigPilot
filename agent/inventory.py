@@ -31,12 +31,11 @@ import psutil
 import requests
 
 from server.pci_identity import board_vendor_label
-from server.miner_adapters import MINER_ADAPTERS
-from server.miner_adapters.validation import parse_pool_endpoint
+from server.miner_adapters import MINER_ADAPTERS, execution
+from server.miner_adapters.imported import CAPABILITY as FLIGHT_SCRIPTS_CAPABILITY
+from server.miner_adapters.imported import CAPABILITY_V2 as FLIGHT_SCRIPTS_CAPABILITY_V2
+from server.miner_adapters.validation import SUPPORTED_VERSION, parse_pool_endpoint
 from server.miner_adapters.retired import retired_miner_type
-from .seine_runtime import parse_seine_runtime_state
-from .seine_telemetry import SeineTelemetryObserver
-
 from .external_process import external_process_environment
 from .miner_packages import _retired_managed_package_type
 from .linux_gpu_telemetry import canonical_pci_id, collect_gpu_snapshot, compact_snapshot
@@ -108,9 +107,7 @@ _MANAGED_PROCESS_V4_FIELDS = _MANAGED_PROCESS_V3_FIELDS | frozenset(
 _MANAGED_PROCESS_V5_FIELDS = _MANAGED_PROCESS_V4_FIELDS | frozenset(
     {"wsl_cache_key"}
 )
-_MANAGED_PROCESS_V7_FIELDS = _MANAGED_PROCESS_V2_FIELDS | frozenset(
-    {"seine_data_dir"}
-)
+_IMPORTED_PROCESS_FIELDS = _MANAGED_PROCESS_V2_FIELDS | {"adapter_sha256", "program_sha256"}
 _MANAGED_MINER_TYPES = MINER_ADAPTERS.miner_types
 _MANAGED_MINER_EXECUTABLES = {
     (system_name, adapter.legacy_miner_type): adapter.executable_candidates(
@@ -266,9 +263,7 @@ def _linux_heartbeat_maintenance_hints(
 _MANAGED_TELEMETRY_API_PATHS = {
     "builtin.xmrig.http.v1": "/2/summary",
     "builtin.srbminer.http.v1": "/",
-    "builtin.seine.http.v1": "/v1/runtime/state",
 }
-_SEINE_TELEMETRY_OBSERVER = SeineTelemetryObserver()
 _MANAGED_LOG_TELEMETRY_IDS = frozenset({"builtin.pearlminer.log.v1"})
 _DECLARED_MANAGED_TELEMETRY_IDS = frozenset(
     adapter.telemetry_id for adapter in MINER_ADAPTERS.list()
@@ -284,7 +279,7 @@ if _DECLARED_MANAGED_TELEMETRY_IDS != (
 # Apply the same gate to all telemetry sources before publishing their samples.
 _HASHRATE_GATE_HISTORY = 12
 _HASHRATE_GATE_MAX_FACTOR = 8.0
-# Bursty low-rate series (Seine blocknet windows at single-digit H/s) jump
+# Bursty low-rate series at single-digit H/s may jump
 # 15x within one legitimate stats window because Poisson variance dominates
 # there.  An absolute slack keeps those series flowing while staying twelve
 # orders of magnitude below every observed PH/s spike.
@@ -1098,7 +1093,7 @@ def _bounded_json_object(path: Path, label: str) -> dict[str, Any]:
         raise ValueError(f"{label} is too large")
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         raise ValueError(f"{label} is not valid JSON") from exc
     if not isinstance(raw, dict):
         raise ValueError(f"{label} root must be an object")
@@ -1283,6 +1278,9 @@ def _managed_process_truth(
 
     fields = frozenset(record)
     version = record.get("version")
+    if type(version) is not int or not isinstance(record.get("miner_type"), str):
+        return "error", False, "managed miner process record is invalid", None
+    imported = version == 8 and record["miner_type"] == "imported"
     restart_safe = record.get("survives_agent_restart", False)
     executable = record.get("executable")
     target_executable = record.get("target_executable")
@@ -1294,7 +1292,7 @@ def _managed_process_truth(
             or (version == 3 and fields == _MANAGED_PROCESS_V3_FIELDS)
             or (version == 4 and fields == _MANAGED_PROCESS_V4_FIELDS)
             or (version == 5 and fields == _MANAGED_PROCESS_V5_FIELDS)
-            or (version == 7 and fields == _MANAGED_PROCESS_V7_FIELDS)
+            or (imported and fields == _IMPORTED_PROCESS_FIELDS)
             or (
                 version == 1
                 and fields
@@ -1304,7 +1302,7 @@ def _managed_process_truth(
         or isinstance(record.get("pid"), bool)
         or not isinstance(record.get("pid"), int)
         or record["pid"] <= 0
-        or record.get("miner_type") not in _MANAGED_MINER_TYPES
+        or (not imported and record.get("miner_type") not in _MANAGED_MINER_TYPES)
         or not isinstance(executable, str)
         or not executable.strip()
         or len(executable) > 4096
@@ -1325,7 +1323,7 @@ def _managed_process_truth(
         )
     ):
         return "error", False, "managed miner process record is invalid", None
-    if version in {2, 3, 4, 5, 7} and (
+    if version in {2, 3, 4, 5, 8} and (
         not isinstance(record.get("argv_sha256"), str)
         or len(record["argv_sha256"]) != 64
         or any(
@@ -1337,15 +1335,6 @@ def _managed_process_truth(
         or not 1024 <= record["api_port"] <= 65535
     ):
         return "error", False, "managed miner process record is invalid", None
-    if version == 7 and (
-        record.get("miner_type") != "seine"
-        or not isinstance(record.get("seine_data_dir"), str)
-        or not record["seine_data_dir"].strip()
-        or not Path(record["seine_data_dir"]).is_absolute()
-        or len(record["seine_data_dir"]) > 4096
-        or "\x00" in record["seine_data_dir"]
-    ):
-        return "error", False, "managed Seine process record is invalid", record
     if version == 5 and (
         not isinstance(record.get("wsl_cache_key"), str)
         or re.fullmatch(r"[0-9a-f]{64}", record["wsl_cache_key"]) is None
@@ -1377,7 +1366,14 @@ def _managed_process_truth(
         return "error", False, "managed miner package directory cannot be inspected", record
 
     supervised_guest_alive: bool | None = None
-    if wsl_record:
+    if imported:
+        from .imported_runtime import verify_record
+
+        try:
+            recorded_path = verify_record(record, packages_root, runtime=runtime)
+        except (ValueError, OSError, RecursionError, RuntimeError):
+            return "error", False, "imported executable cannot be verified", record
+    elif wsl_record:
         if host_system != "Windows":
             return "error", False, "managed WSL miner record is valid only on Windows", record
         target_names = _MANAGED_MINER_EXECUTABLES.get(
@@ -1473,7 +1469,7 @@ def _managed_process_truth(
         # WSL's host wrapper is a one-to-one launch identity.  Guessing another
         # wsl.exe process could bind this record to a different distro command,
         # so v3 records deliberately never use the native watchdog scan.
-        if wsl_record:
+        if wsl_record or imported:
             return None
         assert config.managed_miner_runtime_dir is not None
         return observe_miner_replacement(
@@ -1519,13 +1515,13 @@ def _managed_process_truth(
         os.path.realpath(recorded_path)
     ):
         return rebound_or_stale("managed miner PID belongs to another executable")
-    if abs(actual_created - float(created)) > _PROCESS_CREATE_TIME_TOLERANCE_SECONDS:
+    if abs(actual_created - float(created)) > (0 if imported else _PROCESS_CREATE_TIME_TOLERANCE_SECONDS):
         return rebound_or_stale("managed miner PID creation time does not match")
     try:
         argv_matches = managed_process_argv_matches_record(
             process,
             record=record,
-            recorded_path=recorded_path,
+            recorded_path=recorded_path, config=config,
         )
     except psutil.NoSuchProcess:
         return rebound_or_stale("managed miner process no longer exists")
@@ -1637,6 +1633,8 @@ def _mining_leg_summary(value: Any) -> dict[str, Any] | None:
         "miner_profile": profile,
         "miner_package": package,
     }
+    if value.get("miner_type") == "imported":
+        summary["miner_type"] = "imported"
     retired_type = _retired_leg_type(value)
     if retired_type is not None:
         summary.update(miner_type=retired_type, retired=True)
@@ -2443,30 +2441,39 @@ def _parse_pearlminer_log(
     }
 
 
-def _seine_api_headers(record: Mapping[str, Any]) -> dict[str, str]:
-    """Read the per-run Seine bearer token without persisting it elsewhere."""
+def _active_route(sheet: Mapping[str, Any], record: Mapping[str, Any]) -> execution.ExecutionRoute:
+    """Resolve a live flight once. Never downgrade a rejected descriptor to a built-in."""
+    leg = sheet.get("primary")
+    typ = record["miner_type"]
+    if leg is not None and not isinstance(leg, dict):
+        raise ValueError("invalid active miner role")
+    if typ == "imported":
+        return execution.route_for_leg(leg)
+    if leg is None:
+        return execution.route_for_type(typ)
+    if "miner_type" in leg and leg["miner_type"] != typ:
+        raise ValueError("active miner type changed")
+    extra = leg.get("extra_config", {})
+    package = leg.get("miner_package")
+    if (not isinstance(extra, dict) or {"adapter", "adapter_sha256"}.intersection(extra)
+            or str(leg.get("miner_profile", "")).startswith("imported-")
+            or (isinstance(package, dict) and str(package.get("id", "")).startswith("imported-"))):
+        raise ValueError("unexpected imported descriptor")
+    if "miner_type" not in leg or "algorithm" not in leg:
+        # Old status files predate the explicit miner/algorithm binding.
+        return execution.route_for_type(typ)
+    return execution.route_for_leg(leg)
 
-    # Seine 0.2.15 had an unauthenticated loopback API. Its older process
-    # records intentionally omit this field and keep the legacy request shape.
-    data_dir = record.get("seine_data_dir")
-    if data_dir is None:
-        return {}
-    if not isinstance(data_dir, str) or not data_dir:
-        raise ValueError("invalid Seine API cookie path")
-    cookie = Path(data_dir) / "control-api.cookie"
-    info = cookie.lstat()
-    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    if (
-        stat.S_ISLNK(info.st_mode)
-        or bool(getattr(info, "st_file_attributes", 0) & reparse)
-        or not stat.S_ISREG(info.st_mode)
-        or info.st_size != 64
-    ):
-        raise ValueError("invalid Seine API cookie")
-    token = cookie.read_text(encoding="ascii")
-    if re.fullmatch(r"[0-9a-f]{64}", token) is None:
-        raise ValueError("invalid Seine API token")
-    return {"Authorization": f"Bearer {token}"}
+
+def _runtime_identity(route: execution.ExecutionRoute, sheet: Mapping[str, Any]) -> dict[str, Any]:
+    identity = route.public()
+    leg = sheet.get("primary")
+    if isinstance(leg, dict) and leg.get("miner_type") == route.miner_type:
+        package = leg.get("miner_package")
+        release = package.get("version") if isinstance(package, dict) else None
+        if isinstance(release, str) and SUPPORTED_VERSION.fullmatch(release):
+            identity["release"] = release
+    return identity
 
 
 def _managed_miner_api_stats(
@@ -2477,19 +2484,45 @@ def _managed_miner_api_stats(
     runtime_dir: Path | None = None,
     process_record: dict[str, Any] | None = None,
     gpu_snapshot: dict[str, Any] | None = None,
+    *,
+    route: execution.ExecutionRoute | None = None,
+    imported_spec: dict[str, Any] | None = None,
+    process_factory: Callable[[int], Any] = psutil.Process,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Query only fixed, verified Agent-managed telemetry backends."""
+    """Select exactly one telemetry consumer from the verified launch route."""
 
     miner_type = status.get("miner_type")
     if retired_miner_type(miner_type) is not None:
         return None, "managed miner adapter is retired"
     api_port = status.get("api_port")
-    adapter = MINER_ADAPTERS.get(miner_type)
-    if adapter is None:
+    if route is None:
+        try:
+            # Older callers have only a type. Imported profiles always need
+            # an explicit descriptor validated against a current process.
+            route = execution.route_for_type(miner_type)
+        except (ValueError, TypeError):
+            return None, "managed miner has invalid local API metadata"
+    if route.miner_type != miner_type or route.version != 1:
+        return None, "managed miner telemetry route mismatch"
+    telemetry_id = route.telemetry_id
+    if route.source == "imported":
+        from . import imported_telemetry
+        if (not imported_spec or not process_record or not runtime_dir or not mining_legs[0]
+                or route.runtime_id != execution.IMPORTED_RUNTIME
+                or route.digest != process_record.get("adapter_sha256")
+                or telemetry_id != f"imported.{imported_spec['telemetry']['kind']}.v1"):
+            return None, "imported miner has invalid local API metadata"
+        try:
+            return imported_telemetry.collect(
+                spec=imported_spec, record=process_record, status=status, runtime=runtime_dir,
+                process_factory=process_factory, inventory=gpu_metrics, summary=mining_legs[0],
+            ), None
+        except Exception:
+            # Never include untrusted file excerpts, paths, URLs or exception text.
+            return None, "imported miner telemetry unavailable"
+    if (route.source != "builtin" or miner_type not in _MANAGED_MINER_TYPES
+            or MINER_ADAPTERS.require(miner_type).telemetry_id != telemetry_id):
         return None, "managed miner has invalid local API metadata"
-    telemetry_id = adapter.telemetry_id
-    record = process_record or {}
-    seine_identity = (record.get("pid"), record.get("create_time"), record.get("argv_sha256"))
     if telemetry_id == "builtin.pearlminer.log.v1":
         if status.get("version") != 1 or runtime_dir is None:
             return None, "managed Pearl Miner has invalid local status metadata"
@@ -2511,8 +2544,6 @@ def _managed_miner_api_stats(
         or not isinstance(api_port, int)
         or not 1024 <= api_port <= 65535
     ):
-        if telemetry_id == "builtin.seine.http.v1":
-            _SEINE_TELEMETRY_OBSERVER.observe(None, seine_identity, now=time.monotonic())
         return None, "managed miner has invalid local API metadata"
 
     path = _MANAGED_TELEMETRY_API_PATHS[telemetry_id]
@@ -2520,8 +2551,6 @@ def _managed_miner_api_stats(
     response: Any | None = None
     try:
         headers = {"Accept": "application/json"}
-        if telemetry_id == "builtin.seine.http.v1":
-            headers.update(_seine_api_headers(record))
         response = requester(
             url,
             headers=headers,
@@ -2580,49 +2609,12 @@ def _managed_miner_api_stats(
                     parsed["gpu_hashrate_status"] = "identity_unmatched"
                 else:
                     parsed["gpu_hashrate_status"] = "not_reported"
-        elif telemetry_id == "builtin.seine.http.v1":
-            decoded = parse_seine_runtime_state(payload)
-            # An invalid response or stopped run breaks observation history.
-            # A retained STATS row cannot revive the preceding positive window.
-            window = _SEINE_TELEMETRY_OBSERVER.observe(
-                decoded, seine_identity, now=time.monotonic(), wall_time=time.time(),
-            )
-            parsed = None
-            if decoded is not None and decoded.get("running") is True:
-                rate = window.get("hashrate_hs") if window is not None else None
-                sampled = window.get("sampled_at_unix") if window is not None else None
-                sampled_at = (datetime.fromtimestamp(sampled, timezone.utc).isoformat()
-                              if isinstance(sampled, (int, float)) and math.isfinite(sampled)
-                              else None)
-                detail = _hashrate_detail(
-                    "primary", mining_legs[0], algorithm="blocknet-argon2id",
-                    hashrate=rate, accepted=None, rejected=None,
-                )
-                detail["stats_updated_at"] = sampled_at
-                detail["session_id"] = hashlib.sha256(json.dumps([
-                    record.get("pid"), record.get("create_time"),
-                    record.get("argv_sha256"), decoded.get("run_id"),
-                ], separators=(",", ":")).encode()).hexdigest()
-                if window is not None:
-                    detail.update(
-                        workload_source="seine_stats_window",
-                        workload_sample_id=hashlib.sha256(json.dumps([
-                            decoded.get("run_id"), window.get("fingerprint"),
-                        ], separators=(",", ":")).encode()).hexdigest(),
-                        workload_delta_work=window.get("delta_hashes", 0),
-                    )
-                parsed = {"hashrate": rate, "hashrate_unit": "H/s", "shares": None,
-                          "gpu_hashrate_status": "not_applicable",
-                          "stats_updated_at": sampled_at,
-                          "hashrate_details": [detail]}
         else:  # pragma: no cover - the API path allowlist rejects this above.
             parsed = None
         if parsed is None:
             return None, f"local {miner_type} API response is invalid"
         return parsed, None
     except Exception:
-        if telemetry_id == "builtin.seine.http.v1":
-            _SEINE_TELEMETRY_OBSERVER.observe(None, seine_identity, now=time.monotonic())
         # API response bodies and exception strings can contain pool or wallet
         # data.  Heartbeats therefore expose only this fixed, bounded error.
         return None, f"local {miner_type} API is unavailable"
@@ -2792,6 +2784,7 @@ def collect_mining_status(
     managed_state: str | None = None
     managed_stats: dict[str, Any] | None = None
     status_file_present = False
+    sheet: dict[str, Any] = {}
     if config.flight_sheet_file is not None:
         try:
             sheet = _bounded_json_object(config.flight_sheet_file, "flight sheet")
@@ -3064,6 +3057,15 @@ def collect_mining_status(
                 else None,
             }
         )
+        adapters = {
+            role: role_statuses[role]["runtime_adapter"] for role in running_roles
+            if "runtime_adapter" in role_statuses[role]
+        }
+        if adapters:
+            result["runtime_adapters"] = adapters
+        if aggregate_state == "running" and verified and "primary" in adapters:
+            result["runtime_adapter"] = adapters["primary"]
+            result["miner_type"] = adapters["primary"]["miner_type"]
         return result
 
     miner_status_file = config.miner_status_file
@@ -3085,9 +3087,10 @@ def collect_mining_status(
                 return _retired_mining_status(result, retired_type)
             status_file_present = True
             managed_stats = stats
-            result.update(_miner_stats(stats))
             status_miner_type = _safe_status_text(stats.get("miner_type"), 16)
-            if status_miner_type in _MANAGED_MINER_TYPES:
+            if status_miner_type != "imported":
+                result.update(_miner_stats(stats))
+            if status_miner_type in _MANAGED_MINER_TYPES or status_miner_type == "imported":
                 result["miner_type"] = status_miner_type
             candidate_state = _safe_status_text(stats.get("state"), 16)
             if candidate_state in _MINING_STATES:
@@ -3113,6 +3116,44 @@ def collect_mining_status(
         result["process_verified"] = process_verified
         result["process_error"] = process_error
         recovered_srb = bool(process_record and process_record.get("_srb_observed"))
+        imported = bool(process_record and process_record.get("miner_type") == "imported")
+        route = imported_spec = None
+        if process_state == "running":
+            try:
+                if not process_verified or not process_record:
+                    raise ValueError("unverified process")
+                if imported and result["configured"] and config.miner_packages_dir:
+                    from .imported_runtime import retired_identity_matches
+                    if retired_identity_matches(sheet, process_record, config.miner_packages_dir,
+                                               config.managed_miner_runtime_dir):
+                        # A verified prior process may still be stopped. Do
+                        # not request statistics or advertise an active route.
+                        result.update(state="running", retired=True, miner_type="imported",
+                                      hashrate=None, hashrate_unit=None, hashrate_details=[],
+                                      shares=None, proofs=None, stats_updated_at=None,
+                                      stats_sampled_at=None, gpu_hashrate_status=None,
+                                      error="legacy flight adapter retired")
+                        return result
+                route = _active_route(sheet, process_record)
+                if route.miner_type != process_record["miner_type"]:
+                    raise ValueError("active type mismatch")
+                if imported:
+                    from . import imported_telemetry
+
+                    # Imported status files are never a cache of numeric telemetry.
+                    result.update(hashrate=None, hashrate_unit=None, hashrate_details=[],
+                                  shares=None, proofs=None, stats_updated_at=None)
+                    if not result["configured"] or not config.miner_packages_dir:
+                        raise ValueError("unbound imported adapter")
+                    imported_spec = imported_telemetry.bound_spec(
+                        sheet, process_record, system_name or platform.system(), config.miner_packages_dir,
+                        runtime=config.managed_miner_runtime_dir,
+                    )
+            except (KeyError, ValueError, OSError, TypeError, RuntimeError, OverflowError):
+                process_state = "stale"
+                result["process_verified"] = False
+                result["process_error"] = "managed miner route does not match the active flight sheet"
+                errors.append(result["process_error"])
         if recovered_srb and (
             not result["configured"] or not managed_stats
             or managed_stats.get("api_port") != process_record["api_port"]
@@ -3159,15 +3200,29 @@ def collect_mining_status(
                         config.managed_miner_runtime_dir,
                         process_record,
                         gpu_snapshot,
+                        route=route, imported_spec=imported_spec, process_factory=process_factory,
                     )
-                    if recovered_srb and _managed_process_truth(
-                        config, process_factory, system_name, boot_time_factory, process_iter_factory,
-                    )[3] != process_record:
+                    changed = False
+                    if imported:
+                        try:
+                            changed = (
+                                _bounded_json_object(config.flight_sheet_file, "flight sheet") != sheet
+                                or _bounded_json_object(miner_status_file, "miner status") != managed_stats
+                            )
+                        except ValueError:
+                            changed = True
+                    if imported or recovered_srb:
+                        again = _managed_process_truth(
+                            config, process_factory, system_name, boot_time_factory, process_iter_factory,
+                        )
+                        changed = changed or again[3] != process_record or again[:2] != ("running", True)
+                    if changed:
                         # Do not attach a sample if the API owner or launch
                         # identity changed while the request was in flight.
                         result.update(
                             state="stale", process_verified=False,
-                            process_error="SRBMiner identity changed during telemetry",
+                            process_error=("imported miner identity changed during telemetry"
+                                           if imported else "SRBMiner identity changed during telemetry"),
                         )
                     elif api_stats is not None:
                         # One choke point for every managed telemetry
@@ -3181,19 +3236,20 @@ def collect_mining_status(
                             result["stats_updated_at"] = checked_at
                     elif api_error is not None:
                         errors.append(api_error)
-                        api_adapter = MINER_ADAPTERS.get(status_miner_type)
-                        if (
-                            api_adapter is not None
-                            and api_adapter.telemetry_id in _MANAGED_TELEMETRY_API_PATHS
-                        ):
+                        if imported or route.telemetry_id in _MANAGED_TELEMETRY_API_PATHS:
                             # The status producer does not cache fresh API rates.
                             # Keep process truth, not old numeric samples, on failure.
                             result.update(
                                 hashrate=None, hashrate_unit=None,
                                 hashrate_details=[], shares=None, stats_updated_at=None,
                             )
-                            if "gpu" in api_adapter.resource_kinds:
+                            if route.resource == "gpu" or (
+                                not imported and route.resource is None
+                                and "gpu" in MINER_ADAPTERS.require(route.miner_type).resource_kinds
+                            ):
                                 result["gpu_hashrate_status"] = "api_unavailable"
+                if result["state"] == "running" and result["process_verified"]:
+                    result["runtime_adapter"] = _runtime_identity(route, sheet)
         elif process_state in {"stale", "error"}:
             result["state"] = process_state
             if process_state == "error" and process_error is not None:
@@ -3801,9 +3857,18 @@ def collect_host_data(
         update_readiness = agent_update_readiness(mining_config)
         inventory["agent_update_readiness"] = update_readiness
         heartbeat_capabilities: list[str] = []
+        if (mining_config.allow_gpu_oc and not mining_config.dry_run
+                and "nvidia" in mining_config.gpu_oc_allowed_vendors
+                and platform.system() in {"Windows", "Linux"}):
+            from .oc_manager import CAPABILITY as OC_MANAGER_CAPABILITY
+            heartbeat_capabilities.append(OC_MANAGER_CAPABILITY)
         if update_readiness.get("available") is True:
             heartbeat_capabilities.append(AGENT_UPDATE_ACTION)
         if mining_config.managed_mining_enabled:
+            if not mining_config.dry_run and platform.system() in {"Windows", "Linux"}:
+                heartbeat_capabilities.append(execution.CAPABILITY)
+                if mining_config.allow_miner_downloads:
+                    heartbeat_capabilities.extend((FLIGHT_SCRIPTS_CAPABILITY, FLIGHT_SCRIPTS_CAPABILITY_V2))
             heartbeat_capabilities.extend(
                 (
                     "managed_mining.dual_process.v1",

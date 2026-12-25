@@ -603,8 +603,9 @@ def _write_stream(source: Any, destination: Path, remaining: int) -> int:
     return written
 
 
-def _extract_zip(archive: Path, destination: Path, max_bytes: int) -> int:
+def _extract_zip(archive: Path, destination: Path, max_bytes: int, *, imported: bool = False) -> int:
     total = 0
+    excluded = 0
     seen: set[tuple[str, ...]] = set()
     try:
         with zipfile.ZipFile(archive) as source:
@@ -630,8 +631,14 @@ def _extract_zip(archive: Path, destination: Path, max_bytes: int) -> int:
                     except OSError:
                         pass
                     continue
-                if member.file_size < 0 or total + member.file_size > max_bytes:
+                if member.file_size < 0 or total + excluded + member.file_size > max_bytes:
                     raise MinerPackageError("expanded archive exceeds the local size limit")
+                # Native adapter packages never stage optional kernel drivers
+                # or Finder metadata, even when supplied in a vendor ZIP.
+                if imported and (parts[-1].casefold().endswith(".sys")
+                                 or parts[-1] == ".DS_Store" or parts[0] == "__MACOSX"):
+                    excluded += member.file_size
+                    continue
                 with source.open(member, "r") as input_stream:
                     total += _write_stream(input_stream, target, max_bytes - total)
     except (zipfile.BadZipFile, OSError) as exc:
@@ -865,7 +872,8 @@ def _install_miner_package_unlocked(
         except OSError:
             pass
         if metadata["archive_type"] == "zip":
-            extracted_size = _extract_zip(archive, extracted, max_bytes)
+            extracted_size = _extract_zip(archive, extracted, max_bytes,
+                                          imported=metadata["id"].startswith("imported-"))
         else:
             extracted_size = _extract_tar_gz(archive, extracted, max_bytes)
         fingerprint = _tree_fingerprint(extracted, max_bytes)

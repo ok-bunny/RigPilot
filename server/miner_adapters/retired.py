@@ -1,8 +1,9 @@
 """Historical identities only; retired miners have no executable adapter."""
 from __future__ import annotations
 
-RETIRED_MINER_TYPES = frozenset({"quantusminer", "lolminer", "forgeminer", "hiveos"})
+RETIRED_MINER_TYPES = frozenset({"quantusminer", "lolminer", "forgeminer", "hiveos", "seine"})
 RETIRED_ADAPTER_IDENTITIES = (
+    ("seine", "org.zpalmtree.seine"),
     ("lolminer", "org.lolliedieb.lolminer"),
     ("forgeminer", "org.hashraptor.forgeminer"),
 )
