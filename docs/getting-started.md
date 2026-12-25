@@ -1,6 +1,6 @@
 # Your first RigPilot device
 
-[简体中文](getting-started.zh-CN.md) · [Project overview](../README.md)
+[简体中文](getting-started.zh-CN.md) · [Project overview](../README.md) · [Flight sheet tutorial](flight-sheets.md)
 
 This walkthrough ends with a device named `demo-rig` reporting to your dashboard. For the shortest setup, run the controller and Agent on the same Ubuntu or Windows machine. You need Git, Docker with the Compose v2 plugin, and Python 3.12 with `venv` and `pip`. On Windows, use Docker in Linux container mode. Use a regular user account for the Agent. A GPU, miner, wallet and pool are all optional for this exercise.
 
@@ -17,14 +17,14 @@ On a fresh checkout, create your private settings file. On Ubuntu, use the follo
 
 ```bash
 umask 077
-cp .env.example .env
+cp -n .env.example .env
 nano .env
 ```
 
 On Windows, use PowerShell.
 
 ```powershell
-Copy-Item .env.example .env
+if (-not (Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
 notepad .env
 ```
 
@@ -64,7 +64,7 @@ $cfg = Join-Path $agentDir "agent.json"
 notepad $cfg
 ```
 
-The version command should print `RigPilot Agent` and a version number. Paste the configuration below into the new `agent.json` and save it as UTF-8. Keep this terminal open for enrollment.
+For this source revision the version command should print `RigPilot Agent 0.9.7`. Paste the configuration below into the new `agent.json` and save it as UTF-8. Keep this terminal open for enrollment.
 
 ```json
 {
@@ -141,17 +141,31 @@ For a single controller, keep using `server_url`. The public build ships with an
 
 The eye icon in the device list and detail view toggles address visibility. Hiding an address on screen does not restrict an authorized user's access to the data.
 
-## Optional first flight sheet
+## 5. From a heartbeat to a flight sheet
 
-Once the heartbeat is stable, you can prepare mining settings in the dashboard. Creating a **new** flight sheet lets you review its choices before assigning any devices.
+The `dry_run` configuration retains the device identity and keeps sending heartbeats. Running a miner requires a managed installation with downloads enabled and protected runtime directories. Verify script support on the next heartbeat before applying a sheet.
 
-1. In **钱包 → 添加钱包** (Wallets → Add wallet), choose a coin and enter its public payout address. Keep signing keys and recovery phrases in your wallet.
-2. In **矿池 → 添加矿池** (Pools → Add pool), enter your pool's published endpoint, port and any required connection parameters for that coin.
-3. In **飞行表 → 新建飞行表** (Flight sheets → New), give the sheet a name. Pick a miner and compatible version, select the wallet and saved pool, review the algorithm, and click **保存飞行表** (Save). Verify the new entry in the list. The pool details are copied into the sheet at selection time.
+1. Add a public payout address under **钱包** (Wallets) and a compatible endpoint under **矿池** (Pools). Each sheet keeps a copy of the selected pool settings.
+2. Add an adapter under **矿工软件库 → 上传或更新脚本** (Miner library → Upload or update script). You can build the ZIP from this checkout. The miner and adapter have separate release cycles.
+3. Under **飞行表 → 新建飞行表** (Flight sheets → New), choose a miner marked **脚本**, its release source and one algorithm. Select a wallet and pool, review **矿工参数** (Miner options) and save. A new sheet starts with no assigned rigs.
 
-![A saved flight sheet lists the coin, miner, public address, pool and assigned rig count](flight-sheets.png)
+[Build a script, choose a GitHub release and verify one device](flight-sheets.md)
 
-This completes the configuration exercise. Applying the sheet is a separate device action that requires a suitably configured Agent. Later edits to an assigned sheet's runtime settings can synchronize to rigs already using it.
+## 6. Read GPU status
+
+Open **设备 → 显卡** (Devices → GPUs). Compare the 24-hour chart with individual readings. **OC 设置 → 运行记录** (GPU settings → History) shows the target, driver and enforced power limits alongside measured draw. Wait for a fresh sample if a reading has expired. A single power measurement cannot confirm an enforced limit.
+
+On supported devices, use **OC 模板** (OC templates) to preview which GPUs match. Per-card settings take priority, followed by the flight sheet's explicit template, matching algorithm and GPU templates, and the default. A preview sends no device commands. Optional policies start disabled. Keep a copy of working settings and an independent way to manage the host before making changes.
+
+## Upgrade an existing installation
+
+| Installation | What to do |
+| --- | --- |
+| Source-based quick start | Stop the foreground process, update the checkout and dependencies, then restart with the same configuration and identity. |
+| Already enrolled with Bootstrap v1 | Run the matching [local maintenance preflight](../deploy/BUILD-AND-TEST-GATES.md#bootstrap-v2-maintenance). Verify the package source, permissions and free space before migrating. Reuse the existing identity. |
+| Bootstrap v2 with update readiness confirmed | Upgrade the controller first. Upload the Windows portable ZIP or Linux OnlineUpdate archive under **被控端版本** (Agent releases). Try one device, verify the new version and successive heartbeats, then consider a batch. |
+
+Routine online updates keep the installed launcher and updater. Uploading a release does not apply it. Maintenance kits run locally. The public recipe uses a matching full archive you build yourself. Check compatibility before using it on an installation from another distributor.
 
 ## Troubleshooting
 
@@ -162,3 +176,6 @@ This completes the configuration exercise. Applying the sheet is a separate devi
 | The Agent rejects the address or certificate | Check the origin from the device itself, including the port and certificate hostname. For a private CA, check the PEM path in `ca_bundle`. |
 | Registration was interrupted | Keep the same config, identity directory and pending enrollment journal. Retry using the same code if requested. After a definite rejection for an invalid or expired code, request a fresh one. |
 | The device appears once, then goes offline | A run with `--once` exits after the heartbeat. Start the foreground command in step 4 to keep reporting. |
+| No script in the editor | Check that you uploaded the script ZIP. For a vendor package, bind the original archive or select a GitHub release. |
+| A device cannot use the new script | Check the Agent version and heartbeat, dry-run mode, managed mining, downloads, platform and algorithm support. |
+| An upgrade is waiting for confirmation | Review the local maintenance record, launcher status and latest heartbeat. Allow the transaction to finish before retrying. Keep the state files. |
