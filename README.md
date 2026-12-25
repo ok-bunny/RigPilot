@@ -1,75 +1,69 @@
-<p align="center"><img src="server/static/favicon.svg" width="68" height="68" alt=""></p>
+<p align="center"><img src="server/static/favicon.svg" width="62" height="62" alt=""></p>
 
 <h1 align="center">RigPilot</h1>
 
-<p align="center"><strong>Self-hosted monitoring and management for Windows and Ubuntu mining rigs</strong></p>
+<p align="center"><strong>Self-hosted monitoring and control for Windows and Ubuntu mining rigs</strong></p>
 <p align="center">
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="docs/getting-started.md">Quick start</a> ·
-  <a href="docs/getting-started.zh-CN.md">中文教程</a> ·
-  <a href="CHANGELOG.md#english">What changed</a> ·
-  <a href="agent/README.md">Agent guide</a>
+  <a href="docs/flight-sheets.md">Flight sheet tutorial</a> ·
+  <a href="CHANGELOG.md#english">What's new</a>
 </p>
 
-RigPilot lets you follow a drop in fleet hashrate down to a single rig or GPU. Each rig runs an Agent that connects to a controller you host. Open the dashboard on a desktop or phone to see what is online, what is mining, and when each machine last reported.
+RigPilot puts hashrate history, GPU telemetry and miner configuration in one dashboard. Start with the fleet chart, locate a drop in hashrate, then open a rig to compare power, temperature and reported shares. Each machine runs an Agent that connects out to the controller you host.
 
-![Overview with fleet totals, spot prices and hashrate history](docs/overview.png)
+![Dashboard showing fleet hashrate, a market quote and estimated returns from synthetic data](docs/overview.png)
 
-*The dashboard uses Simplified Chinese. Screenshots use simulated data and may show earlier layouts. The numbers illustrate the interface and are not performance benchmarks or tuning recommendations.*
+*The dashboard is in Simplified Chinese. The English guides include the Chinese button labels. Screenshots use simulated readings and illustrative settings.*
 
-## December update
+## Start with one device
 
-If SRBMiner restarts itself, the Agent can now verify the replacement process and resume reporting hashrate. The dashboard adds a Gate spot quote and a PEARL estimate by workload owner. On desktop and mobile, the eye button lets you reveal or hide addresses while reviewing devices.
+You can try the dashboard and send a heartbeat on one computer with Docker Compose v2 and Python 3.12. A GPU, wallet and miner are optional for this exercise.
 
-[Read the update notes](CHANGELOG.md#english) · [Set up a second connection](docs/getting-started.md#optional-connection-settings)
+```sh
+git clone https://github.com/ok-bunny/RigPilot.git
+cd RigPilot
+```
 
-## Try it with one rig
+1. Copy [`.env.example`](.env.example) to `.env` and set a unique `RIGPILOT_ADMIN_PASSWORD` before the first start.
+2. Run `docker compose up -d --build`. Open the [local dashboard](http://127.0.0.1:8080/) and sign in.
+3. Follow the [Ubuntu and Windows enrollment guide](docs/getting-started.md) to register a device in dry-run mode. Look for a recent heartbeat under **设备** (Devices).
 
-You can verify a heartbeat on the same computer as the controller. You only need Git, Docker Compose v2 and Python 3.12 for this walkthrough. A GPU, miner, pool and wallet are optional.
+## Pick the miner, version and algorithm
 
-1. Clone the repository and open the project directory.
+A **flight sheet** is a saved configuration for a miner, algorithm, payout address and pool. Choose a supported release from GitHub directly in the editor or bind your own package. The controller verifies the selected package before use. An uploaded build and a GitHub release can share a version number without sharing a configuration.
 
-   ```sh
-   git clone https://github.com/ok-bunny/RigPilot.git
-   cd RigPilot
-   ```
+![The flight sheet editor showing a GitHub release, algorithm, wallet and compatibility check](docs/script-editor.png)
 
-2. Copy [`.env.example`](.env.example) to a new `.env` file. Set a unique `RIGPILOT_ADMIN_PASSWORD` before the first start.
-3. Run `docker compose up -d --build` and open the [local dashboard](http://127.0.0.1:8080/). Sign in and select **接入设备** to enroll a device.
+| Adapter | Example choices | What to check |
+| --- | --- | --- |
+| [SRBMiner-MULTI](scripts/miner-scripts/srbminer/) | PearlHash, KawPow, RandomX | CPU and GPU options depend on the algorithm. |
+| [Pearl Miner](scripts/miner-scripts/pearlminer/) | PearlHash, Quantus, Proxima, Tenrai | Each release supports a different subset of algorithms and pool protocols. |
+| [XMRig](scripts/miner-scripts/xmrig/) | `rx/0`, `rx/wow`, `rx/arq` | Choose the matching coin and CPU settings. |
 
-**[Continue with Ubuntu Bash or Windows PowerShell →](docs/getting-started.md)** The guide walks through Agent setup, a single-use enrollment code, the first heartbeat and HTTPS for a second machine. The sample uses dry-run mode. It still registers a real device identity with your controller.
+**官方** marks a stable GitHub release. **测试** covers GitHub prereleases and locally supplied builds. Each script-based sheet selects one algorithm. The same adapter can serve multiple compatible versions on both platforms.
 
-## From fleet to GPU
+[Build a script ZIP, create a sheet and verify one rig →](docs/flight-sheets.md)
 
-On **总览** (Overview), switch between 1, 6 and 24 hours. Compare the latest sample with the average, low and high for that interval. For a fair efficiency comparison, choose a coin and algorithm. GPU power covers the reporting cards only and excludes the rest of the host.
+## Monitor and tune
 
-| Fleet | Rig detail | Single-GPU settings |
+| Fleet | Rig | GPU |
 | :---: | :---: | :---: |
-| [![Filter rigs by mining state on a phone](docs/mobile-fleet.png)](docs/mobile-fleet.png) | [![A rig's history above its GPU readings](docs/mobile-rig.png)](docs/mobile-rig.png) | [![Saved and proposed settings with one change highlighted](docs/mobile-oc.png)](docs/mobile-oc.png) |
-| Filter by mining state or switch to the full table. | Read the 24-hour curve first, then compare individual cards. | Check the saved and proposed values before applying a change. |
+| [![Mobile fleet cards with the selected flight sheet](docs/mobile-fleet.png)](docs/mobile-fleet.png) | [![Rig details and 24-hour hashrate](docs/mobile-rig.png)](docs/mobile-rig.png) | [![Per-GPU settings and change preview](docs/mobile-oc.png)](docs/mobile-oc.png) |
+| Distinguish an idle rig from a missed heartbeat. | Compare the 24-hour curve with individual GPU readings. | Preview changes before applying a template or a per-card setting. |
 
-In **设备 → 显卡** (Devices → GPUs), the [desktop view](docs/rig-details.png) shows hashrate, efficiency, temperature, power and fan speed together. Missing telemetry stays unavailable. Tuning depends on the NVIDIA hardware, driver, Agent configuration and your role.
+- **GPU monitoring.** Use the [desktop GPU view](docs/rig-details.png) to compare hashrate, temperature, power and fan speed. Power readings cover the reporting GPUs only.
+- **NVIDIA tuning.** Compare a requested power limit with the driver limit, enforced limit and measured draw under **OC 设置 → 运行记录**. Optional policies include delayed offsets and temperature-based fan control. Availability depends on the hardware, driver and local permissions.
+- **Workload.** Start from a saved settlement time, review [work by device or owner](docs/workload.png) and estimate a weighted allocation. The PEARL calculator displays the fee and estimated net PRL, USD and CNY. Pool settlements can differ.
 
-## Configure and review
+## Components and upgrades
 
-A **flight sheet** records a coin, algorithm, miner version, public payout address and pool. Review the sheet and its assigned device count before applying it. Changing a saved pool leaves existing sheets intact. Editing an assigned sheet can affect the rigs using it.
-
-![Three flight sheets showing the miner version, wallet, pool endpoint and assigned rigs](docs/flight-sheets.png)
-
-<details>
-<summary><strong>Workload and allocation by rig or owner</strong></summary>
-
-Choose an interval and coin weights in **工作量** (Workload). Check the raw work, weighted share and estimated allocation for each rig or owner group. The calculation uses reported samples and the amount you enter. Actual payouts are determined by the pool.
-
-![Workload totals and distribution across simulated rigs](docs/workload.png)
-</details>
-
-## What you run
-
-| Component | Source and setup |
+| Component | What this repository provides |
 | --- | --- |
-| [Controller 0.8.80](server/__init__.py) | FastAPI, SQLite and the web interface. The [Compose configuration](docker-compose.yml) binds to loopback by default and keeps state in a named volume. |
-| [Agent 0.8.70](agent/version.py) | Outbound enrollment, inventory and heartbeats. Start from the [source guide](agent/README.md), or see [Windows packaging](deploy/windows/README-Windows.md) and [Ubuntu packaging](deploy/linux/README.md). |
-| [RigPilotOS 0.2.16](deploy/appliance/README.md) | Optional Ubuntu 24.04 amd64 image recipe with wired first boot. The build guide lists the required inputs and disk precautions. |
+| [Controller 0.8.92](server/__init__.py) | FastAPI, SQLite and the web UI. [Compose](docker-compose.yml) binds to loopback by default and keeps state in a named volume. |
+| [Agent 0.9.7](agent/README.md) | Outbound enrollment, telemetry and managed operations. See [Windows packaging](deploy/windows/README-Windows.md) and [Linux packaging](deploy/linux/README.md). |
+| [Bootstrap v2](deploy/BOOTSTRAP-V2.md) | Launcher, updater and local maintenance tools. An update is confirmed after two authenticated heartbeats from the same replacement process. |
+| [Adapter scripts 1.1.0](scripts/MINER-ADAPTERS.en.md) | Separate script bundles for launch options and statistics. These scripts require Agent 0.9.7 with the matching capabilities. |
+| [RigPilotOS 0.2.16](deploy/appliance/README.md) | An optional wired Ubuntu 24.04 amd64 image recipe. Supply the required inputs before building. |
 
-This repository distributes source and build instructions. Bring your own controller URL, enrollment codes and miner packages. Keep device identity files, passwords and wallet recovery material private. Use viewer access for monitoring and grant operator or administrator access only where needed.
+Start with the [upgrade checklist](docs/getting-started.md#upgrade-an-existing-installation) if your devices are already enrolled. This is a source distribution. Supply your own deployment settings and miner binaries. Keep private configuration, credentials, device identities and wallet recovery material outside the repository.
