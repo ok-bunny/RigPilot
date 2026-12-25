@@ -1,6 +1,7 @@
+# RigPilot-Bootstrap: 2
 [CmdletBinding()]
 param(
-    [ValidateSet("Start", "Stop", "InstallAutostart", "RemoveAutostart", "CheckConnection")]
+    [ValidateSet("Start", "Stop", "InstallAutostart", "RemoveAutostart", "CheckConnection", "EnsureRecovery")]
     [string]$Action = "Start",
 
     [switch]$Scheduled,
@@ -364,7 +365,7 @@ function Test-OwnedAutostartTask($Task) {
 }
 
 function Test-OwnedRecoveryTask($Task) {
-    # P3 (user-approved 2026-11-03): the Windows counterpart of the Linux
+    # The Windows counterpart of the Linux
     # rigpilot-agent-update-recovery timer.  The task must run the TRUSTED
     # root updater (never a staged copy) as SYSTEM in bounded recover mode.
     if ($null -eq $Task) {
@@ -1372,8 +1373,9 @@ function Read-PlainSecret([string]$Prompt) {
     }
 }
 
-function Get-OwnedAgentProcesses {
+function Get-OwnedAgentProcesses([switch]$AllSlots) {
     $Expected = [IO.Path]::GetFullPath($AgentExe)
+    $Prefix = [IO.Path]::GetFullPath($PortableRoot).TrimEnd('\') + '\'
     $Candidates = @(Get-WindowsProcessInfo `
         -Filter "Name='RigPilotAgent.exe'" `
         -FallbackName "RigPilotAgent")
@@ -1387,7 +1389,9 @@ function Get-OwnedAgentProcesses {
         catch {
             continue
         }
-        if ([string]::Equals($Actual, $Expected, [StringComparison]::OrdinalIgnoreCase)) {
+        if ([string]::Equals($Actual, $Expected, [StringComparison]::OrdinalIgnoreCase) -or
+            ($AllSlots -and $Actual.StartsWith($Prefix,[StringComparison]::OrdinalIgnoreCase) -and
+             $Actual.Substring($Prefix.Length) -match '^(versions\\[0-9]+\.[0-9]+\.[0-9]+\\)?RigPilotAgent\.exe$')) {
             $Candidate
         }
     }
@@ -1980,8 +1984,10 @@ function Stop-PortableAgent {
     $Targets = @()
     if (Test-Path -LiteralPath $PidPath -PathType Leaf) {
         try {
+            Assert-NotReparsePoint $PidPath "Agent process record"
             $Record = Get-Content -LiteralPath $PidPath -Raw -Encoding UTF8 | ConvertFrom-Json
             $Process = Get-Process -Id ([int]$Record.pid) -ErrorAction Stop
+            $null = $Process.Handle
             $ProcessInfo = @(Get-WindowsProcessInfo `
                 -Filter "ProcessId=$($Process.Id)" `
                 -FallbackName "RigPilotAgent" `
@@ -1993,19 +1999,20 @@ function Stop-PortableAgent {
             $ActualPath = [IO.Path]::GetFullPath([string]$ProcessInfo.ExecutablePath)
             $ExpectedStart = [DateTime]::Parse([string]$Record.started_at).ToUniversalTime()
             $ActualStart = $Process.StartTime.ToUniversalTime()
-            $StartDelta = [Math]::Abs(($ActualStart - $ExpectedStart).TotalSeconds)
             if ([string]::Equals($ExpectedPath, $ActualPath, [StringComparison]::OrdinalIgnoreCase) -and
                 [string]::Equals($ActualPath, [IO.Path]::GetFullPath($AgentExe), [StringComparison]::OrdinalIgnoreCase) -and
-                $StartDelta -lt 1) {
-                $Targets += $ProcessInfo
+                [string]::Equals($ActualPath, [string]$Process.Path, [StringComparison]::OrdinalIgnoreCase) -and
+                $ActualStart.Ticks -eq $ExpectedStart.Ticks -and
+                $ActualStart.ToString("o") -ceq [string]$Record.started_at) {
+                $Targets += $Process
             }
         }
         catch {
             Write-Host "Ignoring a stale or invalid PID record."
         }
     }
-    if ($Targets.Count -eq 0) {
-        $Targets = @(Get-OwnedAgentProcesses)
+    if ($Targets.Count -eq 0 -and @(Get-OwnedAgentProcesses -AllSlots).Count -gt 0) {
+        throw "Cannot verify the running Agent against its PID, path and creation time. No process was stopped."
     }
     if ($Targets.Count -eq 0) {
         if (Test-Path -LiteralPath $PidPath) {
@@ -2015,7 +2022,8 @@ function Stop-PortableAgent {
         return
     }
     foreach ($Target in $Targets) {
-        Stop-Process -Id ([int]$Target.ProcessId) -Force -ErrorAction SilentlyContinue
+        if (-not $Target.HasExited) { $Target.Kill() }
+        if (-not $Target.WaitForExit(15000)) { throw "The verified Agent did not exit." }
     }
     if (Test-Path -LiteralPath $PidPath) {
         Remove-Item -LiteralPath $PidPath -Force
@@ -2036,16 +2044,37 @@ function Invoke-PortableForegroundAgentRun([bool]$ScheduledMode) {
     try {
         $RecoveryContext = [Environment]::GetEnvironmentVariable("RIGPILOT_UPDATE_RECOVERY_ID", "Process")
         [Environment]::SetEnvironmentVariable("RIGPILOT_UPDATE_RECOVERY_ID", $null, "Process")
-        if (-not [string]::IsNullOrEmpty($RecoveryContext)) { $script:AgentExe = Resolve-PortableAgentExe }
+        # Never use a target cached before a concurrent version switch.
+        if ($PortableRoot) { $script:AgentExe = Resolve-PortableAgentExe }
         if (-not [string]::IsNullOrEmpty($RecoveryContext) -and
             (-not $ScheduledMode -or -not (Test-PortableRecoveryLaunchAllowed $RecoveryContext))) {
             return 0
         }
-        if (@(Get-OwnedAgentProcesses).Count -gt 0) {
+        if (@(Get-OwnedAgentProcesses -AllSlots).Count -gt 0) {
             Write-Host "RigPilot portable Agent is already running." -ForegroundColor Yellow
             return 0
         }
-        Initialize-PortableEnrollment $ScheduledMode
+        $Maintenance = Join-Path $DataDir "bootstrap-v2\transaction.json"
+        $Transaction = $null
+        if (Test-Path -LiteralPath $Maintenance) {
+            Assert-NotReparsePoint $Maintenance "Maintenance transaction"
+            $Transaction = Get-Content -LiteralPath $Maintenance -Raw -Encoding UTF8 | ConvertFrom-Json
+        }
+        if ($null -ne $Transaction -and $Transaction.phase -notin @("restored","committed")) {
+            $RequestPath = Join-Path $DataDir "bootstrap-maintenance.json"
+            Assert-NotReparsePoint $RequestPath "Maintenance request"
+            $Request = Get-Content -LiteralPath $RequestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (-not $ScheduledMode -or $Transaction.phase -cne "trial" -or
+                [string]$Transaction.id -cnotmatch '^[0-9a-f]{32}$' -or
+                [string]$Request.id -cne [string]$Transaction.id -or
+                $AgentExe -ne (Join-Path $PortableRoot "RigPilotAgent.exe") -or
+                (Get-FileHash -LiteralPath $AgentExe -Algorithm SHA256).Hash -ne $Request.agent_sha256 -or
+                -not (Test-PortableEnrolledIdentityFile)) {
+                throw "Unfinished bootstrap maintenance. Rerun the verified local maintenance kit."
+            }
+            # Keep the enrolled config byte-for-byte while the new Agent is on trial.
+        }
+        else { Initialize-PortableEnrollment $ScheduledMode }
 
         # Use a single command-line string for the same Windows PowerShell
         # 5.1 quoting reason as Restart-Elevated above.
@@ -2101,16 +2130,22 @@ function Invoke-PortableForegroundAgentRun([bool]$ScheduledMode) {
         $AgentExitCode = $AgentProcess.ExitCode
     }
     finally {
-        if (Test-Path -LiteralPath $PidPath) {
+        try {
+            $ExitMutex = Enter-PortableLaunchMutex
             try {
-                $CurrentRecord = Get-Content -LiteralPath $PidPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                if ([int]$CurrentRecord.pid -eq $AgentProcess.Id) {
-                    Remove-Item -LiteralPath $PidPath -Force
+                if (Test-Path -LiteralPath $PidPath -PathType Leaf) {
+                    $CurrentRecord = Get-Content -LiteralPath $PidPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    if ([int]$CurrentRecord.pid -eq $AgentProcess.Id -and
+                        [string]$CurrentRecord.started_at -ceq [string]$Record.started_at -and
+                        [string]$CurrentRecord.executable_path -eq [string]$Record.executable_path) {
+                        Remove-Item -LiteralPath $PidPath -Force
+                    }
                 }
             }
-            catch {
-                Write-Host "Could not clean the PID record: $($_.Exception.Message)" -ForegroundColor Yellow
-            }
+            finally { Exit-PortableLaunchMutex $ExitMutex }
+        }
+        catch {
+            Write-Host "Could not clean the PID record: $($_.Exception.Message)" -ForegroundColor Yellow
         }
     }
     return $AgentExitCode
@@ -2165,6 +2200,21 @@ try {
             -RequestedScheduled ([bool]$Scheduled) `
             -RequestedBootstrapEnrollment ([bool]$BootstrapEnrollment)
         exit $ElevatedExitCode
+    }
+
+    if ($Action -eq "EnsureRecovery") {
+        if ($PortableRoot -ne (Join-Path (Get-TrustedProgramDataRoot) "RigPilotAgentPortable")) {
+            throw "Recovery setup requires the protected installation."
+        }
+        foreach ($Path in @($PortableRoot, $DataDir, $script:PSCommandPath, (Join-Path $PortableRoot "RigPilotAgentUpdater.ps1"))) {
+            Assert-NotReparsePoint $Path "Recovery boundary"
+            Assert-PortableProtectedAcl $Path
+        }
+        Import-Module ScheduledTasks -ErrorAction Stop
+        $Task = Get-ScheduledTask -TaskPath "\" -TaskName $AutostartTaskName -ErrorAction Stop
+        if (-not (Test-OwnedAutostartTask $Task)) { throw "An existing protected startup task is required." }
+        Install-PortableRecoveryWatchdog
+        exit 0
     }
 
     if ($Action -eq "InstallAutostart") {

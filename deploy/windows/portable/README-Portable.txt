@@ -1,4 +1,4 @@
-RigPilot Agent 0.8.70 Windows 便携版
+RigPilot Agent 0.9.7 Windows 便携版
 ==================================
 
 特点
@@ -113,14 +113,12 @@ portable-agent.ps1。portable-entry.ps1 会在旧版受信启动器读取受保�
 
 矿工包与飞行表
 --------------
-- 全新 0.6.16 便携配置默认启用托管挖矿、当前控制端下载和本地矿工运行目录。
-- Web 飞行表可选择 XMRig、SRBMiner-MULTI、Pearl Miner、Seine，不需要填写 profile 或程序路径。
+- 全新便携配置默认启用托管挖矿、当前控制端下载和本地矿工运行目录。
+- Web 飞行表可选择 XMRig、SRBMiner-MULTI、Pearl Miner，不需要填写 profile 或程序路径。
 - 控制端会显示官方 GitHub 目录中的可用版本及 Windows/Linux 可用性；应用飞行表时，
   控制端先缓存所选 Windows 包，再下发给 Agent。未被飞行表或活动任务引用的第 4 个
   及更旧版本会在后续清理中删除。
 - XMRig 可填写 CPU 挖矿核心数（线程数），留空由 XMRig 自动选择。
-- Seine 支持 BNT（blocknet-argon2id）CPU 挖矿，线程留空自动选择；可选择 balanced、throughput 或 efficiency。
-  该矿池协议不接受密码；API 未报告的 Share 保持未知，不显示为零。
 - SRBMiner 的受支持双挖由同一个 SRBMiner 进程完成，主副项必须使用同一版本。
 - SRBMiner 按型号 OC（例如 5080、5070、5060 Ti）会自动匹配同型号卡并直接生成官方 --gpu-coffset0/1、--gpu-cclock0/1、
   --gpu-moffset0/1、--gpu-mclock0/1、--gpu-plimit0/1 参数；Offset 与对应 Lock
@@ -136,7 +134,7 @@ portable-agent.ps1。portable-entry.ps1 会在旧版受信启动器读取受保�
 
 GPU OC
 ------
-- 全新 0.6.16 便携配置默认把 allow_gpu_oc 设为 true，厂商仅允许 NVIDIA。
+- 全新便携配置默认把 allow_gpu_oc 设为 true，厂商仅允许 NVIDIA。
 
 CPU 温度
 --------
@@ -172,18 +170,14 @@ CPU 温度
   data、versions 和未知文件永远不在删除集合中。
 - agent_update.v1 的 portable-agent.ps1 与 RigPilotAgentUpdater.ps1 是 ACL 锁定的固定受信对，
   远程更新不会替换它们；实际根清单会记录它们当前的真实哈希，后续更新仍可连续执行。
-- 0.8.62 完整包改进失败回滚：交接前确认旧程序与原设备身份，失败后仅对该次更新做
-  有限恢复；原 Agent 仍在运行时不另开实例。正常停止不会触发恢复，显式执行
-  Stop-RigPilotAgent.bat 或 Remove-Autostart.bat 会取消该安装仍在途的更新启动意图。
-- 此改进属于完整包中的受信脚本。已安装旧受信脚本的设备仅在线升级 EXE，不能获得
-  新脚本的恢复保障；不能把本次新包发布说成已修复旧设备上此前中断的更新。
-- 已有设备应在确认没有在途更新后，由管理员从原受保护目录停止 Agent，并将校验通过
-  的完整包程序文件覆盖到同一 C:\ProgramData\RigPilotAgentPortable。保留原 data、versions
-  及原身份，不复制其他设备的数据，也不删除有效的 active-agent.json。随后从这个目录
-  运行 Install-Autostart.bat，重建程序权限和自启/更新恢复任务。
-- 若保留的有效指针仍选择旧版本槽，本次原位完整包维护更新了受信脚本，实际运行的
-  Agent 仍可能是该旧槽；确认原身份在线后，再由用户通过正常升级入口选择新版本。
-  原本没有版本指针的安装会运行完整包根目录的新 EXE。验收以实际心跳版本为准。
+- 从 0.9.0 起使用 Bootstrap v2。启动器与更新器按安装时的文件摘要成对核验。
+  旧设备请在本机或独立远程桌面中使用一次性维护包。先用管理员 PowerShell 运行
+  Install-BootstrapV2.ps1 做预检，核实安装位置、权限和当前任务，再加 -Apply 执行。
+  维护包会保存原运行目标，核对保留的设备身份，切换到新程序并等待两次认证心跳。
+  如维护中断，请查阅随包 README-Windows.md。不要手动覆盖程序或重注册设备。
+- 后续在线更新保留两份固定脚本。更新器核对旧进程和启动器的身份，在收到本次
+  任务许可后才切换版本。失败时保留原目标，按原启动意图尝试恢复，等待认证心跳。
+  明确停止或取消自启后，恢复任务不会擅自重启 Agent。
 - 不要在已有受保护安装时从一个没有对应身份的新解压目录运行首次接入，也不要为通过
   预检删除 config.json/state.json。发现未完成更新、旧程序缺失或身份不一致，应先调查
   原事务，不能靠反复覆盖、重注册或删除版本槽恢复。
@@ -229,7 +223,7 @@ CPU 温度
 
 额外参数（Agent 0.8.31）
 -----------------------
-- XMRig、SRBMiner、Pearl Miner 和 Seine 支持每项额外参数文本，最多 4096 字符。
+- XMRig、SRBMiner 和 Pearl Miner 支持每项额外参数文本，最多 4096 字符。
 - 引号可包裹含空格的值，未知的新软件参数按原参数列表传入，不经过 shell。
 - 钱包、矿池、worker、设备、API、配置/日志路径及受管 OC 参数仍使用飞行表字段。
 - 清空文本可移除额外参数；独立双挖各自使用对应文本，SRB 集成双挖按主、副顺序追加。
