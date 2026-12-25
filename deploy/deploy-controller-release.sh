@@ -28,7 +28,7 @@ health_port=${RIGPILOT_CONTROLLER_HEALTH_PORT:-8080}
 # newly started Controller to report healthy before rolling back.  The
 # default of 30 preserves the historical window for compatibility;
 # releases that migrate the live database during startup can exceed it
-# (0.8.50 measured 89.68s), so deploy such versions with
+# on a large database, so deploy such versions with
 # RIGPILOT_HEALTH_WAIT_SECONDS >= 180.
 health_wait_seconds=${RIGPILOT_HEALTH_WAIT_SECONDS:-30}
 readonly lock_file="/run/lock/rigpilot-controller-deploy.lock"
@@ -664,14 +664,19 @@ allowed_files = {
     "server/database.py",
     "server/flight_v2_storage.py",
     "server/main.py",
+    "server/oc_manager.py",
+    "server/imported_miners.py",
     "server/managed_miners.py",
     "server/miner_adapters/__init__.py",
     "server/miner_adapters/builtin.py",
     "server/miner_adapters/contract.py",
+    "server/miner_adapters/imported.py",
+    "server/miner_adapters/flight_scripts.py",
+    "server/miner_adapters/telemetry.py",
     "server/miner_adapters/retired.py",
     "server/miner_adapters/templates.py",
     "server/miner_adapters/runtime_v1.py",
-    "server/miner_adapters/seine_catalog.py",
+    "server/miner_adapters/execution.py",
     "server/miner_adapters/srb_catalog.py",
     "server/miner_adapters/validation.py",
     "server/miner_adapters/workload.py",
