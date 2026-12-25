@@ -51,14 +51,20 @@ program slots in /opt/rigpilot-agent, configuration in
 and runtime data in /var/lib/rigpilot-agent. Re-running Install.sh upgrades the
 program while preserving configuration and device identity.
 
-After this one manual installation, agent_update.v1 is enabled. The controller
+For enrolled v1 devices, use the separate Bootstrap v2 maintenance kit.
+Use sudo /usr/bin/python3 -I ./Maintain.py to check the local installation.
+Add --apply only after a successful preflight. The maintenance tool preserves
+the current identity and requires two authenticated heartbeats from the new
+process. See the kit's README.txt for interruption and recovery procedures.
+
+On a new Bootstrap v2 installation, agent_update.v1 is enabled. The controller
 can send the matching Ubuntu OnlineUpdate archive. The fixed installed updater
 checks its archive, installs only RigPilotAgent into a new version slot, waits
 for two authenticated heartbeats, and rolls back if the replacement does not
 reconnect. A recovery timer completes or rolls back an update interrupted by a
 reboot. Online packages cannot replace RigPilotAgentLauncher.sh or
 RigPilotAgentUpdater.py; changing those trust anchors requires a deliberate
-manual Install.sh run with a complete package.
+local maintenance operation with a verified complete package.
 
 The system installation also adds a fixed supervision.conf systemd drop-in.
 The Agent notifies systemd only when its main heartbeat loop continues making
@@ -178,13 +184,3 @@ INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
 CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
-
-Seine CPU mining
-----------------
-Seine supports BNT (blocknet-argon2id) CPU pool jobs. Omitted threads are
-automatic; profiles are balanced, throughput and efficiency. The pool
-protocol does not accept a password. Shares remain unknown when the miner
-API does not report them. Official Seine 0.2.15 Linux assets require glibc
-2.39. On Ubuntu 22.04, explicitly select the separately distributed RigPilot
-glibc 2.35 CPU compatibility build as an uploaded package; its own archive
-SHA identifies that build and never replaces the pinned official asset.
