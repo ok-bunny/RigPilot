@@ -24,6 +24,7 @@ from .miner_adapters.validation import (
 from .miner_adapters.workload import WORKLOAD_COIN_MAX_LENGTH, canonical_workload_coin
 from .workload import _utc_time
 from .miner_adapters import MINER_ADAPTERS
+from .miner_adapters import imported as imported_contract
 from .miner_adapters.templates import (
     DEFAULT_WORKER_TEMPLATE, DEFAULT_WALLET_WORKER_TEMPLATE, MAX_WORKER_TEMPLATE_CHARS,
     validate_worker_name_template,
@@ -457,6 +458,24 @@ class StrictRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
 
 
+class MinerScriptFile(StrictRequest):
+    origin: Literal["github", "local"] = "local"
+    package_id: str = Field(min_length=1, max_length=160, pattern=r"^[a-zA-Z0-9._-]+$")
+    platform: Literal["windows", "linux"]
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class MinerScriptBindingRequest(StrictRequest):
+    script_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    bindings: list[MinerScriptFile] = Field(min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def distinct_packages(self) -> MinerScriptBindingRequest:
+        if len({item.package_id for item in self.bindings}) != len(self.bindings):
+            raise ValueError("同一原包不能重复绑定")
+        return self
+
+
 class MiningAutostartUpdate(StrictRequest):
     enabled: bool
 
@@ -656,6 +675,11 @@ class FlightGpuOc(StrictRequest):
 
 
 class FlightMinerCreate(StrictRequest):
+    # Only a validated script/profile and a catalog release select an asset.
+    # Asset URLs, entry paths and program digests are never request fields.
+    script_origin: Literal["github", "local"] | None = None
+    script_key: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,47}$")
+    script_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     # ``generic`` keeps existing API clients and custom local supervisors
     # compatible. The web console exposes the supported managed choices.
     miner_type: str = Field(default="generic", min_length=1, max_length=80)
@@ -696,7 +720,7 @@ class FlightMinerCreate(StrictRequest):
     @classmethod
     def validate_miner_adapter(cls, value: str) -> str:
         normalized = value.strip().lower()
-        if normalized == "generic":
+        if normalized in {"generic", "imported"}:
             return normalized
         try:
             return MINER_ADAPTERS.require(normalized).legacy_miner_type
@@ -706,8 +730,8 @@ class FlightMinerCreate(StrictRequest):
     @model_validator(mode="before")
     @classmethod
     def normalize_miner_defaults(cls, value: Any) -> Any:
-        if isinstance(value, dict) and str(value.get("miner_type", "")).strip().lower() in {"seine", "org.zpalmtree.seine"}:
-            # Seine has no pool-password CLI mapping; omission means empty.
+        if isinstance(value, dict) and str(value.get("miner_type", "")).strip().lower() == "imported":
+            # A registered miner without a password field requires an empty value.
             value = dict(value)
             value.setdefault("pool_password", "")
         return value
@@ -726,6 +750,21 @@ class FlightMinerCreate(StrictRequest):
 
     @model_validator(mode="after")
     def validate_miner_version_style(self) -> FlightMinerCreate:
+        selection = (self.script_origin, self.script_key, self.script_sha256)
+        if any(selection) and (self.miner_type != "imported" or not all(selection)):
+            raise ValueError("请选择完整的适配脚本、来源与版本")
+        if self.miner_type == "imported":
+            if (not re.fullmatch(r"imported-[a-f0-9]{32}", self.miner_profile)
+                    or not self.miner_version or not self.algorithm or self.miner_package_id is not None
+                    or self.device_indices or self.execution_mode != "native"):
+                raise ValueError("导入矿工仅允许已登记的版本、算法和原生平台，不接受包地址或选卡")
+            # Full validation requires the server-owned, platform-specific binding.
+            self.extra_config = imported_contract.normalize_preset_options(self.extra_config)
+            if not 8 <= len(self.pool_url) <= 512:
+                raise ValueError("pool_url must contain 8 to 512 characters")
+            return self
+        if self.miner_profile.lower().startswith("imported-"):
+            raise ValueError("导入矿工必须使用独立类型")
         if "extra_args" in self.extra_config:
             extra_args = normalize_extra_args(self.extra_config["extra_args"])
             parse_extra_args(extra_args, miner_type=self.miner_type)
@@ -746,8 +785,6 @@ class FlightMinerCreate(StrictRequest):
     @field_validator("pool_password")
     @classmethod
     def validate_pool_password(cls, value: str, info: Any) -> str:
-        if info.data.get("miner_type") == "seine" and value != "":
-            raise ValueError("Seine does not support pool_password; leave it empty")
         if any(ord(character) < 32 for character in value):
             raise ValueError("pool_password contains control characters")
         return value
@@ -771,6 +808,9 @@ class FlightSheetCreate(FlightMinerCreate):
 
     @model_validator(mode="after")
     def require_secondary_for_independent_mode(self) -> FlightSheetCreate:
+        if (self.secondary is not None and self.secondary.miner_type == "imported") or (
+                self.miner_type == "imported" and (self.secondary is not None or self.gpu_oc is not None)):
+            raise ValueError("导入矿工只支持独立的主矿工，不接管矿工 OC")
         if self.secondary_mode == "independent" and self.secondary is None:
             raise ValueError("independent secondary_mode requires a secondary miner")
         return self
@@ -885,6 +925,33 @@ class DeviceGpuOcSetting(GpuSetting):
         return self
 
 
+class GpuAutoFan(StrictRequest):
+    target_c: int = Field(ge=40, le=85)
+    memory_target_c: int | None = Field(default=None, ge=50, le=100)
+    min_percent: int = Field(ge=30, le=100)
+    max_percent: int = Field(ge=30, le=100)
+
+    @model_validator(mode="after")
+    def validate_range(self):
+        if self.min_percent > self.max_percent:
+            raise ValueError("自动风扇最低转速不能高于最高转速")
+        return self
+
+
+class GpuOcPolicy(StrictRequest):
+    delay_seconds: int = Field(default=0, ge=0, le=300)
+    wait_for_load: bool = False
+    recover_power: bool = False
+    fan: GpuAutoFan | None = None
+
+    @field_validator("delay_seconds")
+    @classmethod
+    def delay_or_immediate(cls, value: int) -> int:
+        if 0 < value < 10:
+            raise ValueError("延迟时间为 0 或 10 至 300 秒")
+        return value
+
+
 class AgentGpuOcApply(StrictRequest):
     """One immediate NVIDIA NVML adjustment for one reported device GPU."""
 
@@ -895,6 +962,7 @@ class AgentGpuOcApply(StrictRequest):
         pattern=r"^[^\x00-\x1f\x7f]+$",
     )
     setting: DeviceGpuOcSetting
+    policy: GpuOcPolicy | None = None
 
 
 class AgentGpuOcBatchSetting(StrictRequest):
@@ -939,6 +1007,52 @@ class AgentGpuOcBatchApply(_GpuOcBatchTargets):
     """Apply one shared adjustment only to the explicitly selected card UUIDs."""
 
     setting: AgentGpuOcBatchSetting
+    policy: GpuOcPolicy | None = None
+
+
+class OcTemplate(StrictRequest):
+    name: str = Field(min_length=1, max_length=64)
+    algorithm: str = Field(default="", max_length=64)
+    model: str = Field(default="", max_length=64)
+    brand: str = Field(default="", max_length=64)
+    setting: AgentGpuOcBatchSetting
+    policy: GpuOcPolicy = Field(default_factory=GpuOcPolicy)
+
+    @field_validator("name", "algorithm", "model", "brand")
+    @classmethod
+    def printable(cls, value: str) -> str:
+        if not value.isprintable() and value:
+            raise ValueError("模板名称和匹配条件不能包含控制字符")
+        return " ".join(value.split())
+
+    @model_validator(mode="after")
+    def check_setting(self):
+        if not self.setting.model_dump(exclude_none=True):
+            raise ValueError("模板必须包含至少一项 OC 参数")
+        if self.policy.fan and self.setting.fan_percent is not None:
+            raise ValueError("自动温控与固定风扇百分比不能同时设置")
+        if self.policy.recover_power and self.setting.power_limit_w is None:
+            raise ValueError("启用功耗保护前请设置功耗上限")
+        return self
+
+
+OcBindingKey = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")]
+
+
+class OcManagerConfig(StrictRequest):
+    enabled: bool
+    bindings: dict[OcBindingKey, OcBindingKey] = Field(default_factory=dict, max_length=128)
+
+
+class OcPreview(OcManagerConfig):
+    flight_sheet_id: OcBindingKey
+
+
+class OcRestore(StrictRequest):
+    gpu_uuid: str = Field(min_length=4, max_length=128, pattern=r"^[^\x00-\x1f\x7f]+$")
+    index: int = Field(ge=0, le=31)
+    mode: Literal["stable", "power"]
+    observed_at: str = Field(min_length=1, max_length=64)
 
 
 class AgentGpuOcBatchClear(_GpuOcBatchTargets):

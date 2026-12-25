@@ -23,6 +23,7 @@ from typing import Any, Callable
 from urllib.parse import quote, urlparse
 
 from .miner_adapters import MINER_ADAPTERS, ReleaseSource
+from .miner_adapters.retired import is_retired_miner
 
 
 # ``miner-adapter.v1`` is now the canonical inventory.  The legacy miner type
@@ -68,6 +69,7 @@ class ManagedMinerAsset:
     variant: str | None = None
     source_type: str = "github"
     expected_sha256: str | None = None
+    prerelease: bool = False
 
     @property
     def package_id(self) -> str:
@@ -251,6 +253,27 @@ def _official_asset_url(
         f"https://github.com/{definition.owner}/{definition.repo}/releases/download/"
         f"{tag}/{filename}"
     )
+
+
+def verified_script_asset(asset: ManagedMinerAsset) -> bool:
+    """Only trust exact release assets or the controller's verified, non-downloadable cache."""
+    try:
+        definition = _DEFINITIONS[asset.miner_type]
+        asset_spec = MINER_ADAPTERS.require(asset.miner_type).asset(asset.os_family,asset.variant)
+        filename, kind = _asset_filename(asset.miner_type, asset.version, asset.os_family, asset.variant)
+        if filename != asset.filename or kind != asset.archive_type:
+            return False
+        if asset.expected_sha256 is not None and not re.fullmatch("[0-9a-f]{64}", asset.expected_sha256):
+            return False
+        if asset_spec.sha256_by_version and (asset_spec.expected_sha256(asset.version) is None
+               or asset_spec.expected_sha256(asset.version) != asset.expected_sha256):
+            return False
+        if asset.source_type=="controller_cache":
+            return asset.download_url is None and asset.expected_sha256 is not None
+        tag=definition.release_source.tag_for_version(asset.version)
+        return asset.source_type=="github" and asset.download_url==_official_asset_url(definition,tag,filename)
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def _release_from_version(
@@ -481,6 +504,7 @@ def _fetch_github_releases(owner: str, repo: str) -> list[dict[str, Any]]:
 def _parse_releases(
     definition: _MinerDefinition,
     documents: list[dict[str, Any]],
+    *, for_scripts: bool = False,
 ) -> tuple[ManagedMinerRelease, ...]:
     accepted: list[ManagedMinerRelease] = []
     seen: set[str] = set()
@@ -490,7 +514,7 @@ def _parse_releases(
         prerelease = document.get("prerelease")
         if not isinstance(prerelease, bool):
             continue
-        if prerelease and not definition.release_source.allows_prereleases:
+        if prerelease and not for_scripts and not definition.release_source.allows_prereleases:
             continue
         tag_and_version = definition.release_source.parse_tag(document.get("tag_name"))
         if not tag_and_version:
@@ -502,12 +526,15 @@ def _parse_releases(
         if not isinstance(raw_assets, list):
             continue
         asset_records: dict[str, tuple[str, object]] = {}
+        duplicate_names: set[str] = set()
         for item in raw_assets[:100]:
             if not isinstance(item, dict):
                 continue
             name = item.get("name")
             url = item.get("browser_download_url")
             if isinstance(name, str) and isinstance(url, str):
+                if name in asset_records:
+                    duplicate_names.add(name)
                 asset_records[name] = (url, item.get("digest"))
         assets: dict[str, ManagedMinerAsset] = {}
         for os_family, variant, asset_key in _asset_specs(
@@ -540,6 +567,14 @@ def _parse_releases(
                 and record[1] != f"sha256:{expected_sha256}"
             ):
                 continue
+            if for_scripts:
+                if filename in duplicate_names:
+                    continue
+                digest = record[1]
+                if digest is not None:
+                    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                        continue
+                    expected_sha256 = digest[7:]
             parsed_url = urlparse(official_url)
             if (
                 parsed_url.scheme != "https"
@@ -560,6 +595,7 @@ def _parse_releases(
                 download_url=official_url,
                 variant=variant,
                 expected_sha256=expected_sha256,
+                prerelease=prerelease,
             )
         if not assets:
             continue
@@ -579,7 +615,7 @@ def _parse_releases(
         key=lambda release: definition.release_source.version_sort_key(release.version),
         reverse=True,
     )
-    if not definition.release_source.allows_prereleases:
+    if for_scripts or not definition.release_source.allows_prereleases:
         return tuple(accepted)
 
     latest_stable = next(
@@ -626,6 +662,11 @@ class ManagedMinerCatalog:
         self._expires_at = 0.0
         self._catalog = fallback_catalog()
         self._sources = {miner_type: "fallback" for miner_type in MINER_TYPES}
+        # One GitHub response serves both catalogues. Built-in adapters keep
+        # their stable-only policy even when a script offers a preview.
+        self._script_catalog = dict(self._catalog)
+        self._script_sources = dict(self._sources)
+        self._script_failures: set[str] = set()
         self._refresh_errors: dict[str, str | None] = {
             miner_type: None for miner_type in MINER_TYPES
         }
@@ -639,11 +680,16 @@ class ManagedMinerCatalog:
     def _perform_refresh(self) -> None:
         updates: dict[str, tuple[ManagedMinerRelease, ...]] = {}
         refresh_errors: dict[str, str | None] = {}
+        script_updates: dict[str, tuple[ManagedMinerRelease, ...]] = {}
         failed = False
         for miner_type in _DEFINITIONS:
             definition = _DEFINITIONS[miner_type]
             try:
                 documents = self._fetcher(definition.owner, definition.repo)
+                try:
+                    script_updates[miner_type] = _parse_releases(definition, documents, for_scripts=True)
+                except (RuntimeError, ValueError):
+                    failed = True
                 updates[miner_type] = _parse_releases(definition, documents)
                 refresh_errors[miner_type] = None
             except Exception as exc:
@@ -664,6 +710,9 @@ class ManagedMinerCatalog:
             errors.update(refresh_errors)
             self._catalog = catalog
             self._sources = sources
+            self._script_catalog = {**self._script_catalog, **script_updates}
+            self._script_sources.update(dict.fromkeys(script_updates, "github"))
+            self._script_failures = set(MINER_TYPES) - script_updates.keys()
             self._refresh_errors = errors
             self._expires_at = self._clock() + ttl
             self._checked_at = checked_at
@@ -717,7 +766,7 @@ class ManagedMinerCatalog:
 
     def releases(self, miner_type: str) -> tuple[ManagedMinerRelease, ...]:
         normalized = miner_type.strip().lower()
-        if normalized not in MINER_TYPES:
+        if is_retired_miner(normalized) or normalized not in MINER_TYPES:
             raise ValueError("unsupported managed miner type")
         self._start_background_refresh_if_needed()
         with self._lock:
@@ -773,6 +822,27 @@ class ManagedMinerCatalog:
         raise ValueError(
             f"{normalized_type} version {selected} is not in the current managed catalog"
         )
+
+    def native_labels(self):
+        """Channel labels for existing sheets, without any network operation."""
+        with self._lock:
+            return {(kind, row.version):{
+                "origin":"github", "prerelease":row.prerelease,
+                "version_label":"测试" if row.prerelease else "官方"
+            } for kind, releases in self._catalog.items() for row in releases}
+
+    def script_snapshot(self):
+        """Return immutable release rows immediately. Never wait for an upstream call."""
+        self._start_background_refresh_if_needed()
+        with self._lock:
+            return {kind: (releases, {
+                "catalog_source": self._script_sources[kind],
+                "refreshing": self._refresh_in_flight,
+                "refresh_error": ("GitHub 版本目录更新失败，保留上次结果"
+                                  if kind in self._script_failures else None),
+                "checked_at": self._checked_at.isoformat(timespec="seconds"),
+                "refresh_after": self._refresh_after.isoformat(timespec="seconds"),
+            }) for kind, releases in self._script_catalog.items()}
 
     def payload(self) -> list[dict[str, object]]:
         self._start_background_refresh_if_needed()
