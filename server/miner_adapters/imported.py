@@ -1,0 +1,371 @@
+"""Shared validation for versioned original packages and portable flight scripts."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import struct
+from typing import Any, Mapping
+
+from .retired import is_retired_miner
+from .validation import (
+    EXTRA_ARGS_RESERVED_FLAGS,
+    normalize_extra_args, parse_extra_args, parse_pool_endpoint, validate_option_value,
+)
+
+CAPABILITY = "managed_mining.flight_scripts.v1"
+CAPABILITY_V2 = "managed_mining.flight_scripts.v2"
+# Native trust boundaries; releases and algorithms come from the script and selected archive.
+_STATISTICS = {"srbminer": "http_json", "xmrig": "http_json", "pearlminer": "pearl_log"}
+_SRB_CPU_FIELDS = frozenset({"keepalive", "extended_log", "cpu_threads", "cpu_threads_reduce",
+                             "cpu_threads_intensity", "huge_pages", "randomx_1gb_pages", "extra_args"})
+_PRESET_FIELDS = {
+    "srbminer": frozenset({"keepalive", "extended_log", "pearl_k1", "extra_args"}),
+    "xmrig": frozenset({"cpu_threads", "cpu_max_threads_hint", "huge_pages", "randomx_1gb_pages",
+                        "keepalive", "pause_on_battery", "extra_args"}),
+    "pearlminer": frozenset({"gpu_backend", "cuda_variant", "extra_args"}),
+}
+# A preset selects its already-bound program. Options cannot redirect a
+# single CUDA entry to the other executable present in a dual-build archive.
+_PEARL_ENTRIES = {
+    ("windows", "miner.exe"): ("nvidia", "auto"),
+    ("linux", "miner"): ("amd", "auto"),
+    ("linux", "miner-cuda12"): ("nvidia", "cuda12"),
+    ("linux", "miner-cuda13"): ("nvidia", "cuda13"),
+}
+_PROTECTED_FLAGS = frozenset().union(*EXTRA_ARGS_RESERVED_FLAGS.values())
+_PROTECTED_WORDS = frozenset("""
+    address algo algorithm api auth background bind boot certificate cert cmd coin command config
+    configuration control cuda daemon daemonize destination device devices directory dir donate
+    endpoint env exec execute executable file fork hook host http https identity include json key
+    launch listen load log logfile login minername module net network oc opencl output pass password
+    passwd path pid plugin pool pools port power proxy reboot remote restart rig rpc script server
+    service shell shutdown socks socks5 ssl startupscript stratum syslog tcp telemetry tls token
+    url user username userpass wallet watchdog web webhook worker workers
+    cclock clock clocks coffset fan frequency fclock lock mclock moffset offset overclock plimit
+    voltage reset msr wrmsr rdmsr redirect tunnel scheduler commandline
+    xbar msvdd vmin vmax vddc mvdd vddci mvddc socclk coreclk memclk dclock sclock
+    powerlimit voltageoffset loader loadlib export topology tui interactive
+""".split())
+PROFILE = "imported"
+POOL_SCHEMES = ("stratum+tcp", "stratum+ssl", "stratum+tls", "stratum", "tcp", "ssl", "pearl")
+_PF_POOLS = {
+    "quantus": ("pearl", "stratum+tcp", "stratum+ssl", "stratum+tls"),
+    "proxima": ("pearl",),
+    "tenrai": ("stratum+tls", "stratum+ssl"),
+}
+_HEX = re.compile(r"[0-9a-f]{64}")
+PKG_ID = re.compile(r"imported-[a-f0-9]{32}-(?:windows|linux)-x64")
+_RESERVED = frozenset({
+    "cmd", "powershell", "pwsh", "bash", "sh", "zsh", "csh", "curl", "wget", "explorer",
+    "python", "python3", "perl", "node", "php", "lua", "ruby", "sudo", "env", "systemctl",
+    "wscript", "cscript", "regsvr32", "rundll32", "msiexec", "nvidia-smi", "wsl", "mshta",
+    "con", "aux", "prn", "nul", "rigpilotagent", "rigpilotagentupdater", "onezero",
+})
+_ARGV = {
+    "pool": ("--pool", "-o", "--url", "--server"),
+    "user": ("--user", "-u", "--wallet", "--address"),
+    "password": ("--pass", "-p", "--password"),
+    "algorithm": ("--algo", "-a", "--algorithm"),
+    "worker": ("--worker", "-w", "--rig-id", "--worker-name"),
+    "api": ("--api-port", "--http-port", "--api-bind", "--api", "--api-bind-http"),
+}
+_JSON = {
+    "pool": ("url", "pool", "server"),
+    "user": ("user", "wallet", "address"),
+    "password": ("pass", "password"),
+    "algorithm": ("algorithm", "algo"),
+    "worker": ("worker", "rig_id"),
+    "api": ("api_port", "http_port", "api_bind"),
+}
+_FIELDS = frozenset({
+    "version", "id", "name", "release", "resource", "algorithm", "platform",
+    "executable", "program_sha256", "archive_sha256", "launch", "telemetry",
+    "scripts", "coins", "script_sha256", "script_key", "script_version",
+})
+
+
+def _check(ok: bool, msg: str) -> None:
+    if not ok:
+        raise ValueError(msg)
+
+
+def validate_executable(name: Any, platform: str) -> str:
+    _check(platform in ("windows", "linux"), "不支持的原生平台")
+    _check(isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]{0,94}", name)
+           and ".." not in name and not name.endswith("."), "程序入口必须是单个文件名")
+    win = platform == "windows"
+    _check(win == name.lower().endswith(".exe"), "Windows 需要 .exe，Linux 需要原生 ELF")
+    stem = (name[:-4] if win else name).lower()
+    _check(not stem.endswith((".exe", ".dll", ".sh", ".ps1", ".bat", ".cmd", ".py",
+                              ".pl", ".so", ".js", ".vbs", ".msi", ".lnk", ".com"))
+           and stem.split(".")[0] not in _RESERVED
+           and not re.fullmatch(r"(?:lpt|com)\d(?:\..*)?", stem)
+           and not is_retired_miner(stem) and not stem.startswith("onezero"),
+           "程序入口已停用或类型不受支持")
+    return name
+
+
+def validate_binary_header(header_bytes: bytes, platform: str) -> None:
+    """Check the native x86_64 executable type before caching/launching it."""
+    b = header_bytes
+    _check(isinstance(b, bytes) and len(b) >= 64, "程序头不完整")
+    if platform == "windows":
+        offset = int.from_bytes(b[60:64], "little")
+        _check(b[:2] == b"MZ" and 64 <= offset <= len(b)-26 and b[offset:offset+4] == b"PE\0\0",
+               "Windows 需要有效的 PE 程序")
+        machine, sections, _, _, _, size, flags = struct.unpack_from("<HHIIIHH", b, offset+4)
+        _check(machine == 0x8664 and 0 < sections <= 96 and flags & 2 and not flags & 0x2000
+               and size >= 112 and b[offset+24:offset+26] == b"\x0b\x02",
+               "Windows 需要 x64 PE32+ 可执行程序")
+    elif platform == "linux":
+        _check(b[:7] == b"\x7fELF\x02\x01\x01" and b[16:18] in (b"\x02\x00", b"\x03\x00")
+               and b[18:20] == b"\x3e\x00" and int.from_bytes(b[24:32], "little") != 0
+               and b[52:54] == b"\x40\x00", "Linux 需要 x86_64 ELF 可执行程序")
+    else:
+        raise ValueError("未知程序平台")
+
+
+def validate_launch(launch: Any, telemetry_kind: str) -> dict:
+    if isinstance(launch, dict) and launch.get("format") == "preset":
+        key = launch.get("preset")
+        _check(set(launch) == {"format", "preset", "flags"} and isinstance(key, str)
+               and key in _STATISTICS and telemetry_kind == _STATISTICS[key],
+               "启动预设或统计来源不匹配")
+        # The editor uses this marker to show the pool password input.
+        # Actual flags and file paths are constructed by the trusted handler.
+        _check(launch["flags"] == ({} if key == "pearlminer" else {"password": "--password"}),
+               "预设不接受额外启动参数")
+        return launch
+    _check(isinstance(launch, dict) and launch.get("format") in ("argv", "json"),
+           "启动方式仅支持参数或 JSON")
+    fields = {"format", "flags"}
+    controls = _ARGV
+    if launch["format"] == "json":
+        fields.add("config_flag")
+        controls = _JSON
+        _check(launch.get("config_flag") in ("--config", "-c"), "JSON 配置参数不支持")
+    flags = launch.get("flags")
+    _check(set(launch) == fields and isinstance(flags, dict) and
+           {"pool", "user"} <= flags.keys() <= controls.keys(),
+           "启动字段不完整或含未授权的参数")
+    for key, flag in flags.items():
+        _check(flag in controls[key], "请使用受支持的启动参数或配置键")
+    _check(("api" in flags) == (telemetry_kind != "pearl_log"), "本地统计接口与启动参数不匹配")
+    return launch
+
+
+def validate_telemetry(telemetry: Any) -> dict:
+    from .telemetry import validate_profile
+    _check(isinstance(telemetry, dict) and set(telemetry) == {"kind", "profile", "path"},
+           "统计描述字段不正确")
+    kind, path, profile = (telemetry[k] for k in ("kind", "path", "profile"))
+    _check(kind in ("http_json", "pearl_log", "hive_json"), "统计来源不支持")
+    if kind == "pearl_log":
+        _check(path == "", "日志位置由 Agent 管理")
+    else:
+        _check(isinstance(path, str) and re.fullmatch(r"/[a-zA-Z0-9._/-]{0,127}", path)
+               and "//" not in path and not set(path.split("/")).intersection({".", ".."}),
+               "仅允许本机 API 的绝对路径，不含主机、参数和跳转")
+    if kind == "hive_json":
+        _check(profile == {}, "Hive 统计格式固定")
+    else:
+        _check(isinstance(profile, dict) and profile.get("source") == kind,
+               "统计来源与映射描述不一致")
+        validate_profile(profile)
+    return telemetry
+
+
+def requires_v2(spec: Mapping[str, Any]) -> bool:
+    """Only call on a trusted editor projection or a reconstructed, validated spec."""
+    return spec.get("requires_v2") is True or spec.get("origin") == "github"
+
+
+def adapter_key(spec: Mapping[str, Any]) -> str:
+    """Same program release on two native platforms has one editor identity."""
+    origin = spec.get("origin", "local")
+    _check(origin in ("local", "github"), "未知软件来源")
+    # Preserve every existing local ID. A same-numbered upstream release
+    # must never replace its local counterpart on a saved flight or restart.
+    fields = ["flight-script-v1" if origin == "local" else "flight-script-github-v1"]
+    for k in ("script_key", "name", "release", "algorithm", "resource"):
+        value = spec.get(k)
+        _check(isinstance(value, str) and 0 < len(value) <= 80, "缺少矿工版本身份")
+        fields.append(value.casefold())
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()[:32]
+
+
+def validate_spec(spec: Any) -> dict:
+    from .flight_scripts import build_spec
+    _check(type(spec) is dict and spec.keys() - {"origin", "requires_v2"} == _FIELDS
+           and ("origin" not in spec or spec["origin"] == "github")
+           and ("requires_v2" not in spec or spec["requires_v2"] is True)
+           and type(spec["version"]) is int
+           and spec["version"] == 2, "仅接受已登记的适配脚本，旧规则已停用")
+    resolved = build_spec(spec["scripts"], spec["release"], spec["platform"], spec["algorithm"],
+                          spec["archive_sha256"], spec["program_sha256"], origin=spec.get("origin", "local"))
+    _check(resolved == spec and hmac.compare_digest(spec_sha256(resolved), spec_sha256(spec)),
+           "适配脚本与程序、平台或算法的绑定不一致")
+    return spec
+
+
+def spec_sha256(spec: dict) -> str:
+    encoded = json.dumps(spec, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                         separators=(",", ":")).encode("utf-8")
+    _check(len(encoded) <= 16 * 1024, "适配描述过大")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _check_extra_args(text: str, preset: str | None, pearl_k1: bool) -> None:
+    # Reuse the built-in quoting, Unicode and conflict rules. Only flight
+    # options can supply these tokens, never an uploaded script.
+    args = parse_extra_args(text, miner_type=preset, reserved_flags=_PROTECTED_FLAGS)
+    _check(len(args) <= 128, "extra_args 参数过多")
+    k1 = False
+    for i, token in enumerate(args):
+        _check(not any(c in token for c in "\\/;$`|&<>@!^%\r\n\x00") and
+               all(c.isprintable() for c in token), "extra_args 含命令、路径或控制字符")
+        flag, equal, value = token.partition("=")
+        if token.startswith("-") and not re.fullmatch(r"-\d+(?:\.\d+)?", token):
+            _check(re.fullmatch(r"-{1,2}[A-Za-z][A-Za-z0-9_-]*", flag), "extra_args 参数名无效")
+            key = flag.lstrip("-").lower().replace("_", "-")
+            words = {word.rstrip("0123456789") for word in key.split("-")}
+            base = key.rstrip("0123456789")
+            _check(not words.intersection(_PROTECTED_WORDS)
+                   and not any(f.startswith("--"+base) for f in _PROTECTED_FLAGS if f.startswith("--"))
+                   and not base.startswith(("gpu-id", "gpu-device", "gpu-platform", "gpu-reset",
+                                            "gpu-clock", "gpu-power", "gpu-mem", "gpu-voltage"))
+                   and not any(key.startswith(word) for word in ("api", "wallet", "pool", "proxy", "http",
+                       "pass", "user", "config", "logfile", "exec", "script", "worker", "tls", "ssl"))
+                   and key not in {"help", "version", "h", "v", "gpu", "gpu-id", "gpus", "keepalive"},
+                   "extra_args 不能覆盖受管参数或运行控制")
+            if key == "pearl-k1":
+                _check(flag == "--pearl-k1" and preset in (None, "srbminer") and not k1 and not pearl_k1,
+                       "--pearl-k1 只能在 SRBMiner 的开关或额外参数中设置一次")
+                k1 = True
+                indices = value if equal else (
+                    args[i+1] if i+1 < len(args) and not args[i+1].startswith("-") else None)
+                _check(indices is None or re.fullmatch(r"[0-9]{1,2}(?:,[0-9]{1,2}){0,63}", indices),
+                       "--pearl-k1 只支持开关或设备编号列表")
+        else:
+            _check(i > 0, "extra_args 须以参数名开始")
+            value = token
+        _check(":" not in value and ".." not in value and not value.startswith(".")
+               and not re.search(r"(?i)\.(?:ps1|cmd|bat|exe|sys|sh|py|dll|so|json|conf|cfg|ini|log|txt)$", value),
+               "extra_args 不能指定路径或外部文件")
+
+
+def normalize_preset_options(options: Any, spec: dict | None = None) -> dict:
+    """Validate explicit flight controls. Never materialize adapter defaults."""
+    _check(isinstance(options, dict), "脚本参数必须是对象")
+    if not options:
+        return {}
+    from .builtin import MINER_ADAPTERS
+    key = None
+    if spec is not None:
+        validate_spec(spec)
+        _check(spec["launch"]["format"] == "preset", "此脚本不支持预设参数")
+        key = spec["launch"]["preset"]
+    fields = dict(_PRESET_FIELDS)
+    if spec is None:
+        fields["srbminer"] |= _SRB_CPU_FIELDS
+    elif key == "srbminer" and spec["resource"] == "cpu":
+        fields["srbminer"] = _SRB_CPU_FIELDS
+    choices = [k for k, available in fields.items() if key in (None, k) and options.keys() <= available]
+    _check(bool(choices), "预设参数未知或与软件不匹配")
+    scalars = {o.name:o for o in MINER_ADAPTERS.require(choices[0]).options}
+    result = {}
+    for name, value in options.items():
+        if name == "extra_args":
+            _check(isinstance(value, str), "extra_args 必须是字符串")
+            text = normalize_extra_args(value)
+            if text:
+                _check_extra_args(text, key, options.get("pearl_k1") is True)
+                result[name] = text
+        elif name == "pearl_k1":
+            _check(type(value) is bool, "pearl_k1 必须是布尔值")
+            result[name] = value
+        else:
+            _check(value is not None, "请省略未指定的预设参数")
+            result[name] = validate_option_value(scalars[name], value)
+    if key == "srbminer":
+        if spec["algorithm"] not in ("randomx", "randomarq"):
+            _check(not result.get("randomx_1gb_pages"), "此算法不支持 RandomX 1 GB 大页")
+        _check(not ({"cpu_threads", "cpu_threads_reduce"} <= result.keys()), "不可同时设置线程数和线程减少量")
+        args = result.get("extra_args", "")
+        if result.get("pearl_k1") or any(a.partition("=")[0]=="--pearl-k1" for a in parse_extra_args(args,miner_type=key)):
+            _check(spec["algorithm"]=="pearlhash", "Pearl K1 仅适用于 SRBMiner 的 pearlhash 算法")
+            adapter = MINER_ADAPTERS.require(key)
+            adapter.validate_execution_context("pearlhash",spec["release"],{"extra_args":"--pearl-k1"},coin="PEARL")
+    if key == "pearlminer":
+        entry = _PEARL_ENTRIES.get((spec["platform"], spec["executable"]))
+        _check(entry is not None, "不支持的 Pearl Miner 入口")
+        backend, cuda = entry
+        _check(result.get("gpu_backend", "auto") in ("auto", backend)
+               and result.get("cuda_variant", "auto") in ("auto", cuda),
+               "Pearl Miner 的后端或 CUDA 版本与已绑定入口不匹配")
+    return result
+
+
+def validate_descriptor(extra: Any) -> dict:
+    """Check the wire envelope independently of package metadata."""
+    _check(isinstance(extra, dict) and set(extra) in (
+        {"adapter", "adapter_sha256"}, {"adapter", "adapter_sha256", "preset_options"}),
+           "适配版本需要完整的摘要绑定")
+    spec = validate_spec(extra["adapter"])
+    _check(adapter_key(spec) == spec["id"] and spec_sha256(spec) == extra["adapter_sha256"],
+           "适配描述、版本身份或摘要不符")
+    if "preset_options" in extra:
+        options = normalize_preset_options(extra["preset_options"], spec)
+        _check(options and options == extra["preset_options"], "脚本参数必须非空且规范")
+    return spec
+
+
+def validate_binding(extra: Any, package: Any, algorithm: Any, profile: Any) -> dict:
+    spec = validate_descriptor(extra)
+    platform = spec["platform"]
+    expected = f"imported-{spec['id']}-{platform}-x64"
+    _check(isinstance(package, dict) and package.get("id") == expected
+           and package.get("managed_os_family") == platform
+           and package.get("sha256") == spec["archive_sha256"]
+           and package.get("version") == spec["release"]
+           and package.get("archive_type") == ("zip" if platform == "windows" else "tar.gz")
+           and profile == "imported-" + spec["id"] and isinstance(algorithm, str)
+           and algorithm.lower() == spec["algorithm"].lower(), "矿工包、平台、算法或版本绑定不一致")
+    return spec
+
+
+
+def validate_preset_pool(spec: dict, pool_url: str, coin: str) -> None:
+    """The generic imported protocol list is wider than a single launcher."""
+    launch = spec["launch"]
+    _check(isinstance(coin, str) and coin.upper() in spec["coins"], "币种与脚本算法不匹配")
+    if launch.get("format") != "preset":
+        parse_pool_endpoint(pool_url, POOL_SCHEMES)
+        return
+    from .builtin import MINER_ADAPTERS
+    key = launch["preset"]
+    if key == "pearlminer" and spec["algorithm"] in _PF_POOLS:
+        parse_pool_endpoint(pool_url, _PF_POOLS[spec["algorithm"]])
+        return
+    schemes = MINER_ADAPTERS.require(key).pool_schemes.intersection(POOL_SCHEMES)
+    parse_pool_endpoint(pool_url, schemes)
+
+
+def validate_values(wallet: str, worker: str, password: str, spec: dict) -> None:
+    """These values enter a closed argument vector, never a shell or flag parser."""
+    launch = spec["launch"]
+    for key, value, limit in (("wallet", wallet, 256), ("worker", worker, 128),
+                              ("password", password, 128)):
+        _check(isinstance(value, str) and len(value) <= limit
+               and (key == "password" or bool(value))
+               and not value.startswith(("-", "@"))
+               and all(c.isprintable() and not c.isspace() for c in value)
+               and (launch["format"] == "json" or not any(q in value for q in ('"', "'"))),
+               "钱包、工作机名或矿池密码含不允许的参数字符")
+    _check("password" in launch["flags"] or not password, "此适配未配置密码参数，请留空")
+    if launch.get("preset") == "pearlminer" and spec["algorithm"] == "proxima":
+        _check(re.fullmatch(r"0x[0-9a-fA-F]{64}", wallet),
+               "Proxima 需要 0x 开头、后接 64 位十六进制字符的账户 ID")
+

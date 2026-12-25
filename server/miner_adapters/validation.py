@@ -48,16 +48,7 @@ EXTRA_ARGS_RESERVED_FLAGS = MappingProxyType({
         "--gpu", "--devices", "--device", "--config", "--config-file",
         "--log-file", "--api-port", "--api-bind",
     }),
-    "seine": frozenset({
-        "--mode", "--backend", "--address", "--pool-url", "--pool-worker",
-        "--threads", "--cpu-threads", "--cpu-profile", "--ui", "--api-server",
-        "--api-bind", "--api-cookie", "--api-token", "--api-allow-unsafe-bind",
-        "--telemetry", "--telemetry-url", "--disable-update-check",
-        "--self-update", "--auto-update",
-        "--service", "--data-dir",
-        "--daemon-dir", "--daemon-url", "--daemon-token", "--wallet-password",
-        "--bench", "--bench-kind", "--bench-secs", "--bench-rounds",
-    }),
+
 })
 
 

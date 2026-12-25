@@ -5,7 +5,6 @@ from .builtin import (
     MINER_ADAPTERS,
     PEARLMINER_ADAPTER,
     SRBMINER_ADAPTER,
-    SEINE_ADAPTER,
     XMRIG_ADAPTER,
 )
 from .retired import (
@@ -46,7 +45,6 @@ __all__ = [
     "ReleaseTagStyle",
     "ReleaseVersionStyle",
     "SRBMINER_ADAPTER",
-    "SEINE_ADAPTER",
     "XMRIG_ADAPTER",
 ]
 
