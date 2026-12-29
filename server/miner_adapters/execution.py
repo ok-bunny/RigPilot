@@ -68,9 +68,18 @@ def route_for_leg(leg: Mapping[str, Any]) -> ExecutionRoute:
     if not isinstance(extra, Mapping):
         raise ValueError("invalid managed miner configuration")
     if typ == "imported":
-        if leg.get("execution_mode", "native") != "native" or leg.get("device_indices"):
-            raise ValueError("imported miner must use native execution and its own GPU selection")
+        if leg.get("execution_mode", "native") != "native":
+            raise ValueError("imported miner must use native execution")
         spec = validate_binding(extra, leg.get("miner_package"), leg.get("algorithm"), leg.get("miner_profile"))
+        # Pair validation owns the disjointness check. The per-role resolver also
+        # runs on an independent job after it has been split from its sibling.
+        indices = leg.get("device_indices", [])
+        if indices != [] and not (spec["launch"].get("preset") == "srbminer"
+                                  and spec["resource"] == "gpu" and isinstance(indices, list)
+                                  and 1 <= len(indices) <= 32
+                                  and all(type(i) is int and 0 <= i < 32 for i in indices)
+                                  and len(set(indices)) == len(indices)):
+            raise ValueError("invalid GPU selection for a script role")
         coin = leg.get("coin")
         if not isinstance(coin, str) or coin.upper() not in spec["coins"]:
             raise ValueError("flight coin does not match the script output")

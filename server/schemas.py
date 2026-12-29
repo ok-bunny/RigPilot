@@ -756,8 +756,8 @@ class FlightMinerCreate(StrictRequest):
         if self.miner_type == "imported":
             if (not re.fullmatch(r"imported-[a-f0-9]{32}", self.miner_profile)
                     or not self.miner_version or not self.algorithm or self.miner_package_id is not None
-                    or self.device_indices or self.execution_mode != "native"):
-                raise ValueError("导入矿工仅允许已登记的版本、算法和原生平台，不接受包地址或选卡")
+                    or self.execution_mode != "native"):
+                raise ValueError("适配脚本仅允许已登记的版本、算法和原生平台，不接受包地址")
             # Full validation requires the server-owned, platform-specific binding.
             self.extra_config = imported_contract.normalize_preset_options(self.extra_config)
             if not 8 <= len(self.pool_url) <= 512:
@@ -808,9 +808,23 @@ class FlightSheetCreate(FlightMinerCreate):
 
     @model_validator(mode="after")
     def require_secondary_for_independent_mode(self) -> FlightSheetCreate:
-        if (self.secondary is not None and self.secondary.miner_type == "imported") or (
-                self.miner_type == "imported" and (self.secondary is not None or self.gpu_oc is not None)):
-            raise ValueError("导入矿工只支持独立的主矿工，不接管矿工 OC")
+        second = self.secondary
+        if self.miner_type == "imported":
+            if self.gpu_oc is not None or (second and second.execution_mode != "native"):
+                raise ValueError("脚本飞行表仅支持原生运行，不接管矿工 OC")
+            if second and self.script_key not in (None, "srbminer"):
+                raise ValueError("脚本双挖请使用 SRBMiner 作为主矿工")
+            if self.secondary_mode != "independent" and (self.device_indices or (second and second.device_indices)):
+                raise ValueError("只有独立双 GPU 脚本飞行表可指定显卡")
+            if second and self.secondary_mode == "integrated" and (
+                    second.miner_type != "imported" or self.miner_version != second.miner_version
+                    or self.algorithm == second.algorithm or
+                    (self.script_origin and second.script_origin and
+                     (self.script_key, self.script_sha256, self.script_origin) !=
+                     (second.script_key, second.script_sha256, second.script_origin))):
+                raise ValueError("同进程双挖需要同一版本、来源和脚本下的两个不同算法")
+        elif second and second.miner_type == "imported":
+            raise ValueError("仅 SRBMiner 脚本主路可使用脚本副路")
         if self.secondary_mode == "independent" and self.secondary is None:
             raise ValueError("independent secondary_mode requires a secondary miner")
         return self
@@ -1010,29 +1024,105 @@ class AgentGpuOcBatchApply(_GpuOcBatchTargets):
     policy: GpuOcPolicy | None = None
 
 
-class OcTemplate(StrictRequest):
+def oc_model_key(value: str) -> str:
+    # Mirror the complete-model comparison in the editor, including suffixes such as Ti.
+    return re.sub(r"^(?:nvidia )?(?:geforce )?(?:rtx |gtx )?", "", " ".join(value.casefold().split()))
+
+
+def _oc_label(value: str) -> str:
+    if not value.isprintable() and value:
+        raise ValueError("模板名称和匹配条件不能包含控制字符")
+    return " ".join(value.split())
+
+
+class _OcTemplateInfo(StrictRequest):
     name: str = Field(min_length=1, max_length=64)
     algorithm: str = Field(default="", max_length=64)
-    model: str = Field(default="", max_length=64)
-    brand: str = Field(default="", max_length=64)
-    setting: AgentGpuOcBatchSetting
-    policy: GpuOcPolicy = Field(default_factory=GpuOcPolicy)
 
-    @field_validator("name", "algorithm", "model", "brand")
+    @field_validator("name", "algorithm")
     @classmethod
     def printable(cls, value: str) -> str:
-        if not value.isprintable() and value:
-            raise ValueError("模板名称和匹配条件不能包含控制字符")
-        return " ".join(value.split())
+        return _oc_label(value)
+
+
+class _OcTemplateValues(StrictRequest):
+    setting: AgentGpuOcBatchSetting | None = None
+    policy: GpuOcPolicy = Field(default_factory=GpuOcPolicy)
+
+    @field_validator("setting", mode="before")
+    @classmethod
+    def empty_setting(cls, value):
+        return None if value == {} else value
+
+    def parameters(self) -> dict:
+        return self.setting.model_dump(exclude_none=True) if self.setting else {}
 
     @model_validator(mode="after")
     def check_setting(self):
-        if not self.setting.model_dump(exclude_none=True):
-            raise ValueError("模板必须包含至少一项 OC 参数")
-        if self.policy.fan and self.setting.fan_percent is not None:
+        params = self.parameters()
+        if not params and self.policy != GpuOcPolicy():
+            raise ValueError("未设置超频参数时不能启用运行策略")
+        if self.policy.fan and "fan_percent" in params:
             raise ValueError("自动温控与固定风扇百分比不能同时设置")
-        if self.policy.recover_power and self.setting.power_limit_w is None:
+        if self.policy.recover_power and "power_limit_w" not in params:
             raise ValueError("启用功耗保护前请设置功耗上限")
+        return self
+
+
+class OcTemplate(_OcTemplateInfo, _OcTemplateValues):
+    """Original single condition, including unrestricted and brand-only templates."""
+    model: str = Field(default="", max_length=64)
+    brand: str = Field(default="", max_length=64)
+
+    @field_validator("model", "brand")
+    @classmethod
+    def condition(cls, value: str) -> str:
+        return _oc_label(value)
+
+    @model_validator(mode="after")
+    def check_legacy(self):
+        if not self.parameters():
+            raise ValueError("模板必须包含至少一项 OC 参数")
+        return self
+
+
+class OcBrandOverride(_OcTemplateValues):
+    brand: str = Field(min_length=1, max_length=64)
+
+    @field_validator("brand")
+    @classmethod
+    def condition(cls, value: str) -> str:
+        return _oc_label(value)
+
+
+class OcModelProfile(_OcTemplateValues):
+    model: str = Field(min_length=1, max_length=64)
+    brands: list[OcBrandOverride] = Field(default_factory=list, max_length=64)
+
+    @field_validator("model")
+    @classmethod
+    def condition(cls, value: str) -> str:
+        return _oc_label(value)
+
+    @model_validator(mode="after")
+    def check_brands(self):
+        if not self.parameters() and not any(item.parameters() for item in self.brands):
+            raise ValueError("每个型号至少需在通用参数或一个品牌中填写一项参数")
+        if len({item.brand.casefold() for item in self.brands}) != len(self.brands):
+            raise ValueError("同一型号的品牌不能重复")
+        return self
+
+
+class OcGroupedTemplate(_OcTemplateInfo):
+    profiles: list[OcModelProfile] = Field(min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def check_models(self):
+        models = {oc_model_key(profile.model) for profile in self.profiles}
+        if "" in models or len(models) != len(self.profiles):
+            raise ValueError("显卡型号不能为空或重复")
+        if sum(len(profile.brands) for profile in self.profiles) > 128:
+            raise ValueError("每个模板最多设置 128 个品牌分组")
         return self
 
 

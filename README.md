@@ -41,7 +41,7 @@ A **flight sheet** is a saved configuration for a miner, algorithm, payout addre
 | [Pearl Miner](scripts/miner-scripts/pearlminer/) | PearlHash, Quantus, Proxima, Tenrai | Each release supports a different subset of algorithms and pool protocols. |
 | [XMRig](scripts/miner-scripts/xmrig/) | `rx/0`, `rx/wow`, `rx/arq` | Choose the matching coin and CPU settings. |
 
-**官方** marks a stable GitHub release. **测试** covers GitHub prereleases and locally supplied builds. Each script-based sheet selects one algorithm. The same adapter can serve multiple compatible versions on both platforms.
+**官方** marks a stable GitHub release. **测试** covers GitHub prereleases and locally supplied builds. With SRBMiner as the primary miner, you can pair two algorithms in one process or start an independent second miner. The same adapter can serve multiple compatible versions on both platforms.
 
 [Build a script ZIP, create a sheet and verify one rig →](docs/flight-sheets.md)
 
@@ -56,14 +56,20 @@ A **flight sheet** is a saved configuration for a miner, algorithm, payout addre
 - **NVIDIA tuning.** Compare a requested power limit with the driver limit, enforced limit and measured draw under **OC 设置 → 运行记录**. Optional policies include delayed offsets and temperature-based fan control. Availability depends on the hardware, driver and local permissions.
 - **Workload.** Start from a saved settlement time, review [work by device or owner](docs/workload.png) and estimate a weighted allocation. The PEARL calculator displays the fee and estimated net PRL, USD and CNY. Pool settlements can differ.
 
+## In this update
+
+- [Set up dual mining](docs/flight-sheets.md) with SRBMiner, compare the two process modes and check GPU assignments before saving.
+- Build OC templates for multiple GPU models and set overrides by brand. Empty override fields leave those settings unapplied.
+- Follow the [upgrade guide](docs/getting-started.md) to choose the correct archive for each platform and verify recovery after a timeout.
+
 ## Components and upgrades
 
 | Component | What this repository provides |
 | --- | --- |
-| [Controller 0.8.92](server/__init__.py) | FastAPI, SQLite and the web UI. [Compose](docker-compose.yml) binds to loopback by default and keeps state in a named volume. |
-| [Agent 0.9.7](agent/README.md) | Outbound enrollment, telemetry and managed operations. See [Windows packaging](deploy/windows/README-Windows.md) and [Linux packaging](deploy/linux/README.md). |
+| [Controller 0.8.99](server/__init__.py) | FastAPI, SQLite and the web UI. [Compose](docker-compose.yml) binds to loopback by default and keeps state in a named volume. |
+| [Agent 0.9.12](agent/README.md) | Outbound enrollment, telemetry and managed operations. See [Windows packaging](deploy/windows/README-Windows.md) and [Linux packaging](deploy/linux/README.md). |
 | [Bootstrap v2](deploy/BOOTSTRAP-V2.md) | Launcher, updater and local maintenance tools. An update is confirmed after two authenticated heartbeats from the same replacement process. |
 | [Adapter scripts 1.1.0](scripts/MINER-ADAPTERS.en.md) | Separate script bundles for launch options and statistics. These scripts require Agent 0.9.7 with the matching capabilities. |
-| [RigPilotOS 0.2.16](deploy/appliance/README.md) | An optional wired Ubuntu 24.04 amd64 image recipe. Supply the required inputs before building. |
+| [RigPilotOS 0.2.19](deploy/appliance/README.md) | An optional wired Ubuntu 24.04 amd64 image recipe. Supply the required inputs before building. |
 
 Start with the [upgrade checklist](docs/getting-started.md#upgrade-an-existing-installation) if your devices are already enrolled. This is a source distribution. Supply your own deployment settings and miner binaries. Keep private configuration, credentials, device identities and wallet recovery material outside the repository.

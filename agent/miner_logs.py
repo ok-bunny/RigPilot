@@ -584,8 +584,13 @@ def collect_managed_miner_logs(
         extra = primary.get("extra_config")
         if not isinstance(extra, dict) or extra.get("adapter_sha256") != record.get("adapter_sha256"):
             return result
-        private_values = [s for s in (primary.get("wallet_address"), primary.get("pool_password"))
-                          if isinstance(s, str) and s]
+        # An integrated process can echo credentials from either connection.
+        # Replace the longest values first when one credential prefixes another.
+        private_values = sorted({
+            value for leg in (primary, sheet.get("secondary")) if isinstance(leg, dict)
+            for value in (leg.get("wallet_address"), leg.get("pool_password"))
+            if isinstance(value, str) and value
+        }, key=len, reverse=True)
         sources = sources[:1]
         if "adapter" in extra:
             from .imported_runtime import preset

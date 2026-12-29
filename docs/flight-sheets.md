@@ -9,7 +9,7 @@ This walkthrough creates a new, unassigned sheet for **Pearl Miner 2.4.10 and Qu
 | Adapter script | Pearl Miner 1.1.0 | Tells the Agent which launch options and statistics format to use. |
 | Miner release | 2.4.10 | The program that runs on the selected device. |
 | Algorithm | `quantus` | Determines the available wallet, pool and resource choices. |
-| Agent | 0.9.7 | Checks the script, platform and executable before running the saved configuration. |
+| Agent | 0.9.12 | Checks the script, platform and executable before running the saved configuration. |
 
 ## 1. Register the adapter
 
@@ -59,6 +59,17 @@ A stable GitHub release is labeled **官方**. Prereleases and local builds are 
 The quick-start Agent runs in dry-run mode. For a real run, use an authorized, managed installation with Agent 0.9.7 or later. Check that the Agent reports the script capability after its next heartbeat. Managed mining and miner downloads must be enabled, with protected directories for packages and runtime files. See [Agent setup](../agent/README.md).
 
 Apply the new sheet to one compatible device. Check the sheet name, verified process, fresh statistics and miner log. Let several samples arrive before comparing hashrate. Pool acceptance is a separate check. If the test fails, review the reason and restore the previous sheet before expanding to other devices.
+
+## Dual mining with the SRBMiner script
+
+Create a new sheet and choose **脚本 · SRBMiner** as the primary miner. Set the version, algorithm, wallet and pool, then enable the second miner. Use Agent 0.9.8 or later and check for the `managed_mining.flight_scripts.srb_dual.v1` capability.
+
+| Mode | Before saving |
+| --- | --- |
+| Integrated, one process | Match the script, source, version and platform. Choose an algorithm pair offered by the editor and check both wallet and pool selections. |
+| Independent second miner | Both miners need a common platform. If both use GPUs, use SRBMiner with GPU selection on both sides and supply two non-overlapping sets of GPU indices. |
+
+Save a new sheet and apply it to one compatible device. Check both sets of statistics, the process or algorithm names, and the logs. Keep the original sheet available for recovery.
 
 ## Other examples
 

@@ -4,14 +4,40 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#191c21">
+  <meta name="theme-color" content="#13171d">
   <title>登录控制台 · RigPilot</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
-  <link id="signInStyle" rel="stylesheet" href="/static/login.css?v=0.8.92-public-20261225">
-  <script src="/static/login.js?v=0.8.92-public-20261225" defer></script>
+  <link id="signInStyle" rel="stylesheet" href="/static/login.css?v=0.8.99-public-20261229">
+  <script src="/static/login.js?v=0.8.99-public-20261229" defer></script>
 </head>
 <body>
   <main class="entry" aria-labelledby="entryHeading">
+    <svg class="contours" viewBox="0 0 1440 900" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id="strand" x1="0" y1="0" x2="1" y2="0">
+          <stop stop-color="#ffb943" stop-opacity=".2"/>
+          <stop offset=".21" stop-color="#ffb943" stop-opacity=".72"/>
+          <stop offset=".44" stop-color="#ffb943" stop-opacity=".06"/>
+          <stop offset=".58" stop-color="#83bcff" stop-opacity=".1"/>
+          <stop offset=".8" stop-color="#83bcff" stop-opacity=".64"/>
+          <stop offset="1" stop-color="#83bcff" stop-opacity=".18"/>
+        </linearGradient>
+        <g id="traces" stroke="url(#strand)">
+          <path d="M-80 290C190 260 231 722 555 599S1000 43 1192 302S1416 572 1560 556"/>
+          <path d="M-80 314C190 284 231 690 555 607S1000 85 1192 298S1416 587 1560 580"/>
+          <path d="M-80 338C190 308 231 658 555 615S1000 127 1192 294S1416 602 1560 604"/>
+          <path d="M-80 362C190 332 231 626 555 623S1000 169 1192 290S1416 617 1560 628"/>
+          <path d="M-80 386C190 356 231 594 555 631S1000 211 1192 286S1416 632 1560 652"/>
+        </g>
+      </defs>
+      <use href="#traces" y="-108" opacity=".12"/>
+      <use href="#traces" y="-72" opacity=".21"/>
+      <use href="#traces" y="-36" opacity=".34"/>
+      <use href="#traces" opacity=".56"/>
+      <use href="#traces" y="36" opacity=".37"/>
+      <use href="#traces" y="72" opacity=".23"/>
+      <use href="#traces" y="108" opacity=".12"/>
+    </svg>
     <div class="entry-group">
       <div class="wordmark"><img src="/static/favicon.svg" width="40" height="40" alt="">RigPilot</div>
       <section class="entry-card">

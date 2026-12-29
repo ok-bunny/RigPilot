@@ -41,7 +41,7 @@ cd RigPilot
 | [Pearl Miner](scripts/miner-scripts/pearlminer/) | PearlHash、Quantus、Proxima、Tenrai | 不同版本支持的算法和矿池协议有差异 |
 | [XMRig](scripts/miner-scripts/xmrig/) | `rx/0`、`rx/wow`、`rx/arq` | 选择匹配的币种和 CPU 参数 |
 
-**官方**表示 GitHub 正式发行版，**测试**包括官方预发布版以及本地上传、自编译的版本。每张脚本飞行表选择一种算法，同一套脚本可以跨平台复用到多个兼容版本。
+**官方**表示 GitHub 正式发行版，**测试**包括官方预发布版以及本地上传、自编译的版本。同一套脚本可复用到多个兼容版本。选择 SRBMiner 主挖时，还可以配置同进程双算法或独立第二矿工。
 
 [跟着示例打包脚本、创建飞行表并验证一台设备 →](docs/flight-sheets.zh-CN.md)
 
@@ -56,14 +56,20 @@ cd RigPilot
 - **NVIDIA 调节**　在 **OC 设置 → 运行记录** 查看目标功耗上限、驱动上限、执行上限和实际功耗。可按需开启延迟偏移和自动温控等策略，实际能力取决于硬件、驱动与本机权限。
 - **工作量**　从已保存的结算时间开始，[按设备或归属人核对工作量](docs/workload.png)和估算的分配金额。PEARL 计算器列出手续费、净 PRL 及折算的美元和人民币，实际结算以矿池为准。
 
+## 这次更新
+
+- [双挖配置](docs/flight-sheets.zh-CN.md)介绍如何选择 SRBMiner 的运行模式、核对版本和分配显卡。
+- 在 OC 模板库按显卡型号批量配置，再按品牌覆盖。品牌配置中没有填写的参数不会从型号模板继承。
+- [升级指南](docs/getting-started.zh-CN.md)说明 Windows 和 Linux 更新包的区别，以及升级超时后如何确认原版本已恢复。
+
 ## 组件与升级
 
 | 组件 | 仓库内容 |
 | --- | --- |
-| [控制端 0.8.92](server/__init__.py) | FastAPI、SQLite 和网页界面。[Compose](docker-compose.yml) 默认仅监听本机回环地址，数据保存在命名卷中。 |
-| [Agent 0.9.7](agent/README.md) | 设备注册、遥测上报和受管操作。参阅 [Windows 打包说明](deploy/windows/README-Windows.md) 和 [Linux 打包说明](deploy/linux/README.md)。 |
+| [控制端 0.8.99](server/__init__.py) | FastAPI、SQLite 和网页界面。[Compose](docker-compose.yml) 默认仅监听本机回环地址，数据保存在命名卷中。 |
+| [Agent 0.9.12](agent/README.md) | 设备注册、遥测上报和受管操作。参阅 [Windows 打包说明](deploy/windows/README-Windows.md) 和 [Linux 打包说明](deploy/linux/README.md)。 |
 | [Bootstrap v2](deploy/BOOTSTRAP-V2.md) | 启动器、更新器及本地维护工具。新版进程连续完成两次认证心跳后才确认更新成功。 |
 | [适配脚本 1.1.0](scripts/MINER-ADAPTERS.md) | 独立打包的启动参数及统计规则。使用本版脚本需要 Agent 0.9.7 及相应能力。 |
-| [RigPilotOS 0.2.16](deploy/appliance/README.md) | 可选的 Ubuntu 24.04 amd64 有线启动镜像配方。构建前需自行准备输入文件。 |
+| [RigPilotOS 0.2.19](deploy/appliance/README.md) | 可选的 Ubuntu 24.04 amd64 有线启动镜像配方。构建前需自行准备输入文件。 |
 
 已有设备请先阅读[升级检查清单](docs/getting-started.zh-CN.md#升级已有设备)。本仓库提供源码和构建说明。请自行准备部署配置及矿工原包，将私人配置、凭据、设备身份文件和钱包恢复材料留在仓库之外。

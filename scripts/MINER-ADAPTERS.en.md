@@ -2,9 +2,9 @@
 
 [简体中文](MINER-ADAPTERS.md) · [Getting started](../docs/getting-started.md) · [Build an Agent](../deploy/BUILD-AND-TEST-GATES.md)
 
-A flight sheet pairs a miner release with a pool, a wallet and one algorithm. A flight script describes how the Agent launches the executable and reads its statistics. Separate script and miner versions let you use a single script with several compatible releases.
+Each leg of a flight sheet pairs a miner release with a pool, a wallet and one algorithm. A flight script describes how the Agent launches the executable and reads its statistics. Separate script and miner versions let you use a single script with several compatible releases.
 
-Use Controller **0.8.92** and Agent **0.9.7** for the **1.1.0** examples below. After updating an Agent, wait for its heartbeat and verify that the controller shows the required script capability before applying a sheet.
+Use Controller **0.8.99** and Agent **0.9.12** for the **1.1.0** examples below. After updating an Agent, wait for its heartbeat and verify that the controller shows the required script capability before applying a sheet.
 
 ## Build a script ZIP
 
@@ -37,7 +37,7 @@ For a custom build, use **登记软件包** (Register package) to upload a Windo
 | [Pearl Miner](miner-scripts/pearlminer/) | The 2.4.10 example includes PearlHash, Quantus, Proxima and Tenrai. Check the protocol. Proxima uses native Pearl addressing, Tenrai requires TLS and the Linux example selects `miner-cuda12`. |
 | [XMRig](miner-scripts/xmrig/) | Select `rx/0`, `rx/wow` or `rx/arq`. Leave CPU threads blank for automatic selection. Huge pages must already be available on the host. |
 
-Use the built-in modes for supported dual mining, WSL, explicit GPU selection or miner-managed overclocking. Extra arguments undergo validation. Configure the pool, wallet, API, device selection and OC through their managed fields. Accepted syntax alone does not guarantee that a specific miner build implements an option.
+For SRBMiner script dual mining, use Agent 0.9.8 or later with the dual capability. Follow the [process and GPU rules](../docs/flight-sheets.md). Use a compatible built-in mode for WSL or miner-managed overclocking. Extra arguments undergo validation. Configure the pool, wallet, API, device selection and OC through their managed fields. Accepted syntax alone does not guarantee that a specific miner build implements an option.
 
 ## Maintain an adapter
 

@@ -27,7 +27,7 @@ import tempfile
 import time
 
 
-VERSION = "0.9.7"
+VERSION = "0.9.12"
 FULL = f"RigPilotAgent-{VERSION}-Ubuntu-x86_64.tar.gz"
 FULL_SHA256 = "__FULL_SHA256__"
 ROOT = Path("/opt/rigpilot-agent")

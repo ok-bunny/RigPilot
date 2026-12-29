@@ -1,4 +1,4 @@
-RigPilot Agent 0.9.7 Windows 便携版
+RigPilot Agent 0.9.12 Windows 便携版
 ==================================
 
 特点

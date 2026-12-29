@@ -25,7 +25,7 @@ import psutil
 
 from server.miner_adapters.telemetry import SAMPLE_LIMITS, decode_hive, normalize, pf_log_boundary
 from .fsutil import is_link_or_reparse, normalized_path
-from .imported_runtime import checked_spec, preset, _verified_image
+from .imported_runtime import checked_flight, dual_flight_digest, preset, _verified_image
 from .linux_gpu_telemetry import canonical_pci_id
 from .process_identity import managed_argv_fingerprint
 
@@ -380,14 +380,18 @@ _LOG_WINDOW = _LogWindow()
 
 def bound_spec(sheet: dict, record: dict, system: str, packages_root: Path,
                *, runtime: Path | None = None) -> dict:
-    """Require a single platform-bound flight and the launched package's exact adapter."""
+    """Verify the executable and every role bound to this one launch."""
     primary = sheet.get("primary")
     if (not isinstance(primary, dict) or primary.get("miner_type") != "imported"
-            or sheet.get("secondary") is not None or sheet.get("gpu_oc") is not None
+            or sheet.get("secondary_mode", "integrated") != "integrated" or sheet.get("gpu_oc") is not None
             or record.get("flight_sheet_id") != sheet.get("flight_sheet_id")
             or record.get("version") != 8 or record.get("miner_type") != "imported"):
         raise ValueError("imported flight identity mismatch")
-    spec = checked_spec(primary, system)
+    spec = checked_flight(sheet, system, detached=bool(
+        runtime and runtime.name in {"primary", "secondary"} and primary.get("device_indices")))
+    dual_digest = dual_flight_digest(sheet) if sheet.get("secondary") is not None else None
+    if record.get("dual_flight_sha256") != dual_digest:
+        raise ValueError("dual flight identity mismatch")
     package = primary["miner_package"]
     # Resolve only the path already authenticated by verify_record(). The
     # flight's path is compared as data and must never be used to select a file.
@@ -449,7 +453,7 @@ def _srb_mapping(devices, inventory):
 def collect(
     *, spec: dict, record: dict, status: dict, runtime: Path,
     process_factory: Callable[[int], Any], inventory: list[dict] | None,
-    summary: dict,
+    summary: dict, secondary_spec: dict | None = None, secondary_summary: dict | None = None,
 ) -> dict:
     """Project only validated numeric telemetry and the authorised flight's public fields."""
     if (type(status.get("version")) is not int or status["version"] != 1
@@ -478,35 +482,61 @@ def collect(
             raw = _http_sample(process, record["api_port"], telemetry["path"], SAMPLE_LIMITS[kind])
     if sampled < record["create_time"]:
         raise ValueError("invalid imported sample time")
-    context = dict(sampled_at=sampled, now=time.time_ns() / _NS if kind == "pearl_log" else time.time(),
-                   process_verified=True,
-                   inventory=inventory if spec["resource"] == "gpu" else None)
-    if kind == "hive_json":
-        result = decode_hive(raw, **context)
-    else:
-        mapping = (_srb_mapping(status.get("gpu_mapping"), inventory)
-                   if preset(spec) == "srbminer" and spec["resource"] == "gpu" else None)
-        result = normalize(telemetry["profile"], raw, roles={spec["algorithm"]: "primary"},
-                           gpu_index_map=mapping,
-                           check_xmrig_variant=(preset(spec) == "xmrig"
-                                                and spec["algorithm"] in ("rx/wow", "rx/arq")),
-                           **context)
-    rows = result["hashrate_details"]
-    if (result["status"] != "ok" or len(rows) != 1 or rows[0].get("role") != "primary"
-            or rows[0]["algorithm"] != spec["algorithm"].lower()):
-        raise ValueError("invalid imported sample")
-    row = rows[0]
+    # One verified HTTP response, potentially two different trusted profiles.
+    # SRBMiner may report its GPU first even when the CPU is the primary.
+    roles = [("primary", spec, summary)]
+    if secondary_spec is not None:
+        if (not record.get("dual_flight_sha256") or not secondary_summary
+                or preset(spec) != "srbminer" or preset(secondary_spec) != "srbminer"):
+            raise ValueError("unbound imported secondary")
+        roles.append(("secondary", secondary_spec, secondary_summary))
+    elif secondary_summary or record.get("dual_flight_sha256"):
+        raise ValueError("missing imported secondary")
+    now = time.time_ns() / _NS if kind == "pearl_log" else time.time()
     timestamp = datetime.fromtimestamp(sampled, timezone.utc).isoformat()
-    row["stats_updated_at"] = timestamp
-    for key in ("coin", "pool_url"):
-        if key in summary:
-            row[key] = summary[key]
-    gpu_status = ("not_applicable" if spec["resource"] == "cpu"
-                  else "reported" if row.get("gpu_hashrates")
-                  else "identity_unmatched" if "ambiguous_gpu_mapping" in result.get("warnings", [])
-                  else "not_reported")
+    rows, warnings = [], set()
+    for role, adapter, fields in roles:
+        gpu = adapter["resource"] == "gpu"
+        context = dict(sampled_at=sampled, now=now, process_verified=True,
+                       inventory=inventory if gpu else None)
+        if kind == "hive_json":
+            result = decode_hive(raw, **context)
+        else:
+            mapping = (_srb_mapping(status.get("gpu_mapping"), inventory)
+                       if preset(adapter) == "srbminer" and gpu else None)
+            result = normalize(adapter["telemetry"]["profile"], raw, roles={adapter["algorithm"]: role},
+                               gpu_index_map=mapping,
+                               check_xmrig_variant=(preset(adapter) == "xmrig"
+                                                    and adapter["algorithm"] in ("rx/wow", "rx/arq")),
+                               **context)
+        if secondary_spec is not None and result["status"] in ("unmatched", "no_data"):
+            continue
+        matches = result["hashrate_details"]
+        if (result["status"] != "ok" or len(matches) != 1 or matches[0].get("role") != role
+                or matches[0]["algorithm"] != adapter["algorithm"].lower()):
+            raise ValueError("invalid imported sample")
+        row = matches[0]
+        row["stats_updated_at"] = timestamp
+        for key in ("coin", "pool_url"):
+            if key in fields:
+                row[key] = fields[key]
+        rows.append(row)
+        warnings.update(result.get("warnings", []))
+    if not rows:
+        raise ValueError("no matching script algorithms")
+    gpu_status = ("not_applicable" if all(adapter["resource"] == "cpu" for _, adapter, _ in roles)
+                  else "reported" if any(row.get("gpu_hashrates") for row in rows)
+                  else "identity_unmatched" if "ambiguous_gpu_mapping" in warnings else "not_reported")
+    if secondary_spec is None:
+        row = rows[0]
+        rate, unit, shares, proofs = row["hashrate"], row["hashrate_unit"], row["shares"], row.get("proofs")
+    else:
+        rate = {r["role"]: r["hashrate"] for r in rows if r["hashrate"] is not None} or None
+        unit = "H/s" if rate else None
+        counters = [r["shares"] for r in rows if r.get("shares")]
+        shares = {k: sum(s[k] for s in counters) for k in ("accepted", "rejected")} if counters else None
+        proofs = None
     return {
-        "hashrate": row["hashrate"], "hashrate_unit": row["hashrate_unit"],
-        "hashrate_details": rows, "shares": row["shares"], "proofs": row.get("proofs"),
+        "hashrate": rate, "hashrate_unit": unit, "hashrate_details": rows, "shares": shares, "proofs": proofs,
         "gpu_hashrate_status": gpu_status, "stats_updated_at": timestamp,
     }

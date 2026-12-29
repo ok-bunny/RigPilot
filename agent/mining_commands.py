@@ -362,7 +362,6 @@ def _mining_leg(
                 raise MiningCommandError("unsupported coin for this flight script")
             validate_preset_pool(spec, pool, coin)
             if (platform.system().lower() != spec["platform"] or execution_mode != "native"
-                    or devices or label != "primary"
                     or not controller_package_download_url(package["download_url"], config, package["id"])):
                 raise MiningCommandError("imported miner requires the intended native platform and controller")
             if "password" not in spec["launch"]["flags"] and password:
@@ -479,10 +478,18 @@ def validate_flight_sheet(
         secondary = _mining_leg(raw_secondary, config, label="secondary")
     else:
         raise MiningCommandError("secondary must be an object or null")
-    if primary.get("miner_type") == "imported" and (
-        secondary is not None or payload.get("gpu_oc") is not None
-    ):
-        raise MiningCommandError("imported miner supports a single primary without CLI OC")
+    script_primary = primary.get("miner_type") == "imported"
+    if script_primary:
+        from .imported_runtime import checked_flight
+        try:
+            # Both virtual package IDs have been independently authenticated.
+            # Integrated jobs share an archive, independent jobs keep their own files.
+            checked_flight({"primary": primary, "secondary": secondary, "secondary_mode": secondary_mode,
+                            "worker_name": worker_name, "gpu_oc": payload.get("gpu_oc")}, platform.system())
+        except (KeyError, TypeError, ValueError, ManagedMinerError) as exc:
+            raise MiningCommandError(str(exc)) from exc
+    elif secondary and secondary.get("miner_type") == "imported":
+        raise MiningCommandError("a script secondary requires a SRBMiner script primary")
     if secondary is None and secondary_mode != "integrated":
         raise MiningCommandError(
             "independent secondary_mode requires a secondary mining leg"
@@ -518,7 +525,7 @@ def validate_flight_sheet(
                     f"managed {primary_type} does not support a secondary "
                     "mining leg in integrated mode"
                 )
-            if primary_type is not None and primary["miner_package"] != secondary["miner_package"]:
+            if primary_type is not None and not script_primary and primary["miner_package"] != secondary["miner_package"]:
                 raise MiningCommandError(
                     "integrated managed dual mining must use one package version"
                 )

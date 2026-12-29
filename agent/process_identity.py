@@ -20,6 +20,7 @@ import psutil
 
 from .fsutil import is_link_or_reparse as _link_or_reparse
 from .fsutil import normalized_path as _normalized_path
+from .miner_absence import unrelated_names_confirmed
 
 
 _PROCESS_RECORD_LOCK = threading.RLock()
@@ -403,9 +404,8 @@ def _scan_managed_process_replacement_locked(
     its parent.  The original PID itself is accepted only for a bounded clock
     representation drift; a much later same-PID process is PID reuse, not a
     replacement. ``definitely_absent`` is returned only after a complete scan found
-    no live process with the expected executable name.  Every inspection
-    error and every same-name non-exact process is classified as
-    ``ambiguous``.
+    no live process with the expected executable name. An incomplete name
+    pass needs an independent absence check and can never authorize adoption.
     """
 
     if record.get("miner_type") == "hiveos" or record.get("version") == 6:
@@ -442,6 +442,7 @@ def _scan_managed_process_replacement_locked(
     exited_before_name = False
     live_same_name_count = 0
     ineligible_exact_seen = False
+    unresolved_names: set[int] = set()
     try:
         for position, process in enumerate(process_iter_factory()):
             if position >= 8192:
@@ -463,12 +464,11 @@ def _scan_managed_process_replacement_locked(
                 exited_before_name = True
                 continue
             except (psutil.Error, OSError, AttributeError):
-                # Without a name we cannot prove that the inaccessible process
-                # is unrelated to the managed executable.
-                return ManagedProcessScan(
-                    "ambiguous", reason="process name cannot be read"
-                )
-            if not isinstance(process_name, str) or process_name.casefold() != expected_name:
+                process_name = None
+            if not isinstance(process_name, str) or not process_name:
+                unresolved_names.add(pid)
+                continue
+            if process_name.casefold() != expected_name:
                 continue
             try:
                 # A zombie (or another already-dead table entry) cannot be a
@@ -555,6 +555,9 @@ def _scan_managed_process_replacement_locked(
         return ManagedProcessScan(
             "ambiguous", reason="process table cannot be inspected"
         )
+    if unresolved_names and (same_name_seen or exited_before_name
+                             or not unrelated_names_confirmed(recorded_path.name, unresolved_names)):
+        return ManagedProcessScan("ambiguous", reason="process name cannot be read")
     if exited_before_name:
         return ManagedProcessScan(
             "ambiguous",

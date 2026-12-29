@@ -14,7 +14,9 @@ from fastapi import HTTPException
 
 from .miner_adapters import MINER_ADAPTERS
 from .pci_identity import board_vendor_label
-from .schemas import GpuOcPolicy, GpuSetting, OcManagerConfig
+from .schemas import (
+    GpuOcPolicy, GpuSetting, OcGroupedTemplate, OcManagerConfig, OcTemplate, oc_model_key,
+)
 
 CAPABILITY = "gpu_oc.manager.v1"
 STATUSES = frozenset((
@@ -58,13 +60,81 @@ def config(agent) -> dict:
         raise HTTPException(409, "OC 模板绑定异常，请重新保存管理设置") from exc
 
 
+def _template_rows(db):
+    return db.execute("SELECT * FROM oc_templates ORDER BY name COLLATE NOCASE, id")
+
+
+def _template_record(t) -> dict:
+    result = {"id": t["id"], "name": t["name"], "algorithm": t["algorithm"],
+              "model": t["model"], "brand": t["brand"], "updated_at": t["updated_at"],
+              "policy": json.loads(t["policy_json"]), "setting": json.loads(t["setting_json"])}
+    if t["profiles_json"] is not None:
+        try:
+            result["profiles"] = json.loads(t["profiles_json"])
+        except ValueError as exc:
+            raise HTTPException(409, "OC 模板型号数据异常，请核对模板库") from exc
+    return result
+
+
 def templates(db: sqlite3.Connection) -> list[dict]:
-    return [
-        {"id": t["id"], "name": t["name"], "algorithm": t["algorithm"],
-         "model": t["model"], "brand": t["brand"], "updated_at": t["updated_at"],
-         "policy": json.loads(t["policy_json"]), "setting": json.loads(t["setting_json"])}
-        for t in db.execute("SELECT * FROM oc_templates ORDER BY name COLLATE NOCASE, id")
-    ]
+    return [_template_record(t) for t in _template_rows(db)]
+
+
+def _group_rules(group: OcGroupedTemplate):
+    for profile in group.profiles:
+        for override in profile.brands:
+            # This is a complete replacement. An empty match intentionally opts out.
+            yield {"model": profile.model, "brand": override.brand,
+                   "setting": override.parameters(), "policy": override.policy.model_dump()}
+        if profile.parameters():
+            yield {"model": profile.model, "brand": "", "setting": profile.parameters(),
+                   "policy": profile.policy.model_dump()}
+
+
+def _expand(item: dict):
+    if "profiles" not in item:
+        yield item
+        return
+    header = {key: item[key] for key in ("id", "name", "algorithm")}
+    try:
+        group = OcGroupedTemplate(name=item["name"], algorithm=item["algorithm"],
+                                  profiles=item["profiles"])
+    except ValueError as exc:
+        raise HTTPException(409, "OC 模板型号数据异常，已停止匹配") from exc
+    for rule in _group_rules(group):
+        yield {**header, **rule}
+
+
+def _condition_key(item: dict) -> tuple[str, str, str]:
+    return _text(item["algorithm"]), oc_model_key(item["model"]), _text(item["brand"])
+
+
+def template_values(db, body: OcTemplate | OcGroupedTemplate, template_id: str) -> tuple:
+    """Keep a single binding ID. Check every effective match atomically, including overrides."""
+    profiles_json = None
+    if isinstance(body, OcGroupedTemplate):
+        rules = list(_group_rules(body))
+        profiles_json = json.dumps(body.model_dump(exclude_none=True)["profiles"],
+                                   ensure_ascii=False, separators=(",", ":"))
+    else:
+        rules = [dict(model=body.model, brand=body.brand,
+                      setting=body.parameters(), policy=body.policy.model_dump())]
+    conditions = {_condition_key({**rule, "algorithm": body.algorithm}) for rule in rules}
+    for row in _template_rows(db):
+        if row["id"] == template_id:
+            if row["profiles_json"] is not None and profiles_json is None:
+                raise HTTPException(409, "请刷新后用多型号编辑器修改此模板，防止覆盖其他型号")
+            continue
+        if _text(row["algorithm"]) != _text(body.algorithm):
+            continue
+        for item in _expand(_template_record(row)):
+            if _condition_key(item) in conditions:
+                raise HTTPException(409, f"匹配条件已被模板“{item['name']}”使用，请调整型号或品牌")
+    # A legacy reader sees one real, narrow condition, never a wildcard for a group.
+    anchor = next(rule for rule in rules if rule["setting"])
+    return (body.name, body.algorithm, anchor["model"], anchor["brand"],
+            json.dumps(anchor["setting"], separators=(",", ":")),
+            json.dumps(anchor["policy"], separators=(",", ":")), profiles_json)
 
 
 def check_bindings(db: sqlite3.Connection, bindings: dict[str, str]) -> None:
@@ -114,42 +184,41 @@ def _text(value: Any) -> str:
     return " ".join(value.casefold().split()) if isinstance(value, str) else ""
 
 
-def _model(value: Any) -> str:
-    # Compare complete models. A 5060 preset must never match 5060 Ti.
-    return re.sub(r"^(?:nvidia )?(?:geforce )?(?:rtx |gtx )?", "", _text(value))
-
-
 def _select_template(templates: list[dict], gpu: dict, algorithm: str,
                      binding: str | None) -> tuple[str, dict] | None:
     brand = _text(board_vendor_label(gpu.get("board_vendor_id"), gpu.get("board_vendor")))
-    model = _model(gpu.get("name"))
+    model = oc_model_key(_text(gpu.get("name")))
     choices = []
     for item in templates:
         if item["algorithm"] and _text(item["algorithm"]) != _text(algorithm):
             continue
-        if item["model"] and (not model or _model(item["model"]) != model):
+        if item["model"] and (not model or oc_model_key(item["model"]) != model):
             continue
         if item["brand"] and _text(item["brand"]) != brand:
             continue
-        if item["id"] == binding:
-            return "flight", item
         score = sum(bool(item[key]) for key in ("algorithm", "model", "brand"))
-        choices.append((score, item))
+        choices.append(((item["id"] == binding, score), item))
     if not choices:
         return None
     best = max(score for score, _ in choices)
     matches = [item for score, item in choices if score == best]
     if len(matches) != 1:
         raise HTTPException(409, f"GPU {gpu['index']} 命中多个同等优先级的 OC 模板，请明确绑定或调整条件")
-    return ("algorithm" if best else "default"), matches[0]
+    return ("flight" if best[0] else "algorithm" if best[1] else "default"), matches[0]
 
 
 def _gpu_leg(sheet) -> tuple[str, bool] | None:
-    if isinstance(sheet, dict) and sheet.get("_imported_resource") == "gpu" and sheet["miner_type"] == "imported":
-        return sheet["algorithm"], False
     legs = []
     for prefix in ("", "secondary_"):
         if prefix and not sheet["secondary_coin"]:
+            continue
+        if sheet[prefix+"miner_type"] == "imported" and isinstance(sheet, dict):
+            resource = sheet.get(prefix+"script_resource")
+            if resource not in ("cpu", "gpu"):
+                raise HTTPException(409, "无法确认脚本飞行表的运行资源")
+            if resource == "gpu":
+                indices = json.loads(sheet.get(prefix+"device_indices_json") or "[]")
+                legs.append((sheet[prefix+"algorithm"], bool(indices)))
             continue
         adapter = MINER_ADAPTERS.get(sheet[prefix + "miner_type"])
         if adapter is None:
@@ -179,7 +248,7 @@ def paused(agent) -> set[str]:
 
 
 def resolve(db, agent, sheet, desired: list[dict], options: dict,
-            validate: Callable, blocked: set[str]) -> list[dict]:
+            validate: Callable, blocked: set[str], *, skipped: list | None = None) -> list[dict]:
     """Preview and dispatch use exactly the same UUID-bound resolution."""
     if not options["enabled"]:
         return []
@@ -192,7 +261,7 @@ def resolve(db, agent, sheet, desired: list[dict], options: dict,
     algorithm, selected = leg
     if selected:
         raise HTTPException(409, "矿工选择了特定显卡，无法安全映射矿工编号与 GPU UUID，请使用逐卡设置")
-    rules = templates(db)
+    rules = [rule for item in templates(db) for rule in _expand(item)]
     binding = options["bindings"].get(sheet["id"])
     if binding and not any(t["id"] == binding for t in rules):
         raise HTTPException(409, "飞行表绑定的 OC 模板已不存在，请重新选择")
@@ -212,6 +281,11 @@ def resolve(db, agent, sheet, desired: list[dict], options: dict,
             if not selected_template:
                 continue
             source, template = selected_template
+            if not template["setting"]:
+                if skipped is not None:
+                    skipped.append({"index": gpu["index"], "gpu_uuid": uid,
+                                    "template_name": template["name"], "brand": template["brand"]})
+                continue
             setting = {**template["setting"], "index": gpu["index"]}
             manager = {
                 "source": source, "manual": False, "policy": template["policy"],
@@ -224,6 +298,7 @@ def resolve(db, agent, sheet, desired: list[dict], options: dict,
             "gpu_uuid": uid, "index": gpu["index"], "setting": setting,
             "template_id": template["id"] if template else None,
             "template_name": template["name"] if template else None,
+            "brand": board_vendor_label(gpu.get("board_vendor_id"), gpu.get("board_vendor")),
             **manager,
         })
     return sorted(result, key=lambda item: item["index"])

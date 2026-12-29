@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+from typing import NoReturn
 
 import requests
 
@@ -17,6 +19,28 @@ from .linux_supervision import repair_supervision_policy
 from .managed_miners import ManagedMinerManager
 from .runtime import AgentRuntime
 from .version import __version__
+
+
+def _exit_current_agent() -> NoReturn:
+    """Exit only this dedicated process after the updater has taken ownership."""
+    try:
+        if os.name == "nt":
+            # A normal CRT exit can wait for DLL detach with a lock held by a
+            # terminated worker. Never look up, open or terminate another PID.
+            import ctypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            current = kernel.GetCurrentProcess
+            current.argtypes = ()
+            current.restype = ctypes.c_void_p
+            terminate = kernel.TerminateProcess
+            terminate.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+            terminate.restype = ctypes.c_int
+            terminate(current(), 0)
+    finally:
+        # POSIX, or the Windows API unexpectedly returning. Do not enter
+        # Python finalization (thread joins, atexit, logging locks) here.
+        os._exit(0)
 
 
 class ThirdPartyNoticesAction(argparse.Action):
@@ -155,7 +179,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.resume_managed_mining_once:
             print(json.dumps(ManagedMinerManager(config).restart(), sort_keys=True))
             return 0
-        AgentRuntime(config).run(
+        runtime = AgentRuntime(config)
+        if not args.once and not config.dry_run:
+            runtime.handoff_exit = _exit_current_agent
+        runtime.run(
             args.enrollment_token,
             once=args.once,
             cli_replacement_token=args.replacement_token,

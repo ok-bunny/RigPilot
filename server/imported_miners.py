@@ -236,10 +236,10 @@ def values(wallet, worker, password, spec, pool_url, coin):
         raise HTTPException(422, "币种或矿池协议与当前适配脚本不匹配") from None
 
 
-def stored_options(sheet):
+def stored_options(sheet, prefix=""):
     # Never replace malformed stored options with an empty, legacy command.
     try:
-        raw = json.loads(sheet["extra_config_json"], object_pairs_hook=_object)
+        raw = json.loads(sheet[prefix + "extra_config_json"], object_pairs_hook=_object)
         options = contract.normalize_preset_options(raw)
     except INVALID:
         raise HTTPException(409, "保存的适配脚本参数格式无效，请重新编辑飞行表") from None
@@ -261,6 +261,60 @@ def check_options_for_save(options, assets):
     raise HTTPException(422, "参数与已绑定的矿工或平台入口不兼容，请核对额外参数和平台选项")
 
 
+def require_dual_target(agent):
+    require_target(agent)
+    caps = json.loads(agent["capabilities_json"])
+    check(tuple(map(int, agent["agent_version"].split("."))) >= (0, 9, 8)
+          and contract.CAPABILITY_V2 in caps and contract.CAPABILITY_SRB_DUAL in caps,
+          "SRBMiner 脚本双挖需要 Agent 0.9.8 及以上并上报双挖能力", 409)
+
+
+def _pair(mode, first, second, *, kind, algorithm, options, indices, other_indices):
+    """Use the same two validated descriptors for saving, binding and replay."""
+    if mode == "integrated":
+        if kind != "imported" or second is None or indices or other_indices:
+            raise ValueError("同进程双挖只能使用同一 SRBMiner 脚本，不可选卡")
+        contract.validate_srb_script_pair(first, second)
+        return
+    if mode != "independent":
+        raise ValueError("未知的脚本双挖模式")
+    if kind == "imported" and second is not None:
+        resource = second["resource"]
+    elif kind in MINER_TYPES and second is None:
+        resource = MINER_ADAPTERS.require(kind).algorithm_resource(
+            algorithm, resource_kind=options.get("resource_kind"))
+        if other_indices and kind != "srbminer":
+            raise ValueError("该内置副矿工不支持独立选卡")
+    else:
+        raise ValueError("独立副路必须使用已登记的原生矿工")
+    contract.validate_srb_script_independent(first, second, resource, indices, other_indices)
+
+
+def check_pair_assets(mode, primary_assets, secondary_assets, primary_options, secondary_options,
+                      *, kind, algorithm, indices, other_indices):
+    # A pair must be runnable on at least one *common* native platform.
+    platforms = set(primary_assets)
+    if kind == "imported":
+        platforms.intersection_update(secondary_assets)
+    check(platforms, "主副矿工没有共同的原生平台包")
+    for platform in sorted(platforms):
+        first = primary_assets[platform][1]
+        second = secondary_assets[platform][1] if kind == "imported" else None
+        try:
+            _pair(mode, first, second, kind=kind, algorithm=algorithm, options=secondary_options,
+                  indices=indices, other_indices=other_indices)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        try:
+            contract.normalize_preset_options(primary_options, first)
+            if second is not None:
+                contract.normalize_preset_options(secondary_options, second)
+        except INVALID:
+            continue
+        return
+    raise HTTPException(422, "主副矿工的参数无法同时用于相同平台")
+
+
 def _wire_options(agent, leg):
     # Validate against the actual launch, not an edited sheet or a newer rule.
     extra = leg.get("extra_config")
@@ -276,28 +330,75 @@ def _wire_options(agent, leg):
     return options
 
 
-def recheck(db, agent, payload, *, sheet=None):
-    leg = payload.get("primary")
-    if not isinstance(leg, dict) or leg.get("miner_type") != "imported":
-        return None
-    check(not payload.get("secondary") and payload.get("gpu_oc") is None
-          and payload.get("secondary_mode", "integrated") == "integrated"
-          and leg.get("execution_mode", "native") == "native" and leg.get("device_indices") == [],
-          "导入矿工只允许原生单挖", 409)
-    # Managed wire legs carry the selected version in miner_package; the
-    # standalone miner_version field belongs to the editor/storage schema.
-    hosted = leg.get("miner_package")
-    check(isinstance(hosted, dict), "导入矿工缺少平台包", 409)
-    options = _wire_options(agent, leg)
+def _script_legs(payload):
+    primary, secondary = payload.get("primary"), payload.get("secondary")
+    check(isinstance(primary, dict) and primary.get("miner_type") == "imported"
+          and payload.get("gpu_oc") is None and (secondary is None or isinstance(secondary, dict)),
+          "脚本飞行表结构无效", 409)
+    for prefix, leg in (("", primary), ("secondary_", secondary)):
+        if leg is None:
+            continue
+        check(leg.get("execution_mode", "native") == "native", "脚本飞行表仅允许原生运行", 409)
+        if leg.get("miner_type") == "imported":
+            yield prefix, leg
+
+
+def _wire_pair(agent, payload):
+    primary, secondary = payload["primary"], payload.get("secondary")
+    mode = payload.get("secondary_mode", "integrated")
+    if secondary is None:
+        check(mode == "integrated" and primary.get("device_indices") == [], "脚本单挖不可选卡", 409)
+        return
+    require_dual_target(agent)
+    try:
+        second = secondary["extra_config"]
+        _pair(mode, primary["extra_config"]["adapter"],
+              second["adapter"] if secondary["miner_type"] == "imported" else None,
+              kind=secondary["miner_type"], algorithm=secondary["algorithm"], options=second,
+              indices=primary["device_indices"], other_indices=secondary["device_indices"])
+    except INVALID as exc:
+        raise HTTPException(409, "主副路脚本绑定、算法组合或显卡分配不兼容") from exc
+
+
+def check_flight(db, agent, payload, *, sheet=None, prepare=False):
+    """Resolve both roles in the same transaction. Never rebind a queued command."""
+    primary, secondary = payload.get("primary"), payload.get("secondary")
+    if not isinstance(primary, dict) or primary.get("miner_type") != "imported":
+        check(not isinstance(secondary, dict) or secondary.get("miner_type") != "imported",
+              "未找到对应的 SRBMiner 脚本主路", 409)
+        return []
     if sheet is not None:
-        check(options == stored_options(sheet), "适配脚本参数已改变，请重新应用飞行表", 409)
-    package, extra, item = bind(db, agent, leg.get("miner_profile"), hosted.get("version"),
-                                leg.get("algorithm"), leg.get("pool_password"), options)
-    values(leg.get("wallet_address"), payload.get("worker_name"), leg.get("pool_password"), extra["adapter"],
-           leg.get("pool_url"), leg.get("coin"))
-    check(package == leg.get("miner_package") and extra == leg.get("extra_config"),
-          "适配或平台包与入库时的信息不一致", 409)
-    return item
+        check(bool(sheet["secondary_coin"]) == (secondary is not None)
+              and (sheet["secondary_mode"] or "integrated") == payload.get("secondary_mode", "integrated"),
+              "脚本双挖配置已变更", 409)
+    files = []
+    for prefix, leg in _script_legs(payload):
+        if sheet is not None:
+            check(not sheet[prefix+"miner_package_id"] and sheet[prefix+"miner_type"] == "imported"
+                  and leg.get("miner_profile") == sheet[prefix+"miner_profile"],
+                  "脚本身份已变化，请重新应用飞行表", 409)
+        if prepare:
+            release = sheet[prefix+"miner_version"]
+            options = stored_options(sheet, prefix)
+        else:
+            hosted = leg.get("miner_package")
+            check(isinstance(hosted, dict), "适配脚本缺少平台包", 409)
+            release = hosted.get("version")
+            options = _wire_options(agent, leg)
+            if sheet is not None:
+                check(options == stored_options(sheet, prefix), "适配脚本参数已改变，请重新应用飞行表", 409)
+        package, extra, item = bind(db, agent, leg.get("miner_profile"), release,
+                                    leg.get("algorithm"), leg.get("pool_password"), options)
+        values(leg.get("wallet_address"), payload.get("worker_name"), leg.get("pool_password"),
+               extra["adapter"], leg.get("pool_url"), leg.get("coin"))
+        if prepare:
+            leg.update(miner_package=package, extra_config=extra)
+        else:
+            check(package == leg.get("miner_package") and extra == leg.get("extra_config"),
+                  "适配或平台包与入库时的信息不一致", 409)
+        files.append(item)
+    _wire_pair(agent, payload)
+    return files
 
 
 def open_verified(path, item, plain):
@@ -806,8 +907,10 @@ def _references(db, profiles, platform, native_id=None):
     keys = {native_id} if native_id else set()
     for identifier in profiles:
         profile = "imported-" + identifier
-        check(not db.execute("SELECT 1 FROM flight_sheets WHERE miner_type='imported' AND miner_profile=? LIMIT 1",
-                             (profile,)).fetchone(), "该脚本版本仍被飞行表使用", 409)
+        check(not db.execute("""SELECT 1 FROM flight_sheets
+              WHERE (miner_type='imported' AND miner_profile=?)
+                 OR (secondary_miner_type='imported' AND secondary_miner_profile=?) LIMIT 1""",
+              (profile, profile)).fetchone(), "该脚本版本仍被飞行表使用", 409)
         keys.add(package_id(identifier, platform))
     if native_id:
         check(not db.execute("""SELECT 1 FROM flight_sheets WHERE miner_package_id=?
@@ -915,15 +1018,31 @@ def _verify_saved_flights(db, profile_ids):
         attrs = {(s["name"],s["release"],s["algorithm"],s["resource"],tuple(s["coins"]),
                   "password" in s["launch"]["flags"]) for _, s in group.values()}
         check(len(attrs)==1, "同一脚本版本的跨平台算法、币种或密码字段不一致", 409)
-        for sheet in db.execute("""SELECT fs.*,w.address AS wallet_address FROM flight_sheets fs
-              JOIN wallets w ON w.id=fs.wallet_id WHERE fs.miner_type='imported'
-              AND fs.miner_profile=?""", (profile,)):
+        for sheet in db.execute("""SELECT fs.*,w.address AS wallet_address,sw.address AS secondary_wallet_address
+              FROM flight_sheets fs JOIN wallets w ON w.id=fs.wallet_id
+              LEFT JOIN wallets sw ON sw.id=fs.secondary_wallet_id WHERE fs.miner_type='imported'
+              AND (fs.miner_profile=? OR (fs.secondary_miner_type='imported'
+                  AND fs.secondary_miner_profile=?))""", (profile, profile)):
             try:
-                check_options_for_save(stored_options(sheet), group)
-                for _, spec in group.values():
-                    values(sheet["wallet_address"], "worker", sheet["pool_password"], spec,
-                           sheet["pool_url"], sheet["coin"])
-            except HTTPException:
+                groups = {}
+                for prefix in ("", "secondary_"):
+                    if sheet[prefix+"miner_type"] != "imported":
+                        continue
+                    key = sheet[prefix+"miner_profile"]
+                    assets = _group(db, key[9:], batch_cache=batch_cache)
+                    check(assets, "保存的算法已不可用", 409)
+                    groups[prefix] = assets
+                    check_options_for_save(stored_options(sheet, prefix), assets)
+                    for _, spec in assets.values():
+                        values(sheet[prefix+"wallet_address"], "worker", sheet[prefix+"pool_password"],
+                               spec, sheet[prefix+"pool_url"], sheet[prefix+"coin"])
+                if sheet["secondary_coin"]:
+                    check_pair_assets(sheet["secondary_mode"], groups[""], groups.get("secondary_"),
+                                      stored_options(sheet), json.loads(sheet["secondary_extra_config_json"]),
+                                      kind=sheet["secondary_miner_type"], algorithm=sheet["secondary_algorithm"],
+                                      indices=json.loads(sheet["device_indices_json"]),
+                                      other_indices=json.loads(sheet["secondary_device_indices_json"]))
+            except (HTTPException, ValueError, TypeError, KeyError):
                 raise HTTPException(409, "更新后的脚本与已保存飞行表不兼容，未更改脚本") from None
 
 
@@ -1090,8 +1209,11 @@ def _latest_document(db, agent_id):
     return {}
 
 
-def latest_launch(db, agent_id):
-    return _latest_document(db, agent_id).get("primary") or {}
+def restart_files(db, agent):
+    payload = _latest_document(db, agent["id"])
+    if (payload.get("primary") or {}).get("miner_type") != "imported":
+        return []
+    return check_flight(db, agent, payload)
 
 
 def authorize_native_cache(db, agent, row):
@@ -1131,39 +1253,43 @@ def authorize_native_cache(db, agent, row):
     raise HTTPException(403, "当前设备没有该原生软件包的下载授权")
 
 
-def authorize_download(db, agent, key, *, restart=False):
+def authorize_download(db, agent, key):
     platform = require_target(agent)
-    missing_status = 409 if restart else 404
-    check(contract.PKG_ID.fullmatch(key) and key.endswith(f"-{platform}-x64"), "该平台包不可用", missing_status)
+    check(contract.PKG_ID.fullmatch(key) and key.endswith(f"-{platform}-x64"), "该平台包不可用", 404)
     group = _group(db, key[9:41])
-    check(platform in group, "旧适配已停用或未绑定该平台包", missing_status)
-    row, spec = group[platform]
+    check(platform in group, "旧适配已停用或未绑定该平台包", 404)
+    row, _ = group[platform]
     # The exact authorized launch (checked in _wire_options) controls download
     # capabilities. A later revision cannot strand a legitimate in-flight v1
     # download. Restart additionally requires the current script identity.
-    active = latest_launch(db, agent["id"])
-    package = active.get("miner_package") or {}
-    if (active.get("miner_type") == "imported" and active.get("miner_profile") == key[:41]
-            and package.get("id") == key and package.get("sha256") == row["sha256"]):
-        _wire_options(agent, active)
-        if restart:
-            check(active["extra_config"]["adapter"] == spec,
-                  "适配脚本已更新，请重新应用飞行表", 409)
+    def matches(payload):
+        if (payload.get("primary") or {}).get("miner_type") != "imported":
+            return False
+        legs = list(_script_legs(payload))
+        for prefix, leg in legs:
+            # A single SRB process installs only the primary role's file.
+            if prefix and payload.get("secondary_mode") != "independent":
+                continue
+            package = leg.get("miner_package") or {}
+            if (leg.get("miner_profile") == key[:41] and package.get("id") == key
+                    and package.get("sha256") == row["sha256"]):
+                for _, member in legs:
+                    _wire_options(agent, member)
+                _wire_pair(agent, payload)
+                return True
+        return False
+
+    if matches(_latest_document(db, agent["id"])):
         return row
-    check(not restart, "未核实原飞行表的脚本绑定", 409)
     for cmd in db.execute("""SELECT payload_json FROM commands WHERE agent_id=?
                              AND action='apply_flight_sheet' AND status IN ('dispatched','running')
                              AND expires_at>=? AND created_at>=COALESCE((SELECT max(used_at)
                                  FROM agent_replacement_tokens WHERE target_agent_id=?),'')""",
                           (agent["id"], utcnow(), agent["id"])):
         payload = json.loads(cmd[0])
-        leg = payload.get("primary") or {}
-        package = leg.get("miner_package") or {}
-        if (leg.get("miner_profile") == key[:41] and leg.get("miner_type") == "imported"
-                and package.get("id") == key and package.get("sha256") == row["sha256"]):
+        if matches(payload):
             # A command already dispatched retains its original descriptor.
             # Updating launch rules cannot change the immutable binary.
-            _wire_options(agent, leg)
             return row
     raise HTTPException(403, "当前设备无此平台包的有效下载任务")
 

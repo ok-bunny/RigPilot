@@ -4,6 +4,14 @@
 
 ## 中文
 
+### 控制端 0.8.99、Agent 0.9.12 和 RigPilotOS 0.2.19
+
+- **设备与收益**。设备列表区分进程状态、算力和过期读数。切换 PPLNS 与 PPS 后，收益估算卡按所选周期更新，缺少样本时显示缺失状态。
+- **OC 模板**。可按最近上报的型号多选显卡，分别设置通用参数，再为品牌配置独立参数。品牌覆盖里留空的字段不应用超频。
+- **脚本飞行表**。SRBMiner 支持同一进程运行两种算法，也可以搭配独立第二矿工。保存时核对平台和显卡分配。参阅[双挖配置](docs/flight-sheets.zh-CN.md)。
+- **升级与恢复**。修复服务重启后的状态误判，保留进程身份和重复启动检查。Windows 和 Linux 在更新器接管后限制退出等待时间。首次升级仍由原版本负责退出。
+- **镜像**。Ubuntu 24.04 有线配方更新到 0.2.19，增加预装包差异检查和分块压缩模块。
+
 ### 2026-12-25 · 控制端 0.8.92、Agent 0.9.7、适配脚本 1.1.0
 
 - **飞行表和软件库**　SRBMiner、Pearl Miner 与 XMRig 的适配脚本独立管理，可跨兼容版本和平台复用。先选软件及版本，再按可用算法选择一项。GitHub 正式版显示“官方”，预发布和本地上传包显示“测试”。同号不同来源分别保存。修复快速重开编辑器时来源或版本被重置的问题。
@@ -31,6 +39,14 @@
 - 更新 Windows 注册应用、Linux 安装脚本和有线启动的 Ubuntu 镜像配方。发布内容仅含源码和构建说明，已有设备需单独升级。
 
 ## English
+
+### Controller 0.8.99, Agent 0.9.12 and RigPilotOS 0.2.19
+
+- **Device status and estimates.** The dashboard distinguishes process state, reported hashrate and stale readings. The estimate card updates when you change the payout method or time window and identifies missing samples.
+- **GPU templates.** Select multiple reported GPU models, configure each one, and override settings by board brand. An empty field in a brand override leaves that setting unapplied.
+- **Flight scripts.** SRBMiner supports two algorithms in one process or an independent second miner. The editor checks platform support and GPU assignments. See the [flight sheet guide](docs/flight-sheets.md).
+- **Updates and recovery.** Process identity checks protect against duplicate starts after reboots. On Windows and Linux the Agent bounds its cleanup after the updater takes ownership. The installed version handles the first transition.
+- **Image recipe.** The Ubuntu 24.04 wired recipe advances to 0.2.19 and includes helpers for checking seed changes and reusing gzip ranges.
 
 ### 2026-12-25 · Controller 0.8.92, Agent 0.9.7 and adapter scripts 1.1.0
 

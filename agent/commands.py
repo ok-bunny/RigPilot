@@ -14,6 +14,7 @@ import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import urlparse
 
 from .config import AgentConfig
 from .fsutil import is_link_or_reparse as _is_link_or_reparse
@@ -56,7 +57,7 @@ from .miner_cache_cleanup import (
     scan as scan_miner_cache,
     cleanup as cleanup_miner_cache,
 )
-from .miner_packages import MinerPackageError, install_miner_package
+from .miner_packages import MinerPackageError, controller_package_download_url, install_miner_package
 from .mining_commands import (
     MiningCommandError,
     validate_oc_plan,
@@ -612,6 +613,11 @@ def _flight_uses_srb_gpu(document: Mapping[str, Any]) -> bool:
     that profile and inject unsupported guest clock flags.
     """
 
+    primary = document.get("primary")
+    if isinstance(primary, Mapping) and primary.get("miner_type") == "imported":
+        # The independent native secondary cannot claim CLI OC ownership
+        # on a script flight. An old CLI owner's reset remains a separate transition.
+        return False
     for role in ("primary", "secondary"):
         leg = document.get(role)
         if (
@@ -1845,13 +1851,21 @@ class CommandExecutor:
                     if leg is None or leg["miner_package"] is None:
                         continue
                     metadata = leg["miner_package"]
+                    # Integrated script roles have distinct virtual package IDs.
+                    # Validation above proved both describe one immutable native
+                    # archive and executable. Only the primary download is granted.
+                    shared_script = (role == "secondary" and leg.get("miner_type") == "imported"
+                                     and document.get("secondary_mode", "integrated") == "integrated")
                     package_key = json.dumps(
-                        metadata,
+                        ({k: v for k, v in document["primary"]["miner_package"].items() if k != "installed_path"}
+                         if shared_script else metadata),
                         sort_keys=True,
                         separators=(",", ":"),
                         ensure_ascii=False,
                     )
                     cached = package_key in install_cache
+                    if shared_script and not cached:
+                        raise MiningCommandError("integrated script primary package is missing")
                     if not cached:
                         install_options = {"state": agent_state} if agent_state else {}
                         install_cache[package_key] = dict(
@@ -1867,6 +1881,18 @@ class CommandExecutor:
                         **metadata,
                         "installed_path": installed["path"],
                     }
+                # Normalize only after both legs have finished sharing the
+                # install cache key. The saved document and the one used to
+                # launch must have the same dual-flight identity.
+                for role in ("primary", "secondary"):
+                    package = (document[role] or {}).get("miner_package")
+                    if package is None:
+                        continue
+                    controller_url = controller_package_download_url(
+                        package["download_url"], self.config, package["id"]
+                    )
+                    if controller_url is not None:
+                        package["download_url"] = urlparse(controller_url).path
                 active_path = self.config.flight_sheet_file
                 pending_path = active_path.with_name(f".{active_path.name}.pending")
                 try:

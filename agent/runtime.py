@@ -12,13 +12,14 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable, NoReturn
 
 import requests
 
 from .client import ControllerRequestError, ProtocolError, RigPilotClient
 from .agent_updates import (
     ACTIVATION_HEARTBEAT_SECONDS,
+    AGENT_UPDATE_ACTION,
     AgentUpdateError,
     AgentUpdateManager,
     abort_staged_agent_update,
@@ -49,6 +50,7 @@ from .deadline_watchdog import DeadlineWatchdog, ExpiredDeadline
 from .inventory import collect_host_data
 from .host_data import HostDataSampler, ONCE_HOST_DATA_PREWARM_TIMEOUT_SECONDS
 from .linux_supervision import SystemdWatchdog, schedule_supervision_policy_repair
+from .logging_utils import drain_handoff_logs
 from .managed_miners import ManagedMinerError, ManagedMinerManager
 from .state import (
     AgentState,
@@ -70,6 +72,8 @@ LOGGER = logging.getLogger(__name__)
 MAX_HEARTBEAT_FAILURE_RETRY_SECONDS = 10.0
 MAX_STOP_POLL_SECONDS = 0.5
 HEARTBEAT_STALL_EXIT_CODE = 70
+# Leave headroom for the launcher and updater (60 s Windows / 120 s Linux).
+HANDOFF_CLEANUP_SECONDS = 15.0
 _HEARTBEAT_MAINTENANCE_KEY = "_heartbeat_maintenance"
 _MAINTENANCE_UNKNOWN = "unknown"
 _MAINTENANCE_HINT_NAMES = frozenset(
@@ -138,6 +142,10 @@ class AgentRuntime:
         self._signal_stop_requested = False
         self._bootstrap_health = BootstrapHealth()
         self._update_handoff = False
+        # Only the long-running CLI owns its process. Embedded runtimes and
+        # one-shot helpers must never acquire an asynchronous process exit.
+        self.handoff_exit: Callable[[], NoReturn] | None = None
+        self._handoff_guard: threading.Timer | None = None
         self._receipt_backoff: dict[tuple[str, str], float] = {}
         self.state: AgentState | None = None
         self._workload_counters = PearlWorkloadCounters()
@@ -533,21 +541,21 @@ class AgentRuntime:
         save_state(self.config.state_file, state, self.config.command_history_limit)
         return api_result
 
-    def _exit_for_handoff(self, command_id: str, *, windows_v2: bool = False) -> None:
-        # The result is durable and the independent activator owns recovery.
-        # No further control requests, root sync or diagnostics may delay exit.
+    def _exit_for_handoff(
+        self, command_id: str, *, windows_v2: bool = False, linux_armed: bool = False
+    ) -> None:
         self._update_handoff = True
-        if windows_v2 is True:
-            # Guard shutdown of this process only. Never signal the launcher,
-            # a potentially recycled PID, the active miner or another service.
-            # Keep the daemon guard alive through interpreter teardown too.
+        if self.handoff_exit is not None and (windows_v2 is True or linux_armed is True):
+            # Only after a durable arm. The timer covers explicit cleanup
+            # while Python is live. It cannot protect interpreter teardown.
             try:
-                deadline = threading.Timer(25.0, os._exit, args=(0,))
-                deadline.daemon = True
-                deadline.start()
-            except RuntimeError:
-                LOGGER.warning("handoff exit deadline unavailable",
-                               extra={"event": "agent_update_exit_guard_unavailable"})
+                guard = threading.Timer(HANDOFF_CLEANUP_SECONDS, self.handoff_exit)
+                guard.daemon = True
+                guard.start()
+                self._handoff_guard = guard
+            except (RuntimeError, OSError, MemoryError):
+                # No thread resources left. The updater already owns recovery.
+                self.handoff_exit()
         self.request_stop()
         LOGGER.info("Agent handing off to verified updater", extra={
             "event": "agent_update_exit_requested", "command_id": command_id,
@@ -566,7 +574,8 @@ class AgentRuntime:
     ) -> None:
         result = response.get("result")
         if (
-            response.get("status") != "succeeded"
+            command.action != AGENT_UPDATE_ACTION
+            or response.get("status") != "succeeded"
             or not isinstance(result, dict)
             or result.get("activation_scheduled") is not True
         ):
@@ -590,8 +599,8 @@ class AgentRuntime:
                 if may_activate:
                     if arm_staged_agent_update(
                         self.config, state, command.command_id, response
-                    ):
-                        self._exit_for_handoff(command.command_id)
+                    ) is True:
+                        self._exit_for_handoff(command.command_id, linux_armed=True)
                 elif isinstance(result.get("activation_id"), str):
                     reason = (
                         f"controller rejected activation result: {report_error}"
@@ -1524,18 +1533,35 @@ class AgentRuntime:
                 # false stall and restart an otherwise healthy Agent.
                 self._wait_for_stop(delay)
         finally:
-            self._stop_optional_services()
-            watchdog = self._heartbeat_watchdog
-            self._heartbeat_watchdog = None
-            if watchdog is not None:
-                try:
-                    watchdog.close()
-                except Exception as exc:
-                    LOGGER.error(
-                        "heartbeat wall-clock watchdog could not stop cleanly",
-                        extra={
-                            "event": "heartbeat_watchdog_stop_failed",
-                            "error_type": type(exc).__name__,
-                        },
-                    )
-            self._systemd_watchdog.close()
+            try:
+                self._close_services()
+                if self._handoff_guard is not None:
+                    LOGGER.info("Agent handoff cleanup complete", extra={
+                        "event": "agent_update_cleanup_complete", "pid": os.getpid(),
+                    })
+                    drain_handoff_logs()
+            finally:
+                if self._handoff_guard is not None and self.handoff_exit is not None:
+                    try:
+                        self.handoff_exit()
+                    finally:
+                        # A test double or failed callback must not leave a
+                        # latent exit scheduled in a surviving interpreter.
+                        self._handoff_guard.cancel()
+
+    def _close_services(self) -> None:
+        self._stop_optional_services()
+        watchdog = self._heartbeat_watchdog
+        self._heartbeat_watchdog = None
+        if watchdog is not None:
+            try:
+                watchdog.close()
+            except Exception as exc:
+                LOGGER.error(
+                    "heartbeat wall-clock watchdog could not stop cleanly",
+                    extra={
+                        "event": "heartbeat_watchdog_stop_failed",
+                        "error_type": type(exc).__name__,
+                    },
+                )
+        self._systemd_watchdog.close()

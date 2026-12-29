@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import threading
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +42,20 @@ class _DroppingQueueHandler(QueueHandler):
 # a daemon thread; a storage device stuck in uninterruptible I/O therefore does
 # not block the heartbeat thread or normal process fail-stop handling.
 _ACTIVE_LISTENERS: list[QueueListener] = []
+
+
+def drain_handoff_logs() -> None:
+    """Best effort only. Never wait indefinitely on a blocked log sink."""
+    if not _ACTIVE_LISTENERS:
+        return
+
+    def drain() -> None:
+        for listener in tuple(_ACTIVE_LISTENERS):
+            listener.queue.join()
+
+    worker = threading.Thread(target=drain, daemon=True, name="handoff-log-drain")
+    worker.start()
+    worker.join(timeout=0.5)
 
 
 def _stop_logging_for_tests() -> None:

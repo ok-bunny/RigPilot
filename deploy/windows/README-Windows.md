@@ -87,7 +87,7 @@ ZIP 内全部文件、校验 manifest，并在项目 `outputs` 写出 ZIP 与 `.
 在装有 .NET Framework 4.8 和 Windows PowerShell 5.1 的 Windows x64 构建机上，从仓库根目录执行。将版本改为全量包的实际版本，并输入构建时独立记录的 ZIP SHA-256。
 
 ```powershell
-$version = '0.9.7'
+$version = '0.9.12'
 $full = ".\outputs\RigPilotAgent-$version-Windows-x64-Portable.zip"
 $pin = Read-Host 'SHA-256 of the verified full ZIP'
 .\deploy\windows\build-registration-app.ps1 -Package $full -ExpectedSha256 $pin -OutputDirectory .\outputs -Python (Get-Command python.exe).Source

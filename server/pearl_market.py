@@ -45,26 +45,46 @@ def _per_ph(value: object) -> float | None:
     return _number(rate * 1e9) if rate is not None else None
 
 
-def _yields(data: dict) -> dict:
+def _yields(data: dict, *, include_windows: bool = False) -> dict:
     stats = data.get("pool_stats")
     rows = stats.get("rolling_stats") if isinstance(stats, dict) else None
     if not isinstance(rows, list):
         raise PearlUnavailable
     result = {}
+    windows = {}
     for hours in _WINDOWS:
         selected = [row for row in rows if isinstance(row, dict) and _number(row.get("hours")) == hours]
         row = selected[0] if len(selected) == 1 else {}
         shares = row.get("share_statistics")
-        if (shares is not None and row.get("economics_zero_filled") is not True
-                and (not isinstance(shares, dict) or shares.get("complete") is not True)):
+        complete = isinstance(shares, dict) and shares.get("complete") is True
+        zero_filled = row.get("economics_zero_filled") is True
+        # Only export the public scalar fields used in the explanation. Never
+        # infer either a zero block count or a complete window from yield=0.
+        start, end = _number(row.get("from")), _number(row.get("to"))
+        valid_window = (
+            hours > 0 and start is not None and end is not None and 0 < start < end < 253402300800
+            and end - start == hours * 3600
+        )
+        count = row.get("block_count")
+        blocks = count if hours and type(count) is int and 0 <= count < 2**53 else None
+        if shares is not None and not zero_filled and not complete:
             row = {}
         pps = row.get("subsidy_yield")
         if pps is None:
             pps = row.get("theoretical_yield" if hours else "yield")
         result[str(hours)] = {"pplns": _per_ph(row.get("yield")), "pps": _per_ph(pps)}
+        windows[str(hours)] = {
+            "from": int(start) if valid_window else None,
+            "to": int(end) if valid_window else None,
+            "blocks": blocks if row else None,
+            "complete": complete if hours else None,
+            "zero_filled": zero_filled,
+            "pps_source": ("subsidy" if row.get("subsidy_yield") is not None else "theoretical")
+            if result[str(hours)]["pps"] is not None else None,
+        }
     if not any(v is not None for item in result.values() for v in item.values()):
         raise PearlUnavailable
-    return result
+    return {"yields": result, "windows": windows} if include_windows else result
 
 
 def _fetch(path: str) -> tuple[dict | float, float | None]:
@@ -94,7 +114,7 @@ def _fetch(path: str) -> tuple[dict | float, float | None]:
         raise PearlUnavailable
     if path == _SUMMARY:
         stamp = _timestamp(data.get("generated_at"), _MAX_AGE)
-        return _yields(data), stamp + _MAX_AGE
+        return _yields(data, include_windows=True), stamp + _MAX_AGE
     pplns = _number(data.get("pool_fee_rate"))
     pps = _number(data.get("pps_fee_rate"))
     fees = {"pplns": pplns if pplns is not None and pplns < 1 else None,
@@ -138,7 +158,7 @@ class PearlMarket:
         finally:
             self._pending.pop(path, None)
 
-    async def metrics(self) -> dict:
+    async def metrics(self, *, include_windows: bool = False) -> dict:
         now = monotonic()
         for path in _PATHS:
             if path not in self._pending and now >= self._retry.get(path, 0):
@@ -152,8 +172,12 @@ class PearlMarket:
         if _SUMMARY not in usable or _FEES not in usable:
             raise PearlUnavailable
         oldest = min(usable.values(), key=lambda item: item.fetched)
+        summary = usable[_SUMMARY].value
+        if not isinstance(summary, dict):
+            raise PearlUnavailable
         return {
-            "yields": usable[_SUMMARY].value,
+            "yields": summary["yields"],
+            **({"windows": summary["windows"]} if include_windows else {}),
             "fees": usable[_FEES].value,
             "usd_cny": usable[_FX].value if _FX in usable else None,
             "fetched_at": oldest.fetched_at,
