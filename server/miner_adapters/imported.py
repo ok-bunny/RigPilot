@@ -16,6 +16,7 @@ from .validation import (
 
 CAPABILITY = "managed_mining.flight_scripts.v1"
 CAPABILITY_V2 = "managed_mining.flight_scripts.v2"
+CAPABILITY_SRB_DUAL = "managed_mining.flight_scripts.srb_dual.v1"
 # Native trust boundaries; releases and algorithms come from the script and selected archive.
 _STATISTICS = {"srbminer": "http_json", "xmrig": "http_json", "pearlminer": "pearl_log"}
 _SRB_CPU_FIELDS = frozenset({"keepalive", "extended_log", "cpu_threads", "cpu_threads_reduce",
@@ -180,6 +181,52 @@ def validate_telemetry(telemetry: Any) -> dict:
 def requires_v2(spec: Mapping[str, Any]) -> bool:
     """Only call on a trusted editor projection or a reconstructed, validated spec."""
     return spec.get("requires_v2") is True or spec.get("origin") == "github"
+
+
+def _native_preset(spec: Mapping[str, Any]) -> str | None:
+    launch = spec["launch"]
+    return launch.get("preset") if launch["format"] == "preset" else None
+
+
+def validate_srb_script_pair(primary_spec: dict, secondary_spec: dict) -> None:
+    """Compare two independently validated bindings for one SRBMiner instance."""
+    from .srb_catalog import srb_dual_pair_supported
+
+    _check(_native_preset(primary_spec) == _native_preset(secondary_spec) == "srbminer",
+           "同进程双挖仅支持原生 SRBMiner 适配脚本")
+    fields = ("script_key", "script_version", "script_sha256", "platform", "release",
+              "archive_sha256", "program_sha256", "executable")
+    _check(all(primary_spec[k] == secondary_spec[k] for k in fields)
+           and primary_spec.get("origin", "local") == secondary_spec.get("origin", "local"),
+           "同进程双挖必须使用同一脚本、来源、版本和平台原包")
+    first, second = primary_spec["algorithm"], secondary_spec["algorithm"]
+    _check(first != second and srb_dual_pair_supported(
+        first, second, primary_spec["resource"], secondary_spec["resource"]),
+        "SRBMiner 不支持这两个算法的同进程双挖组合或顺序")
+
+
+def validate_srb_script_independent(primary_spec: dict, secondary_spec: dict | None,
+                                    secondary_resource: str, primary_indices: list,
+                                    secondary_indices: list) -> None:
+    """Independent jobs may share a release, never the same GPU."""
+    _check(_native_preset(primary_spec) == "srbminer", "脚本双挖主路必须使用 SRBMiner")
+    _check(secondary_resource in ("cpu", "gpu"), "无法确认副路运行资源")
+    if secondary_spec is not None:
+        _check(_native_preset(secondary_spec) in _STATISTICS
+               and secondary_spec["platform"] == primary_spec["platform"]
+               and secondary_spec["resource"] == secondary_resource,
+               "独立副路需要同平台的原生适配脚本")
+    for indices in (primary_indices, secondary_indices):
+        _check(isinstance(indices, list) and len(indices) <= 32
+               and all(type(i) is int and 0 <= i < 32 for i in indices)
+               and len(set(indices)) == len(indices), "独立双挖的显卡索引无效")
+    if primary_spec["resource"] == secondary_resource == "gpu":
+        _check((secondary_spec is None or _native_preset(secondary_spec) == "srbminer")
+               and primary_indices and secondary_indices
+               and set(primary_indices).isdisjoint(secondary_indices),
+               "双 GPU 独立挖矿要求两路都能指定显卡，索引不能为空或重叠")
+    else:
+        _check(not primary_indices and not secondary_indices, "仅独立双 GPU 任务可在脚本飞行表中选卡")
 
 
 def adapter_key(spec: Mapping[str, Any]) -> str:
