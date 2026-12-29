@@ -53,7 +53,7 @@ The builder runs the Windows contract tests, checks the frozen executable and ve
 After verifying the full ZIP, you can build a Chinese-language registration app with Windows PowerShell 5.1 and .NET Framework 4.8 on Windows x64. Use the actual ZIP version and its previously recorded SHA-256.
 
 ```powershell
-$version = '0.9.7'
+$version = '0.9.12'
 $full = ".\outputs\RigPilotAgent-$version-Windows-x64-Portable.zip"
 $pin = Read-Host 'SHA-256 of the verified full ZIP'
 .\deploy\windows\build-registration-app.ps1 -Package $full -ExpectedSha256 $pin -OutputDirectory .\outputs -Python (Get-Command python.exe).Source
@@ -65,7 +65,7 @@ The builder verifies the ZIP before and after embedding it in the x64 applicatio
 
 The full archives from this source version include Bootstrap v2. Use the verified Windows portable ZIP or Ubuntu full archive for a new installation. Use the Windows portable ZIP or the Linux OnlineUpdate archive for a compatible online update. The online protocol updates the Agent program and preserves the installed launcher and updater.
 
-For an enrolled installation that needs new fixed components, build a separate maintenance kit from your own verified **0.9.7 full archive**. Use a matching host, an empty output directory and a SHA-256 from your independently reviewed build record. The kit builder also verifies the payload manifest, the adjacent checksum file and the exact launcher/updater pair in [bootstrap_pairs.py](../agent/bootstrap_pairs.py). Preserve the original LF line endings.
+For an enrolled installation that needs new fixed components, build a separate maintenance kit from your own verified **0.9.12 full archive**. Use a matching host, an empty output directory and a SHA-256 from your independently reviewed build record. The kit builder also verifies the payload manifest, the adjacent checksum file and the exact launcher/updater pair in [bootstrap_pairs.py](../agent/bootstrap_pairs.py). Preserve the original LF line endings.
 
 ### Ubuntu
 
@@ -75,7 +75,7 @@ Run from the repository root. Enter a previously verified SHA-256 when prompted.
 mkdir -p outputs/maintenance
 read -r -p 'Verified full archive SHA-256: ' pin
 python3 deploy/build-bootstrap-maintenance.py linux \
-  outputs/RigPilotAgent-0.9.7-Ubuntu-x86_64.tar.gz \
+  outputs/RigPilotAgent-0.9.12-Ubuntu-x86_64.tar.gz \
   --sha256 "$pin" --output outputs/maintenance
 ```
 
@@ -87,7 +87,7 @@ Run from the repository root in PowerShell using x64 Python.
 New-Item -ItemType Directory -Path .\outputs\maintenance -Force | Out-Null
 $pin = Read-Host 'Verified full archive SHA-256'
 python.exe .\deploy\build-bootstrap-maintenance.py windows `
-  .\outputs\RigPilotAgent-0.9.7-Windows-x64-Portable.zip `
+  .\outputs\RigPilotAgent-0.9.12-Windows-x64-Portable.zip `
   --sha256 $pin --output .\outputs\maintenance
 ```
 
