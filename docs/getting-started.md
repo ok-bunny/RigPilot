@@ -64,7 +64,7 @@ $cfg = Join-Path $agentDir "agent.json"
 notepad $cfg
 ```
 
-For this source revision the version command should print `RigPilot Agent 0.9.7`. Paste the configuration below into the new `agent.json` and save it as UTF-8. Keep this terminal open for enrollment.
+For this source revision the version command should print `RigPilot Agent 0.9.12`. Paste the configuration below into the new `agent.json` and save it as UTF-8. Keep this terminal open for enrollment.
 
 ```json
 {
@@ -158,6 +158,10 @@ Open **设备 → 显卡** (Devices → GPUs). Compare the 24-hour chart with in
 On supported devices, use **OC 模板** (OC templates) to preview which GPUs match. Per-card settings take priority, followed by the flight sheet's explicit template, matching algorithm and GPU templates, and the default. A preview sends no device commands. Optional policies start disabled. Keep a copy of working settings and an independent way to manage the host before making changes.
 
 ## Upgrade an existing installation
+
+Agent 0.9.12 bounds shutdown after the updater takes ownership. During the first upgrade from an older version, the old Agent still handles shutdown. Start with one device. Record the running version and flight sheet before submitting the update. If the old process times out, wait for rollback and check the version, heartbeat and miner status before retrying. Avoid starting a second Agent.
+
+Allow two authenticated heartbeats and verify the version before rolling out to other devices. Uploading an archive and starting a device update are separate operations.
 
 | Installation | What to do |
 | --- | --- |
