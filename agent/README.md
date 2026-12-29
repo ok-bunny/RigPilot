@@ -1,4 +1,4 @@
-# RigPilot Agent 0.9.7
+# RigPilot Agent 0.9.12
 
 [Quick start](../docs/getting-started.md) · [中文入门](../docs/getting-started.zh-CN.md) · [Build guide](../deploy/BUILD-AND-TEST-GATES.md)
 
@@ -176,7 +176,7 @@ schema. The following commands illustrate the accepted payloads.
   managed `oc_plan`. Each leg contains a public wallet, pool URL, structured
   algorithm/options, selected GPU indices, package metadata, and `miner_type`.
   `xmrig`, `srbminer` and `pearlminer` select a built-in manager. The `imported`
-  type requires a registered script and a single native primary leg.
+  type requires a registered script. SRBMiner can also use the [dual script modes](../docs/flight-sheets.md).
   An absent or null `miner_type` keeps the local-supervisor protocol. Managed
   requests still carry a compatibility profile field on the wire, but the Web
   UI does not ask for it and the Agent does not apply the legacy profile
@@ -278,7 +278,7 @@ The same script set can describe multiple releases, algorithms and platforms.
 The bounded interpreter reconstructs configuration, launch and telemetry plans
 without executing vendor shell scripts or granting file, network or process APIs.
 See [compatible settings](../scripts/MINER-ADAPTERS.en.md#choose-compatible-settings)
-or the [Chinese parameter reference](../scripts/MINER-PRESET-OPTIONS.md). Choose one algorithm per script flight sheet.
+or the [Chinese parameter reference](../scripts/MINER-PRESET-OPTIONS.md). Choose one algorithm per leg.
 The new 1.1.0 scripts and GitHub release selection require Agent 0.9.7 with
 `managed_mining.flight_scripts.v2` and the original v1 capability.
 The Agent verifies an independently selected build even if a local upload

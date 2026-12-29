@@ -34,14 +34,17 @@ from server.pci_identity import board_vendor_label
 from server.miner_adapters import MINER_ADAPTERS, execution
 from server.miner_adapters.imported import CAPABILITY as FLIGHT_SCRIPTS_CAPABILITY
 from server.miner_adapters.imported import CAPABILITY_V2 as FLIGHT_SCRIPTS_CAPABILITY_V2
+from server.miner_adapters.imported import CAPABILITY_SRB_DUAL as FLIGHT_SCRIPTS_SRB_DUAL
 from server.miner_adapters.validation import SUPPORTED_VERSION, parse_pool_endpoint
 from server.miner_adapters.retired import retired_miner_type
 from .external_process import external_process_environment
 from .miner_packages import _retired_managed_package_type
 from .linux_gpu_telemetry import canonical_pci_id, collect_gpu_snapshot, compact_snapshot
+from .miner_absence import incomplete as absence_incomplete
 from .managed_miners import (
     ManagedMinerError,
     observe_miner_replacement,
+    untracked_miner_issue,
     _managed_role_runtime,
     _wsl_identity_from_record,
     load_pending_secondary_marker,
@@ -108,6 +111,7 @@ _MANAGED_PROCESS_V5_FIELDS = _MANAGED_PROCESS_V4_FIELDS | frozenset(
     {"wsl_cache_key"}
 )
 _IMPORTED_PROCESS_FIELDS = _MANAGED_PROCESS_V2_FIELDS | {"adapter_sha256", "program_sha256"}
+_IMPORTED_PROCESS_DUAL_FIELDS = _IMPORTED_PROCESS_FIELDS | {"dual_flight_sha256"}
 _MANAGED_MINER_TYPES = MINER_ADAPTERS.miner_types
 _MANAGED_MINER_EXECUTABLES = {
     (system_name, adapter.legacy_miner_type): adapter.executable_candidates(
@@ -1240,6 +1244,82 @@ def _standalone_gpu_oc_profile(config: "AgentConfig") -> dict[str, Any] | None:
     }
 
 
+def _cached_run_predates_boot(
+    status_path: Path, status: Mapping[str, Any], sheet: Mapping[str, Any],
+    boot_time_factory: Callable[[], float],
+) -> bool:
+    """Legacy fallback after a monitor consumed the process record.
+
+    Never use a saved PID or a file date alone as proof. Require the local
+    writer's matching flight, clock and file evidence from a previous boot.
+    """
+    leg = sheet.get("primary")
+    if (
+        not isinstance(leg, dict) or leg.get("execution_mode", "native") != "native"
+        or not isinstance(sheet.get("flight_sheet_id"), str) or not sheet["flight_sheet_id"]
+        or status.get("flight_sheet_id") != sheet["flight_sheet_id"]
+        or leg.get("miner_type") != status.get("miner_type")
+        or type(status.get("version")) is not int or status["version"] != 1
+        or status.get("api_host") != "127.0.0.1" or type(status.get("api_port")) is not int
+        or not 1024 <= status["api_port"] <= 65535
+    ):
+        return False
+    try:
+        boot = float(boot_time_factory())
+        modified = status_path.lstat().st_mtime
+        updated = datetime.fromisoformat(status["updated_at"].replace("Z", "+00:00"))
+        # Writer timestamps have one-second precision. A boundary sample
+        # cannot prove the transition, including during a clock adjustment.
+        if not (updated.tzinfo and 0 < updated.timestamp() <= modified < boot <= time.time()
+                and updated.timestamp() + 1 < boot):
+            return False
+        if sheet.get("applied_at") is not None:
+            applied = datetime.fromisoformat(sheet["applied_at"].replace("Z", "+00:00"))
+            if not (applied.tzinfo and 0 < applied.timestamp() < boot):
+                return False
+        if status.get("state") == "running" or status.get("started_at") is not None:
+            started = datetime.fromisoformat(status["started_at"].replace("Z", "+00:00"))
+            if not (started.tzinfo and 0 < started.timestamp() <= updated.timestamp()):
+                return False
+        return True
+    except (KeyError, AttributeError, TypeError, ValueError, OSError, OverflowError):
+        return False
+
+
+def _unrecorded_run(
+    config: "AgentConfig", status_path: Path, status: dict[str, Any],
+    sheet: dict[str, Any], system_name: str,
+    boot_time_factory: Callable[[], float], process_iter_factory: Callable[[], Any],
+) -> tuple[str, bool, str]:
+    """Resolve a cached active state only after a complete, stable absence check."""
+    stale = ("stale", False, "managed miner has no live process record")
+    if not config.managed_miner_runtime_dir or not config.flight_sheet_file:
+        return stale
+    leg = sheet.get("primary")
+    if not isinstance(leg, dict):
+        return stale
+    issue = untracked_miner_issue(status, system_name, process_iter_factory, leg=leg)
+    if issue:
+        return "stale", False, issue
+    if not _cached_run_predates_boot(status_path, status, sheet, boot_time_factory):
+        return stale
+    # A launch could have started during the scan. Only an unchanged
+    # snapshot may enable the controller's existing boot autostart rule.
+    try:
+        if (_bounded_json_object(status_path, "miner status") != status
+                or _bounded_json_object(config.flight_sheet_file, "flight sheet") != sheet):
+            return stale
+    except ValueError:
+        return stale
+    try:
+        (config.managed_miner_runtime_dir / "managed-miner-process.json").lstat()
+    except FileNotFoundError:
+        return "stopped", True, _HOST_REBOOT_PROCESS_ERROR
+    except OSError:
+        return "stale", False, absence_incomplete("process record cannot be inspected")
+    return stale
+
+
 def _managed_process_truth(
     config: "AgentConfig",
     process_factory: Callable[[int], Any],
@@ -1292,7 +1372,7 @@ def _managed_process_truth(
             or (version == 3 and fields == _MANAGED_PROCESS_V3_FIELDS)
             or (version == 4 and fields == _MANAGED_PROCESS_V4_FIELDS)
             or (version == 5 and fields == _MANAGED_PROCESS_V5_FIELDS)
-            or (imported and fields == _IMPORTED_PROCESS_FIELDS)
+            or (imported and fields in (_IMPORTED_PROCESS_FIELDS, _IMPORTED_PROCESS_DUAL_FIELDS))
             or (
                 version == 1
                 and fields
@@ -1347,13 +1427,21 @@ def _managed_process_truth(
 
     try:
         current_boot_time = float(boot_time_factory())
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError, OverflowError):
         current_boot_time = math.nan
-    if math.isfinite(current_boot_time) and float(created) < current_boot_time:
-        # A PID from a previous Windows boot must never be inspected or used
-        # as permission to restart mining.  Ordinary Agent startup is
-        # intentionally observational here; only a bound update transaction
-        # may explicitly resume a miner stopped by that transaction.
+    if 0 < float(created) < current_boot_time <= time.time():
+        # Never use last boot's PID to inspect, stop, or adopt a process.
+        issue = untracked_miner_issue(record, system_name or platform.system(), process_iter_factory)
+        if issue:
+            return "stale", False, issue, record
+        try:
+            current = _bounded_json_object(
+                runtime / "managed-miner-process.json", "managed miner process record"
+            )
+        except ValueError:
+            current = None
+        if current != record:
+            return "stale", False, absence_incomplete("process record changed during boot check"), record
         return "rebooted", True, _HOST_REBOOT_PROCESS_ERROR, record
 
     if config.miner_packages_dir is None:
@@ -1487,6 +1575,10 @@ def _managed_process_truth(
         rebound = try_rebind()
         if rebound is not None:
             return "running", True, None, rebound
+        if not wsl_record and message == "managed miner process no longer exists":
+            issue = untracked_miner_issue(record, host_system, process_iter_factory)
+            if issue:
+                return "stale", False, issue, record
         return "stale", False, message, record
 
     try:
@@ -2487,6 +2579,7 @@ def _managed_miner_api_stats(
     *,
     route: execution.ExecutionRoute | None = None,
     imported_spec: dict[str, Any] | None = None,
+    secondary_script: dict[str, Any] | None = None,
     process_factory: Callable[[int], Any] = psutil.Process,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Select exactly one telemetry consumer from the verified launch route."""
@@ -2516,6 +2609,7 @@ def _managed_miner_api_stats(
             return imported_telemetry.collect(
                 spec=imported_spec, record=process_record, status=status, runtime=runtime_dir,
                 process_factory=process_factory, inventory=gpu_metrics, summary=mining_legs[0],
+                secondary_spec=secondary_script, secondary_summary=mining_legs[1],
             ), None
         except Exception:
             # Never include untrusted file excerpts, paths, URLs or exception text.
@@ -3117,7 +3211,7 @@ def collect_mining_status(
         result["process_error"] = process_error
         recovered_srb = bool(process_record and process_record.get("_srb_observed"))
         imported = bool(process_record and process_record.get("miner_type") == "imported")
-        route = imported_spec = None
+        route = imported_spec = secondary_script = None
         if process_state == "running":
             try:
                 if not process_verified or not process_record:
@@ -3149,6 +3243,8 @@ def collect_mining_status(
                         sheet, process_record, system_name or platform.system(), config.miner_packages_dir,
                         runtime=config.managed_miner_runtime_dir,
                     )
+                    if sheet.get("secondary") is not None:
+                        secondary_script = sheet["secondary"]["extra_config"]["adapter"]
             except (KeyError, ValueError, OSError, TypeError, RuntimeError, OverflowError):
                 process_state = "stale"
                 result["process_verified"] = False
@@ -3200,7 +3296,8 @@ def collect_mining_status(
                         config.managed_miner_runtime_dir,
                         process_record,
                         gpu_snapshot,
-                        route=route, imported_spec=imported_spec, process_factory=process_factory,
+                        route=route, imported_spec=imported_spec, secondary_script=secondary_script,
+                        process_factory=process_factory,
                     )
                     changed = False
                     if imported:
@@ -3243,7 +3340,7 @@ def collect_mining_status(
                                 hashrate=None, hashrate_unit=None,
                                 hashrate_details=[], shares=None, stats_updated_at=None,
                             )
-                            if route.resource == "gpu" or (
+                            if route.resource == "gpu" or (secondary_script and secondary_script["resource"] == "gpu") or (
                                 not imported and route.resource is None
                                 and "gpu" in MINER_ADAPTERS.require(route.miner_type).resource_kinds
                             ):
@@ -3260,6 +3357,12 @@ def collect_mining_status(
             result["state"] = "stale"
             result["process_verified"] = False
             result["process_error"] = "managed miner has no live process record"
+            if (process_state == "absent" and managed_stats and miner_status_file
+                    and result["configured"] and not errors):
+                result["state"], result["process_verified"], result["process_error"] = _unrecorded_run(
+                    config, miner_status_file, managed_stats, sheet, system_name or platform.system(),
+                    boot_time_factory, process_iter_factory,
+                )
         elif managed_state == "failed" or (
             status_file_present and managed_state is None
         ):
@@ -3868,7 +3971,8 @@ def collect_host_data(
             if not mining_config.dry_run and platform.system() in {"Windows", "Linux"}:
                 heartbeat_capabilities.append(execution.CAPABILITY)
                 if mining_config.allow_miner_downloads:
-                    heartbeat_capabilities.extend((FLIGHT_SCRIPTS_CAPABILITY, FLIGHT_SCRIPTS_CAPABILITY_V2))
+                    heartbeat_capabilities.extend((FLIGHT_SCRIPTS_CAPABILITY, FLIGHT_SCRIPTS_CAPABILITY_V2,
+                                                   FLIGHT_SCRIPTS_SRB_DUAL))
             heartbeat_capabilities.extend(
                 (
                     "managed_mining.dual_process.v1",

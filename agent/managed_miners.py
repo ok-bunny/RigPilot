@@ -69,6 +69,14 @@ from .native_miner_runtime import (
     mark_native_srb_probe,
     prepare_native_srb_bundle,
 )
+from .miner_absence import (
+    MINER_NAME_CONFLICT,
+    MINER_PORT_CONFLICT,
+    MINER_SCAN_INCOMPLETE,
+    absence_issue,
+    incomplete as absence_incomplete,
+    listener_issue,
+)
 from .process_identity import (
     ManagedProcessCandidate,
     ManagedProcessScan,
@@ -120,6 +128,10 @@ class ManagedMinerError(RuntimeError):
 
 class _MinerExitUnverified(ManagedMinerError):
     """A conflict or inspection failure forbids even a rollback launch."""
+
+
+class _UntrackedMiner(_MinerExitUnverified):
+    """Keep the old status file intact until the conflict can be resolved."""
 
 
 def _scan_failure(scan: ManagedProcessScan, message: str) -> ManagedMinerError:
@@ -354,6 +366,7 @@ _PROCESS_STATE_V4_FIELDS = _PROCESS_STATE_V3_FIELDS | {
 _PROCESS_STATE_V5_FIELDS = _PROCESS_STATE_V4_FIELDS | {"wsl_cache_key"}
 _PROCESS_STATE_V7_FIELDS = _PROCESS_STATE_V2_FIELDS | {"seine_data_dir"}
 _PROCESS_STATE_V8_FIELDS = _PROCESS_STATE_V2_FIELDS | {"adapter_sha256", "program_sha256"}
+_PROCESS_STATE_V8_DUAL_FIELDS = _PROCESS_STATE_V8_FIELDS | {"dual_flight_sha256"}
 _MAX_PACKAGE_ENTRIES = 4096
 _MAX_ACTIVE_FLIGHT_SHEET_BYTES = 256 * 1024
 _CREATE_TIME_TOLERANCE_SECONDS = 0.5
@@ -449,6 +462,53 @@ def _external_miner_environment(system_name: str) -> dict[str, str]:
 def _expected_executable_names(system_name: str, miner_type: str) -> tuple[str, ...]:
     adapter = MINER_ADAPTERS.get(miner_type)
     return adapter.executable_candidates(system_name) if adapter is not None else ()
+
+
+def untracked_miner_issue(
+    evidence: Mapping[str, Any],
+    system_name: str,
+    process_iter_factory: Callable[[], Any],
+    *,
+    leg: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Veto an absence claim. Never inspect an old PID, adopt or stop a candidate.
+
+    A status file (leg supplied) can only name a built-in or a validated
+    script. A process record can also supply the prior executable basename.
+    An old WSL wrapper is not a native miner and must not be matched by name.
+    """
+    kind = evidence.get("miner_type")
+    if not isinstance(kind, str):
+        return absence_incomplete("missing miner identity")
+    names = _expected_executable_names(system_name, kind)
+    if leg is None:
+        if evidence.get("execution_mode") == "wsl":
+            return None
+        if kind == "imported":
+            file = evidence.get("executable")
+            if not isinstance(file, str) or not file:
+                return absence_incomplete("missing script executable")
+            names = (Path(file).name,)
+    elif leg.get("execution_mode", "native") != "native":
+        return absence_incomplete("missing guest supervisor identity")
+    elif kind != leg.get("miner_type"):
+        return absence_incomplete("miner and active flight differ")
+    elif kind == "imported":
+        try:
+            spec = imported_runtime.checked_spec(leg, system_name, selected_gpu=True)
+            names = (spec["executable"],)
+        except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+            return absence_incomplete("invalid script binding")
+    if not names or not all(isinstance(n, str) and n for n in names):
+        return absence_incomplete("unrecognized executable")
+    port = evidence.get("api_port")
+    # A v1 process record can legitimately predate the port field. A cached
+    # active status without a process record must identify the local API.
+    if leg is not None and (port is None or evidence.get("api_host") != "127.0.0.1"):
+        return absence_incomplete("missing local API identity")
+    if port is not None and (type(port) is not int or not 1024 <= port <= 65535):
+        return absence_incomplete("invalid API port")
+    return absence_issue(names, port, system_name, process_iter_factory)
 
 
 def _recorded_executable_names(system_name: str, miner_type: str) -> tuple[str, ...]:
@@ -1185,6 +1245,25 @@ def validate_srb_dual_configuration(
                 "SRBMiner GPU dual mining must use the same ordered GPU indices for both algorithms"
             )
     return primary_algorithm, secondary_algorithm
+
+
+def _check_script_gpu_isolation(
+    document: Mapping[str, Any], first: Mapping[str, Any], second: Mapping[str, Any],
+) -> None:
+    """Two SRBMiner builds can enumerate the same physical GPU under different IDs."""
+    if document["primary"].get("miner_type") != "imported" or not document["primary"].get("device_indices"):
+        return
+    occupied: set[str] = set()
+    for role, plan in (("primary", first), ("secondary", second)):
+        devices = plan.get("gpu_mapping")
+        indices = document[role].get("device_indices")
+        if not isinstance(devices, list) or not indices or len(devices) != len(indices):
+            raise ManagedMinerError("independent SRBMiner GPU selection cannot be verified")
+        for index, gpu in zip(indices, devices):
+            address = canonical_pci_id(gpu.get("pci_bus_id")) if isinstance(gpu, dict) else None
+            if not address or gpu.get("miner_id") != index or address in occupied:
+                raise ManagedMinerError("independent SRBMiner GPU PCI identity is missing or overlaps")
+            occupied.add(address)
 
 
 def _bool(value: Any, label: str) -> bool:
@@ -3164,7 +3243,7 @@ class ManagedMinerManager:
             )
         if miner_type == "imported":
             try:
-                imported_runtime.checked_spec(primary, self.system_name)
+                imported_runtime.checked_flight(document, self.system_name)
             except (TypeError, KeyError, ValueError, OSError) as exc:
                 # An update must not stop a process it cannot safely resume.
                 raise ManagedMinerError("active flight script cannot be resumed") from exc
@@ -3272,7 +3351,7 @@ class ManagedMinerManager:
             or (version == 4 and fields == frozenset(_PROCESS_STATE_V4_FIELDS))
             or (version == 5 and fields == frozenset(_PROCESS_STATE_V5_FIELDS))
             or (version == 7 and fields == frozenset(_PROCESS_STATE_V7_FIELDS))
-            or (version == 8 and fields == frozenset(_PROCESS_STATE_V8_FIELDS))
+            or (version == 8 and fields in (_PROCESS_STATE_V8_FIELDS, _PROCESS_STATE_V8_DUAL_FIELDS))
             or (
                 version == 1
                 and fields
@@ -3308,7 +3387,7 @@ class ManagedMinerManager:
             raise ManagedMinerError("managed miner process state has invalid values")
         if (version == 8) != (value["miner_type"] == "imported") or (version == 8 and any(
             not isinstance(value.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", value[key])
-            for key in ("program_sha256", "adapter_sha256")
+            for key in ("program_sha256", "adapter_sha256", "dual_flight_sha256") if key in value
         )):
             raise ManagedMinerError("imported miner process binding is invalid")
         if version in {2, 3, 4, 5, 7, 8} and (
@@ -3419,6 +3498,8 @@ class ManagedMinerManager:
         *,
         clear_definitely_absent: bool = False,
         confirm_stopped_record: Mapping[str, Any] | None = None,
+        preserve_preboot: bool = False,
+        launch_leg: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], Any] | None:
         """Return a proven owner of the recorded previous managed miner.
 
@@ -3436,6 +3517,10 @@ class ManagedMinerManager:
         if confirm_stopped_record is not None and record != confirm_stopped_record:
             raise ManagedMinerError("managed miner record changed after stop")
         if record is None:
+            # None is a non-launch query. An empty mapping denotes an
+            # inactive slot: still check a real record, never its old cache.
+            if launch_leg:
+                self._check_untracked_status(runtime, launch_leg)
             return None
         if self.config.miner_packages_dir is None:
             raise ManagedMinerError("miner package directory is not configured")
@@ -3560,22 +3645,19 @@ class ManagedMinerManager:
                 )
             return result
 
-        # A record created before the current host boot cannot identify a
-        # surviving process.  Do not inspect either its PID (which may have
-        # been reused) or same-name processes newly started on this boot.
-        # Remove only the unchanged Agent-owned record; any current miner must
-        # have its own current-boot record before RigPilot may control it.
+        # A preboot PID is never a control target. Observers (including OC
+        # monitoring) must leave the boot evidence for subsequent heartbeats.
         try:
             current_boot_time = float(self.boot_time_factory())
-        except (OSError, TypeError, ValueError):
+        except (OSError, TypeError, ValueError, OverflowError):
             current_boot_time = math.nan
-        if (
-            math.isfinite(current_boot_time)
-            and current_boot_time > 0
-            and float(record["create_time"]) < current_boot_time
-        ):
+        if 0 < float(record["create_time"]) < current_boot_time <= time.time():
             if confirm_stopped_record is not None:
                 raise ManagedMinerError("managed miner boot changed after stop")
+            if preserve_preboot:
+                return None
+            if launch_leg is not None:
+                self._confirm_untracked_absence(record)
             if remove_managed_process_record_if_unchanged(state_path, record):
                 self._discard_stopped_native_srb_record(record, runtime, prior_boot_closed=True)
                 return None
@@ -3692,6 +3774,14 @@ class ManagedMinerManager:
                         )
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
+                        # A failed loopback connect alone does not prove the
+                        # absence of a listener (e.g. timeout or access denial).
+                        if api_port is not None:
+                            issue = listener_issue(api_port, self.system_name)
+                            if issue:
+                                raise _MinerExitUnverified(
+                                    f"{issue}; refusing to start a duplicate miner"
+                                )
                         if remove_managed_process_record_if_unchanged(
                             state_path,
                             record,
@@ -4908,7 +4998,7 @@ class ManagedMinerManager:
                 "roles": roles,
                 "complete": True,
             }
-        verified = self._verified_previous(runtime)
+        verified = self._verified_previous(runtime, preserve_preboot=True)
         if verified is None:
             return None
         record, _process = verified
@@ -4934,6 +5024,7 @@ class ManagedMinerManager:
                 manager._verified_previous(
                     slot_runtime,
                     clear_definitely_absent=True,
+                    preserve_preboot=True,
                 )
                 is not None
             ):
@@ -6249,7 +6340,8 @@ class ManagedMinerManager:
         if miner_type == "imported":
             try:
                 imported_spec = imported_runtime.verify_launch(
-                    document, package_root, self.config, self.system_name
+                    document, package_root, self.config, self.system_name,
+                    detached=self._native_srb_role in ("primary", "secondary"),
                 )
             except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
                 raise ManagedMinerError("imported package failed local preflight") from exc
@@ -6438,6 +6530,8 @@ class ManagedMinerManager:
             "api_port": api_port,
             "gpu_mapping": gpu_mapping,
             "srb_oc_targets": srb_targets,
+            **({"dual_flight_sha256": imported_runtime.dual_flight_digest(document)}
+               if imported_spec and secondary is not None else {}),
             "argv": argv,
             "executable": executable,
             "process_executable": process_executable,
@@ -6645,7 +6739,13 @@ class ManagedMinerManager:
                 native_plan.phase = "launch_attempted"
             if miner_type == "imported":
                 try:
-                    approved = imported_runtime.checked_spec(document["primary"], self.system_name)
+                    approved = imported_runtime.checked_flight(
+                        document, self.system_name, detached=self._native_srb_role in ("primary", "secondary")
+                    )
+                    identity = (imported_runtime.dual_flight_digest(document)
+                                if document.get("secondary") is not None else None)
+                    if identity != launch.get("dual_flight_sha256"):
+                        raise ValueError("dual role identity changed after preflight")
                     root = self._package_root(document["primary"], miner_type)
                     imported_runtime.verify_entry(executable, root, approved, runtime=runtime)
                 except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -6690,6 +6790,8 @@ class ManagedMinerManager:
             if miner_type == "imported":
                 record.update(version=8, program_sha256=approved["program_sha256"],
                               adapter_sha256=spec_sha256(approved))
+                if identity is not None:
+                    record["dual_flight_sha256"] = identity
             if execution_mode == "wsl":
                 record.update(
                     execution_mode="wsl",
@@ -6909,6 +7011,37 @@ class ManagedMinerManager:
             )
         return stopped
 
+    def _confirm_untracked_absence(
+        self, evidence: Mapping[str, Any], *, leg: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Recheck before an explicit launch. An earlier heartbeat is not a lease."""
+        if leg is None and evidence.get("execution_mode") == "wsl":
+            return  # Never match a WSL wrapper by name.
+        for check in range(2):
+            if check:
+                time.sleep(_ORPHAN_CONFIRMATION_SECONDS)
+            issue = untracked_miner_issue(
+                evidence, self.system_name, self.process_iter_factory, leg=leg,
+            )
+            if issue:
+                raise _UntrackedMiner(f"{issue}; refusing to start a duplicate miner")
+
+    def _check_untracked_status(self, runtime: Path, leg: Mapping[str, Any]) -> None:
+        """Check only the active slot. Inactive role caches can outlive a switch."""
+        path = self._status_path(runtime)
+        try:
+            status = _snapshot_private_json(path, "miner status")
+            if not status or status.get("state") not in ("running", "starting", "stopping"):
+                return
+            self._confirm_untracked_absence(status, leg=leg)
+            if _snapshot_private_json(path, "miner status") != status:
+                raise _UntrackedMiner("managed miner status changed during absence confirmation")
+        except _UntrackedMiner:
+            raise
+        except (ManagedMinerError, RecursionError) as exc:
+            # Do not replace the only surviving evidence with a failure report.
+            raise _UntrackedMiner(absence_incomplete("unreadable miner status")) from exc
+
     def _preflight_transition_slots(
         self,
         runtime: Path,
@@ -6944,14 +7077,26 @@ class ManagedMinerManager:
                 dict[str, Any] | None,
             ]
         ] = []
+        # A switch can leave a status cache in a now-inactive role. Only
+        # the active flight can supply missing-record evidence for its slots.
+        path = self.config.flight_sheet_file
+        active = (_snapshot_private_json(path, "flight sheet") if path else None) or {}
+        active_legs = (
+            {"primary": active.get("primary"), "secondary": active.get("secondary")}
+            if self._independent(active) else {"legacy": active.get("primary")}
+        )
         for label, manager, slot_runtime in targets:
+            leg = active_legs.get(label)
             verified = manager._verified_previous(
                 slot_runtime,
                 clear_definitely_absent=True,
+                launch_leg=leg if isinstance(leg, dict) else {},
             )
             record = dict(verified[0]) if verified is not None else None
             snapshots.append((label, manager, slot_runtime, record))
 
+        if path and (_snapshot_private_json(path, "flight sheet") or {}) != active:
+            raise _UntrackedMiner("active flight changed during miner preflight")
         # Close the gap between the first and last role preflight.  Actual
         # termination repeats this comparison and exact identity proof.
         for label, manager, slot_runtime, expected in snapshots:
@@ -6959,7 +7104,7 @@ class ManagedMinerManager:
                 slot_runtime / "managed-miner-process.json"
             )
             if current != expected:
-                raise ManagedMinerError(
+                raise _UntrackedMiner(
                     f"{label} managed miner state changed during transition preflight"
                 )
         return snapshots
@@ -7340,6 +7485,16 @@ class ManagedMinerManager:
                     secondary_document,
                     disallowed_api_ports={primary_api_port},
                 )
+                if (document["primary"].get("miner_type") == "imported"
+                        and document["primary"].get("device_indices")):
+                    status = _snapshot_private_json(
+                        primary_manager._status_path(primary_manager._runtime()), "primary GPU mapping"
+                    )
+                    if (not status or status.get("state") != "running"
+                            or status.get("flight_sheet_id") != flight_sheet_id
+                            or status.get("pid") != primary_pid or status.get("api_port") != primary_api_port):
+                        raise ManagedMinerError("primary GPU mapping changed before delayed start")
+                    _check_script_gpu_isolation(document, status, plan)
                 with _secondary_launch_lock(runtime):
                     if handle.cancel_event.is_set() or not handle.owns_marker():
                         return
@@ -7424,6 +7579,7 @@ class ManagedMinerManager:
         ):
             discard_recovered_marker()
             return {"recovered": True, "reason": "active_sheet_changed"}
+        self._check_independent_script(document)
         secondary_document = self._role_document(document, "secondary")
         primary_record = primary_manager._read_process_state(
             primary_manager._runtime() / "managed-miner-process.json"
@@ -7459,10 +7615,20 @@ class ManagedMinerManager:
                 raise ManagedMinerError("cannot transfer device OC without confirmed GPU identities")
             before_switch({row["_expected_gpu_uuid"] for row in targets})
 
+    def _check_independent_script(self, document: Mapping[str, Any]) -> None:
+        if document["primary"].get("miner_type") == "imported":
+            try:
+                imported_runtime.checked_flight(document, self.system_name)
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                raise ManagedMinerError("invalid independent script configuration") from exc
+        elif document["secondary"].get("miner_type") == "imported":
+            raise ManagedMinerError("a script secondary requires a SRBMiner script primary")
+
     def _apply_independent(
         self, document: Mapping[str, Any], *, before_switch: SrbOcHandoff | None = None,
     ) -> dict[str, Any]:
         runtime = self._runtime()
+        self._check_independent_script(document)
         primary_document = self._role_document(document, "primary")
         secondary_document = self._role_document(document, "secondary")
         primary_manager = self._role_manager(runtime, "primary")
@@ -7478,6 +7644,7 @@ class ManagedMinerManager:
                 secondary_document,
                 disallowed_api_ports={int(primary_plan["api_port"])},
             )
+            _check_script_gpu_isolation(document, primary_plan, secondary_plan)
             self._handoff_srb_oc(primary_plan, before_switch)
             result = self._apply_independent_plans(
                 document, runtime, primary_document, secondary_document,
@@ -7741,6 +7908,10 @@ class ManagedMinerManager:
             replaced_previous = self._stop_preflighted_transition_slots(
                 transition_slots
             )
+        except _UntrackedMiner:
+            # A failed status here would erase the only surviving warning
+            # and let the next retry bypass the conflict.
+            raise
         except ManagedMinerError as exc:
             try:
                 self._write_status(

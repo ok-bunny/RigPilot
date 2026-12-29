@@ -25,7 +25,7 @@ import unicodedata
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
-from urllib.parse import urljoin, urlparse
+from urllib.parse import ParseResult, urljoin, urlparse
 
 import requests
 
@@ -155,6 +155,48 @@ def validate_download_url(value: Any, allowed_hosts: frozenset[str]) -> str:
     return url
 
 
+def _controller_package_reference(value: Any, package_id: str) -> ParseResult | None:
+    """Recognize a package route. This does not authorize a network request."""
+    url = _text(value, "download_url", 2048)
+    if any(character.isspace() for character in url):
+        raise MinerPackageError("download_url must not contain whitespace")
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise MinerPackageError("download_url is malformed") from exc
+    match = _CONTROLLER_DOWNLOAD_PATH.fullmatch(parsed.path)
+    if not match or match.group(1) != package_id:
+        return None
+    if url == parsed.path:
+        return parsed
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.netloc.endswith(":") or port == 0
+            or any(ch in url for ch in "\\;?#")
+            or not url.endswith(parsed.path)):
+        return None
+    return parsed
+
+
+def installed_controller_package_path(
+    value: Any, config: AgentConfig, package_id: str
+) -> str | None:
+    """Return only the local identity of an installed script package.
+
+    Agents through 0.9.10 saved the download origin. It can change while
+    this exact package remains installed. Never reuse that origin for I/O.
+    """
+    parsed = _controller_package_reference(value, package_id)
+    if parsed is None:
+        return None
+    if parsed.scheme == "http" and not (
+        _loopback(parsed.hostname or "") or config.allow_insecure_http
+    ):
+        return None
+    return parsed.path
+
+
 def controller_package_download_url(
     value: Any, config: AgentConfig, package_id: str
 ) -> str | None:
@@ -166,26 +208,16 @@ def controller_package_download_url(
     credentials from ever being attached to an arbitrary package host.
     """
 
-    url = _text(value, "download_url", 2048)
-    if any(character.isspace() for character in url):
-        raise MinerPackageError("download_url must not contain whitespace")
+    parsed = _controller_package_reference(value, package_id)
+    if parsed is None:
+        return None
     try:
-        parsed = urlparse(url)
         server = urlparse(config.server_url)
-        parsed_port = parsed.port
         server_port = server.port
     except ValueError as exc:
         raise MinerPackageError("download_url is malformed") from exc
-    if parsed.username or parsed.password or parsed.params or parsed.query or parsed.fragment:
-        return None
-    match = _CONTROLLER_DOWNLOAD_PATH.fullmatch(parsed.path)
-    if match is None or match.group(1) != package_id:
-        return None
-
-    if not parsed.scheme and not parsed.netloc:
-        if not url.startswith("/"):
-            return None
-        return urljoin(config.server_url.rstrip("/") + "/", url)
+    if not parsed.scheme:
+        return urljoin(config.server_url.rstrip("/") + "/", parsed.path)
 
     def origin(
         scheme: str, hostname: str | None, port: int | None
@@ -200,11 +232,11 @@ def controller_package_download_url(
             port if port is not None else default_port,
         )
 
-    if origin(parsed.scheme, parsed.hostname, parsed_port) != origin(
+    if origin(parsed.scheme, parsed.hostname, parsed.port) != origin(
         server.scheme, server.hostname, server_port
     ):
         return None
-    return url
+    return parsed.geturl()
 
 
 def _retired_managed_package_type(value: Any) -> str | None:
@@ -729,7 +761,7 @@ def _download(
                 "X-Agent-ID": state.agent_id,
                 "Authorization": f"Bearer {state.agent_secret}",
             }
-        response = requester(metadata["download_url"], **request_options)
+        response = requester(controller_url or metadata["download_url"], **request_options)
         if time.monotonic() > deadline:
             raise MinerPackageError("miner package download exceeded the total time limit")
         status = getattr(response, "status_code", None)
