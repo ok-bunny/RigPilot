@@ -49,6 +49,8 @@ const state = {
   agentUpdates: [],
   agentUpdateRequests: {},
   agentUpdateRequestSequence: 0,
+  updateBatchRequest: null,
+  miningRequests: new Map(),
   agentUpdateDismissals: {},
   managedMiners: [],
   minerAdapters: [],
@@ -89,7 +91,14 @@ const state = {
   refreshing: false,
   refreshId: 0,
   refreshController: null,
+  nextRefresh: null,
+  deployView: null,
+  flightRequests: new Map(),
+  miningBatchView: null,
+  miningBatchRequest: null,
   authEpoch: 0,
+  renderedEpoch: null,
+  drawerMarkup: null,
   enrollmentRequestId: 0,
   selectedAgentTelemetry: [],
   selectedAgentTelemetryId: null,
@@ -318,11 +327,32 @@ async function api(path, options = {}) {
 }
 
 function toast(message, kind = "success") {
+  const region = $("#toastRegion");
+  const error = kind === "error";
   const element = document.createElement("div");
-  element.className = `toast ${kind === "error" ? "error" : ""}`;
-  element.textContent = message;
-  $("#toastRegion").append(element);
-  setTimeout(() => element.remove(), 3600);
+  element.className = error ? "toast error" : "toast";
+  const body = document.createElement("span");
+  body.textContent = message;
+  const close = document.createElement("button");
+  close.type = "button";
+  close.setAttribute("aria-label", "关闭提示");
+  close.textContent = "×";
+  element.append(body, close);
+  const last = region.lastElementChild;
+  if (last?.className === element.className && last.firstElementChild.textContent === body.textContent) last.remove();
+  region.append(element);
+  let timer;
+  const pause = () => clearTimeout(timer);
+  const schedule = () => {
+    pause();
+    timer = setTimeout(() => element.remove(), error ? 8500 : 3800);
+  };
+  close.addEventListener("click", () => { pause(); element.remove(); });
+  element.addEventListener("mouseenter", pause);
+  element.addEventListener("mouseleave", schedule);
+  element.addEventListener("focusin", pause);
+  element.addEventListener("focusout", schedule);
+  schedule();
 }
 
 function roleLabel(role) {
@@ -497,7 +527,8 @@ function logout(showNotice = true, code = "expired") {
     fleetNodesVisible: false,
     editingWalletId: null, editingPoolId: null, editingFlightSheetId: null,
     flightMigrationSourceId: null, flightHistoricalReadOnly: false, flightMinerConfigPrefix: null,
-    filter: "all", refreshing: false, refreshController: null,
+    filter: "all", refreshing: false, refreshController: null, nextRefresh: null,
+    deployView: null, flightRequests: new Map(), updateBatchRequest: null, miningRequests: new Map(), miningBatchView: null, miningBatchRequest: null,
     selectedAgentTelemetry: [], selectedAgentTelemetryId: null,
   });
   $$('dialog[open]').forEach((dialog) => dialog.close());
@@ -507,6 +538,8 @@ function logout(showNotice = true, code = "expired") {
   $("#agentCommand").textContent = "";
   $("#serviceName").value = "";
   $("#confirmName").value = "";
+  $("#deviceSearch").value = "";
+  expandedFleetId = null;
   for (const selector of ["#passwordChangeCurrent", "#passwordChangeNew", "#passwordChangeConfirm"]) {
     const input = $(selector);
     if (input) input.value = "";
@@ -537,14 +570,34 @@ async function enterApp() {
 }
 
 async function refreshAll(silent = false) {
-  if (state.refreshing || !state.token) return false;
+  if (!state.token) return false;
+  // A save can finish while the previous GET still contains the old record.
+  // Supersede that read, coalesce simultaneous callers, and let every caller
+  // await the replacement. A timer tick never interrupts a slow request.
+  if (state.nextRefresh) {
+    if (!silent) state.nextRefresh.silent = false;
+    return state.nextRefresh.promise;
+  }
+  if (state.refreshing) {
+    const next = {silent, epoch:state.authEpoch, token:state.token};
+    state.nextRefresh = next;
+    next.promise = Promise.resolve().then(() => {
+      if (state.nextRefresh !== next) return false;
+      state.nextRefresh = null;
+      state.refreshing = false;
+      if (next.epoch !== state.authEpoch || next.token !== state.token) return false;
+      return refreshAll(next.silent);
+    });
+    state.refreshController?.abort();
+    return next.promise;
+  }
   const refreshId = ++state.refreshId;
   const authEpoch = state.authEpoch;
   const tokenAtStart = state.token;
   const controller = new AbortController();
   state.refreshing = true;
   state.refreshController = controller;
-  $("#refreshButton").classList.add("spinning");
+  if (!silent) $("#refreshButton").classList.add("spinning");
   $("#refreshButton").setAttribute("aria-busy", "true");
   try {
     const stillCurrent = () => refreshId === state.refreshId
@@ -563,6 +616,10 @@ async function refreshAll(silent = false) {
       : Promise.resolve({ key: "hashrateHistory", ok: true, data: state.hashrateHistory, cached: true });
     const selectedAgentId = state.selectedAgent?.id || null;
     const telemetryRequestId = selectedAgentId ? ++state.deviceTelemetryRequestId : null;
+    // Only reconcile acknowledgements known before this complete active-job snapshot.
+    // A POST that finishes while the GET is in flight belongs to the next refresh.
+    const queuedUpdates = Object.entries(state.agentUpdateRequests || {})
+      .filter(([, item]) => item?.status === "queued" && item.commandId);
     const secondaryRequests = [
       request("commands", "/api/commands?limit=100&include_all_active=true"),
       hashrateHistoryRequest,
@@ -575,7 +632,7 @@ async function refreshAll(silent = false) {
         ? request("agentReleases", "/api/agent-releases")
         : Promise.resolve({ key: "agentReleases", ok: true, data: [] }),
       state.user?.role === "admin"
-        ? request("agentUpdates", "/api/agent-updates?limit=100")
+        ? request("agentUpdates", "/api/agent-updates?limit=100&include_all_active=true")
         : Promise.resolve({ key: "agentUpdates", ok: true, data: [] }),
       request("managedMiners", "/api/managed-miners"),
       request("minerAdapters", "/api/miner-adapters"),
@@ -600,17 +657,20 @@ async function refreshAll(silent = false) {
     if (summaryResult.ok) state.summary = summaryResult.data;
     else console.warn("Summary refresh failed", summaryResult.error);
     if (!agentsResult.ok) {
+      state.showSyncStatus?.(true);
       if (!silent) toast(agentsResult.error?.message || "设备列表刷新失败", "error");
       return false;
     }
     const agents = Array.isArray(agentsResult.data) ? agentsResult.data : [];
+    const changed = new Set();
+    if (state.page === "agentReleases" && !sameViewData(state.agents, agents)) changed.add("agents");
     state.agents = agents;
     if (state.selectedAgent) {
       const updated = agents.find((agent) => agent.id === state.selectedAgent.id) || null;
       if (updated) state.selectedAgent = updated;
       else closeDrawer();
     }
-    renderAll();
+    renderAll("live");
     $("#lastRefresh").textContent = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
     refreshSelectedAgentDrawer(true);
 
@@ -619,6 +679,7 @@ async function refreshAll(silent = false) {
     const failed = [];
     for (const result of secondaryResults) {
       if (!result.ok) {
+        changed.add(result.key);
         if (result.key === "minerPackages") state.minerPackageCatalogStale = true;
         if (result.key === "minerScripts") state.minerScriptsStale = true;
         if (result.key === "minerPackageLimits") state.minerPackageLimits = null;
@@ -629,17 +690,34 @@ async function refreshAll(silent = false) {
         failed.push(result);
         continue;
       }
+      if ((result.key === "minerPackages" && state.minerPackageCatalogStale)
+          || (result.key === "minerScripts" && state.minerScriptsStale)
+          || (result.key === "hashrateHistory" && state.hashrateHistoryError)) changed.add(result.key);
       if (result.key === "minerPackages") state.minerPackageCatalogStale = false;
       if (result.key === "minerScripts") state.minerScriptsStale = false;
       if (result.key === "hashrateHistory") {
+        if (!result.cached && !sameViewData(state.hashrateHistory, result.data)) changed.add(result.key);
         state.hashrateHistory = result.data;
         state.hashrateHistoryError = "";
         if (!result.cached) state.hashrateHistoryFetchedAt = Date.now();
       } else if (result.key === "selectedAgentTelemetry") {
         if (selectedAgentId && state.selectedAgent?.id === selectedAgentId
             && telemetryRequestId === state.deviceTelemetryRequestId) {
+          if (!sameViewData(state.selectedAgentTelemetry, result.data)) changed.add(result.key);
           state.selectedAgentTelemetry = Array.isArray(result.data) ? result.data : [];
           state.selectedAgentTelemetryId = selectedAgentId;
+        }
+      } else if (result.key === "agentUpdates") {
+        if (!Array.isArray(result.data)) { failed.push(result); continue; }
+        if (!sameViewData(state.agentUpdates, result.data)) changed.add(result.key);
+        state.agentUpdates = result.data;
+        // The response contains *all* active jobs, even outside the history limit.
+        // Handoff to server state on every page, including after history is cleared.
+        for (const [id, pending] of queuedUpdates) {
+          if (state.agentUpdateRequests[id] === pending && pending.authEpoch === authEpoch) {
+            delete state.agentUpdateRequests[id];
+            changed.add(result.key);
+          }
         }
       } else if (result.key === "settlementNote") {
         if (!state.settlementNoteLoaded) state.settlementNoteError = "";
@@ -653,19 +731,31 @@ async function refreshAll(silent = false) {
           if (incomingRevision >= currentRevision) state.settlementNote = incoming;
         }
       } else {
+        if (!sameViewData(state[result.key], result.data)) changed.add(result.key);
         state[result.key] = result.data;
       }
     }
     const hashrateFailure = failed.find((result) => result.key === "hashrateHistory");
     if (hashrateFailure) state.hashrateHistoryError = hashrateFailure.error?.message || "算力历史读取失败";
     for (const result of failed) console.warn(`${result.key} refresh failed`, result.error);
-    renderAll();
-    refreshSelectedAgentDrawer(true);
+    renderAll("catalog", state.renderedEpoch === authEpoch ? changed : null);
+    state.renderedEpoch = authEpoch;
+    if (changed.has("commands") || changed.has("agentUpdates") || changed.has("agentReleases")
+        || changed.has("flightSheets") || changed.has("minerScripts") || changed.has("minerPackages")) {
+      refreshSelectedAgentDrawer(true);
+    } else if (changed.has("selectedAgentTelemetry") && state.deviceDetailTab === "overview"
+        && state.selectedAgent?.id === selectedAgentId && telemetryRequestId === state.deviceTelemetryRequestId) {
+      drawTelemetry(state.selectedAgentTelemetry);
+    }
+    state.showSyncStatus?.(false, !summaryResult.ok || failed.length > 0);
     if (workloadRefreshDue()) refreshWorkloadSummary();
     if (!silent && failed.length) toast(`部分数据刷新失败（${failed.length} 项），设备状态已更新`, "error");
     return true;
   } catch (error) {
-    if (refreshId === state.refreshId && !controller.signal.aborted && !silent) toast(error.message, "error");
+    if (refreshId === state.refreshId && !controller.signal.aborted) {
+      state.showSyncStatus?.(true);
+      if (!silent) toast(error.message, "error");
+    }
     return false;
   } finally {
     if (refreshId === state.refreshId) {
@@ -677,51 +767,105 @@ async function refreshAll(silent = false) {
   }
 }
 
-function renderAll() {
-  renderSummary();
-  state.renderPearlEstimate?.();
-  renderControllerStatus();
-  renderHashrateHistory();
-  renderWorkloadFilterOptions();
-  renderWorkloadSettlementNote();
-  renderDevices();
-  renderUsers();
-  renderWallets();
-  renderPools();
-  populateSavedPoolSelectors();
-  renderMinerPackages();
-  populateMinerPackageManagedTypeSelect();
-  renderMinerPackageLimits();
-  renderAgentReleases();
-  renderAgentUpdates();
-  renderFlightSheets();
-  const previousChoice=$("#flightMinerType").value;
-  populateManagedMinerTypeSelect("flight");
-  populateManagedMinerTypeSelect("flightSecondary");
-  if ($("#flightDialog").open && $("#flightMinerType").value.startsWith("imported-")) {
-    if (previousChoice.startsWith("imported-empty-") && previousChoice!==$("#flightMinerType").value) {
-      syncManagedLeg("flight",{resetVersion:true});
-    } else {
-      const adapter=importedByProfile(previousChoice);
-      const fields=managedLegElements("flight");
-      if (adapter && !state.flightHistoricalReadOnly && adapter.script_sha256===fields.type.dataset.scriptSha
-          && fields.version.value===versionChoice(adapter) && document.activeElement!==fields.version) {
-        const choices=importedMinerVersions().filter(row=>row.script_key===adapter.script_key);
-        const options=scriptReleaseOptions(choices);
-        if (options!==fields.version.dataset.renderedVersions) {
-          fields.version.innerHTML=options;
-          fields.version.dataset.renderedVersions=options;
-          fields.version.value=versionChoice(adapter);
-          fields.version.disabled=choices.every(v=>versionChoice(v)===fields.version.value);
-        }
-      }
-      renderManagedVersionCompatibility("flight");
-    }
+// JSON responses have no cyclic references. Compare catalogue data in place so a
+// heartbeat needn't tear down an open menu, chart cursor or search result.
+function sameViewData(left, right, depth = 0) {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object" || depth > 24) return false;
+  if (Array.isArray(left)) {
+    return Array.isArray(right) && left.length === right.length
+      && left.every((item, i) => sameViewData(item, right[i], depth + 1));
   }
+  if (Array.isArray(right)) return false;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every((key) =>
+    Object.prototype.hasOwnProperty.call(right, key) && sameViewData(left[key], right[key], depth + 1));
+}
+
+// The first response updates the visible live view. The follow-up response
+// updates only its changed dependencies. Page entry always paints current state.
+// An explicit full render (including logout) clears even the hidden views.
+function renderAll(phase = "all", changed = null) {
+  const full = phase === "all";
+  const live = phase !== "catalog";
+  const included = page => full || state.page === page;
+  const dirty = (...keys) => !changed || keys.some(key => changed.has(key));
+  if (live) {
+    if (included("dashboard")) {
+      renderSummary();
+      state.renderPearlEstimate?.();
+    }
+    if (included("devices")) renderDevices();
+    if (included("access")) renderControllerStatus();
+    else {
+      const version = $("#controllerVersion");
+      const label = "控制端 v" + (state.summary?.controller?.version || "—");
+      if (version && label !== version.textContent) version.textContent = label;
+    }
+    const badge = $("#deviceBadge");
+    if (badge.textContent !== String(state.agents.length)) badge.textContent = state.agents.length;
+  }
+  if (phase === "live") return;
+  if (included("dashboard") && dirty("hashrateHistory")) renderHashrateHistory();
+  if (included("workload")) {
+    renderWorkloadFilterOptions();
+    renderWorkloadSettlementNote();
+  }
+  if (included("devices") && !live && dirty("agentReleases", "agentUpdates", "commands", "flightSheets")) {
+    renderDevices();
+  }
+  if (included("access") && dirty("users")) renderUsers();
+  if (included("wallets") && dirty("wallets")) renderWallets();
+  if (included("pools") && dirty("pools")) renderPools();
+  const softwareChanged = dirty("minerPackages", "minerScripts", "managedMiners", "minerAdapters");
+  if (included("miners") && (softwareChanged || dirty("flightSheets"))) renderMinerPackages();
+  if (included("agentReleases")) {
+    if (dirty("agentReleases", "agentUpdates")) renderAgentReleases();
+    if (dirty("agentUpdates", "agentReleases", "commands", "agents")) renderAgentUpdates();
+  }
+  if (included("flights") && (softwareChanged || dirty("flightSheets", "pools", "wallets"))) renderFlightSheets();
+  if (phase === "page") return;
+
+  // Editors live outside the page containers and may be open above any view.
+  if (full || dirty("minerAdapters", "managedMiners")) populateMinerPackageManagedTypeSelect();
+  if (full || dirty("minerPackageLimits")) renderMinerPackageLimits();
+  if (full || dirty("pools", "wallets")) populateSavedPoolSelectors();
+  if (full || softwareChanged || $("#flightDialog").open) updateFlightEditorChoices(softwareChanged);
   if ($("#deployDialog").open) syncDeploySelection();
   if ($("#flightBatchApplyDialog").open) syncFlightBatchApplySelection();
   state.controllerNodeBatch?.sync?.();
-  $("#deviceBadge").textContent = state.agents.length;
+}
+
+function updateFlightEditorChoices(softwareChanged) {
+
+  // A background catalogue refresh can add releases, but must never resubmit or
+  // silently replace a pinned algorithm, reset either draft, or unlock a shared version.
+  for (const prefix of ["flight", "flightSecondary"]) {
+    const fields = managedLegElements(prefix);
+    const previousChoice = fields.type.value;
+    if (softwareChanged) populateManagedMinerTypeSelect(prefix);
+    if (!$("#flightDialog").open || !fields.type.value.startsWith("imported-")
+        || (prefix === "flightSecondary" && !$("#flightSecondaryEnabled").checked)) continue;
+    if (previousChoice.startsWith("imported-empty-") && previousChoice !== fields.type.value) {
+      syncManagedLeg(prefix, {resetVersion:true});
+      continue;
+    }
+    const adapter = importedByProfile(previousChoice);
+    if (adapter && !state.flightHistoricalReadOnly && adapter.script_sha256 === fields.type.dataset.scriptSha
+        && fields.version.value === versionChoice(adapter) && document.activeElement !== fields.version) {
+      const locked = prefix === "flightSecondary" && usesIntegratedSrbDual();
+      const choices = locked ? integratedScriptChoices(importedByProfile($("#flightMinerType").value))
+        : importedMinerVersions().filter(row => row.script_key === adapter.script_key);
+      const options = scriptReleaseOptions(choices);
+      if (options !== fields.version.dataset.renderedVersions) {
+        fields.version.innerHTML = options;
+        fields.version.dataset.renderedVersions = options;
+        fields.version.value = versionChoice(adapter);
+        fields.version.disabled = locked || choices.every(v => versionChoice(v) === fields.version.value);
+      }
+    }
+    renderManagedVersionCompatibility(prefix);
+  }
 }
 
 function normalizeGatePair(input) {
@@ -954,6 +1098,12 @@ function installPearlEstimate() {
   const owner = $("#pearlOwner"), basis = $("#pearlWindow");
   const modes = $$("[data-pearl-mode]", root);
   const rows = $$("tbody tr", root);
+  const headings = $$("thead th", root);
+  for (const row of rows) {
+    for (const cell of row.querySelectorAll("td")) {
+      cell.dataset.column = headings[cell.cellIndex].textContent.trim();
+    }
+  }
   const format = (amount, digits = 6, minimum = 0) => {
     if (!Number.isFinite(amount)) return "—";
     if (amount > 0 && amount < 10 ** -digits) return "<" + (10 ** -digits).toFixed(digits);
@@ -962,6 +1112,54 @@ function installPearlEstimate() {
   let session = null, scope = "all", mode = "pplns", optionsKey = "";
   let pool = null, quote = null, quoteAt = 0, quoteRequest = null;
   let poolRequest = null, nextPool = 0, nextOwners = 0;
+  const beijing = new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai", month:"2-digit", day:"2-digit",
+    hour:"2-digit", minute:"2-digit", hourCycle:"h23",
+  });
+
+  function describeBasis(output, fee) {
+    const key = basis.value;
+    const current = key === "0";
+    const stats = pool?.windows?.[key];
+    const values = pool?.yields?.[key];
+    const source = !Number.isFinite(output) ? "暂无产出数据"
+      : mode === "pps" && stats?.pps_source === "subsidy" ? "补贴产出"
+      : current ? "当前理论值" : mode === "pps" ? "窗口理论值" : "矿池实际产出";
+    const hasBlocks = !current && Number.isSafeInteger(stats?.blocks) && stats.blocks >= 0;
+    const period = !current && Number.isFinite(stats?.from) && Number.isFinite(stats?.to)
+      ? beijing.format(stats.from * 1000) + " – " + beijing.format(stats.to * 1000) + "（北京时间）" : "";
+    let explanation = "";
+    let warn = false;
+    if (pool && !Number.isFinite(output)) {
+      explanation = "统计数据不完整，暂不估算。";
+      warn = true;
+    } else if (stats?.zero_filled) {
+      explanation = "统计存在缺口，矿池以零补齐，结果仅供参考。";
+      warn = true;
+    } else if (mode === "pplns" && !current && output === 0) {
+      explanation = hasBlocks && stats.blocks === 0 && stats.complete === true
+        ? "这段时间矿池未出块，按该窗口折算为 0。可切换 PPS 或其他时段对照。"
+        : "该时段上报产出为 0，无法确认出块情况。";
+      warn = true;
+    } else if (current && Number.isFinite(output) && values.pplns === values.pps
+        && Number.isFinite(fee) && Number.isFinite(pool.fees.pplns) && Number.isFinite(pool.fees.pps)
+        && format(pool.fees.pplns * 100, 4) === format(pool.fees.pps * 100, 4)) {
+      explanation = "两种模式的单位产出相同，费率显示一致。可切换历史时段对照。";
+    } else if (mode === "pps" && !current && Number.isFinite(output)) {
+      explanation = "按 PPS 产出和公开参考费率估算，不直接按出块数计算。";
+    }
+    const strip = $("#pearlBasis");
+    strip.dataset.mode = mode;
+    strip.dataset.warn = String(warn);
+    const fields = {
+      pearlSource: mode.toUpperCase() + " · " + source, pearlPeriod: period,
+      pearlBlocks: hasBlocks ? "矿池出块 " + stats.blocks + " 块" : "", pearlExplanation: explanation,
+    };
+    for (const [id, text] of Object.entries(fields)) {
+      const node = $("#" + id);
+      if (node.textContent !== text) node.textContent = text;
+    }
+  }
 
   function updateOwners(assignments, ready) {
     const choices = [["all", "全部设备"]];
@@ -997,6 +1195,7 @@ function installPearlEstimate() {
     const rate = pearlOwnerHashrate(missing ? [] : state.agents, scope, assignments);
     const output = pool?.yields?.[basis.value]?.[mode];
     const fee = pool?.fees?.[mode];
+    describeBasis(output, fee);
     const fx = pool?.usd_cny;
     const fresh = quote && !quote.stale && Date.now() - quoteAt < 15000;
     const price = fresh ? Number(quote.last) : null;
@@ -1026,7 +1225,7 @@ function installPearlEstimate() {
     estimates.forEach(({fee, net, usd, cny}, i) => {
       [format(fee), format(net), format(usd, 2, 2), format(cny, 2, 2)].forEach((text, j) => {
         const cell = rows[i].cells[j + 1];
-        cell.textContent = text;
+        if (cell.textContent !== text) cell.textContent = text;
         cell.classList.toggle("prl-missing", text === "—");
       });
     });
@@ -1040,7 +1239,7 @@ function installPearlEstimate() {
   function save(nextMode) {
     scope = owner.value;
     select(nextMode);
-    try { localStorage.setItem(session, JSON.stringify({scope, mode, window:basis.value})); }
+    try { localStorage.setItem(session, JSON.stringify({scope, mode, window:basis.value, basisVersion:2})); }
     catch { toast("浏览器未保存本次估算选项", "error"); }
   }
   owner.addEventListener("change", () => save(mode));
@@ -1051,7 +1250,7 @@ function installPearlEstimate() {
   async function loadPool() {
     const request = poolRequest = new AbortController();
     try {
-      const data = await api("/api/market/pearl/metrics", {signal:request.signal, timeoutMs:7000, cache:"no-store"});
+      const data = await api("/api/market/pearl/metrics?include_windows=true", {signal:request.signal, timeoutMs:7000, cache:"no-store"});
       if (poolRequest !== request) return;
       pool = data;
     } catch {
@@ -1089,7 +1288,10 @@ function installPearlEstimate() {
       try { saved = JSON.parse(localStorage.getItem(session) || "null"); } catch { /* Use defaults. */ }
       scope = typeof saved?.scope === "string" && /^(owner|agent):[A-Za-z0-9._:-]{1,128}$/.test(saved.scope)
         ? saved.scope : "all";
-      basis.value = ["0","1","8","24"].includes(saved?.window) ? saved.window : "0";
+      // Older clients persisted "0" even when only the owner or mode changed.
+      // Keep explicit historical choices and any new selection of current yield.
+      basis.value = (["1","8","24"].includes(saved?.window) || (saved?.basisVersion === 2 && saved.window === "0"))
+        ? saved.window : "24";
       nextOwners = Date.now() + 60000;
       select(saved?.mode === "pps" ? "pps" : "pplns");
     }
@@ -1112,7 +1314,7 @@ function installPearlEstimate() {
     owner.replaceChildren();
     owner.removeAttribute("title");
     for (const cell of $$("tbody td", root)) cell.textContent = "—";
-    for (const key of ["Rate","Yield","Fee","Reporting","Price","Fx","Updated","Notice"]) $("#pearl" + key).textContent = "";
+    for (const key of ["Rate","Yield","Fee","Reporting","Price","Fx","Updated","Notice","Source","Period","Blocks","Explanation"]) $("#pearl" + key).textContent = "";
   }
   return {tick, stop, setQuote};
 }
@@ -1129,16 +1331,28 @@ function renderSummary() {
   renderOverviewAggregateSummary();
 }
 
+function hostMetricIcon(label) {
+  const mark = {
+    "CPU": "M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3",
+    "内存": "M3 6h18v11H3zM7 10v3m5-3v3m5-3v3M6 17v2m4-2v2m4-2v2m4-2v2",
+    "交换空间": "M4 8h16l-4-4m4 12H4l4 4",
+    "数据盘": "M3 13 6 4h12l3 9v7H3zM3 13h18M7 16.5h.5m3 0h.5",
+    "实时接收": "M12 3v12l-5-5m5 5 5-5M4 15v5h16v-5",
+    "实时发送": "M12 15V3l-5 5m5-5 5 5M4 15v5h16v-5",
+  }[label];
+  return mark ? `<svg aria-hidden="true" viewBox="0 0 24 24"><path d="${mark}"/></svg>` : "";
+}
+
 function controllerUsageCard(label, value, detail) {
   const numeric = Number(value);
   const valid = value != null && Number.isFinite(numeric) && numeric >= 0;
-  return `<article class="controller-metric-card"><span>${escapeHtml(label)}</span><strong>${valid ? escapeHtml(metric(numeric)) : "—"}</strong><div class="controller-usage-line"><i style="width:${valid ? clampPercent(numeric) : 0}%"></i></div><small>${escapeHtml(detail)}</small></article>`;
+  return `<article class="controller-metric-card"><span>${hostMetricIcon(label)}${escapeHtml(label)}</span><strong>${valid ? escapeHtml(metric(numeric)) : "—"}</strong><div class="controller-usage-line"><i style="width:${valid ? clampPercent(numeric) : 0}%"></i></div><small>${escapeHtml(detail)}</small></article>`;
 }
 
 function controllerNetworkCard(label, value, direction) {
   const numeric = Number(value);
   const valid = value != null && Number.isFinite(numeric) && numeric >= 0;
-  return `<article class="controller-metric-card network"><span>${escapeHtml(label)}</span><strong>${valid ? `${escapeHtml(formatBytes(numeric))}/s` : "采样中"}</strong><small>${escapeHtml(direction)}</small></article>`;
+  return `<article class="controller-metric-card network"><span>${hostMetricIcon(label)}${escapeHtml(label)}</span><strong>${valid ? `${escapeHtml(formatBytes(numeric))}/s` : "采样中"}</strong><small>${escapeHtml(direction)}</small></article>`;
 }
 
 function controllerStorageDetail(value, emptyLabel = "暂无数据") {
@@ -1168,7 +1382,7 @@ function renderControllerStatus() {
   const swap = controller.swap || {};
   const disk = controller.disk || {};
   const network = controller.network || {};
-  grid.innerHTML = [
+  const markup = [
     controllerUsageCard("CPU", controller.cpu_percent, "控制端实时占用"),
     controllerUsageCard("内存", memory.percent, controllerStorageDetail(memory)),
     controllerUsageCard("交换空间", swap.percent, controllerStorageDetail(swap)),
@@ -1176,6 +1390,10 @@ function renderControllerStatus() {
     controllerNetworkCard("实时接收", network.receive_bytes_per_second, "DOWNLOAD"),
     controllerNetworkCard("实时发送", network.send_bytes_per_second, "UPLOAD"),
   ].join("");
+  if (grid.renderedMarkup !== markup) {
+    grid.innerHTML = markup;
+    grid.renderedMarkup = markup;
+  }
 }
 
 const HASHRATE_CHART_COLOR_VARIABLES = [
@@ -1282,6 +1500,8 @@ function renderHashrateSeries(container, history) {
     entry.axisMaximum = maximumValue || 1;
     const fillId = `history-fill-${container.id === "hashrateHistoryChart" ? "fleet" : "device"}-${index}`;
     const last = entry.points[entry.points.length - 1];
+    const marker = last.timestamp >= from && last.timestamp <= to
+      ? `<i aria-hidden="true" class="history-latest" style="color:${color};left:${100 * (last.timestamp - from) / (to - from)}%;top:${100 * (1 - last.value / entry.axisMaximum)}%"></i>` : "";
     const lines = hashrateHistorySegments(entry.points, gapMilliseconds).map((segment) => {
       const positions = segment.map((point) => ({
         x: Math.max(0, Math.min(width, ((point.timestamp - from) / (to - from)) * width)),
@@ -1301,7 +1521,7 @@ function renderHashrateSeries(container, history) {
       <div class="hashrate-history-canvas"><svg class="hashrate-history-svg" data-series-index="${index}" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="${escapeHtml(label)} 过去 ${hours} 小时算力，左右方向键查看采样" tabindex="0">
       <defs><linearGradient id="${fillId}" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="0" y2="${height}"><stop stop-color="${color}" stop-opacity=".27"/><stop offset="1" stop-color="${color}" stop-opacity=".01"/></linearGradient></defs>
       <line x1="0" y1="0" x2="${width}" y2="0"/><line x1="0" y1="${height / 2}" x2="${width}" y2="${height / 2}"/><line x1="0" y1="${height}" x2="${width}" y2="${height}"/>${lines}
-      <line class="hashrate-history-hover-line" x1="0" y1="0" x2="0" y2="${height}" visibility="hidden"/><circle class="hashrate-history-hover-point" cx="0" cy="0" r="4" visibility="hidden"/></svg><div class="hashrate-history-tooltip" role="status" hidden></div></div></div>
+      <line class="hashrate-history-hover-line" x1="0" y1="0" x2="0" y2="${height}" visibility="hidden"/><circle class="hashrate-history-hover-point" cx="0" cy="0" r="4" visibility="hidden"/></svg>${marker}<div class="hashrate-history-tooltip" role="status" hidden></div></div></div>
       <div class="hashrate-history-time">${timeline}</div></section>`;
   }).join("");
   container.innerHTML = '<div class="hashrate-series-grid">' + cards + '</div>';
@@ -1318,6 +1538,7 @@ function bindHashrateHistoryHover(container, series, { from, to, width, height, 
     const maximum = entry.axisMaximum;
     let selected = entry.points.length - 1;
     const hide = () => {
+      cancelPointer();
       tooltip.hidden = true;
       line.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden");
     };
@@ -1336,22 +1557,52 @@ function bindHashrateHistoryHover(container, series, { from, to, width, height, 
       tooltip.style.left = Math.max(6, Math.min(bounds.width - tooltipBounds.width - 6, px - tooltipBounds.width / 2)) + "px";
       tooltip.style.top = Math.max(6, Math.min(bounds.height - tooltipBounds.height - 6, py >= tooltipBounds.height + 12 ? py - tooltipBounds.height - 9 : py + 9)) + "px";
     };
-    const pointer = (event) => {
+    // Schedule at most one pointer read per frame, and leave keyboard navigation immediate.
+    let pending = 0, clientX = 0;
+    const cancelPointer = () => {
+      if (pending) cancelAnimationFrame(pending);
+      pending = 0;
+    };
+    const pick = () => {
+      pending = 0;
+      if (!svg.isConnected) return;
       const bounds = svg.getBoundingClientRect();
       if (!bounds.width) return;
-      const target = from + Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)) * (to - from);
-      selected = entry.points.reduce((best, point, candidate) => Math.abs(point.timestamp - target) < Math.abs(entry.points[best].timestamp - target) ? candidate : best, 0);
+      const target = from + Math.max(0, Math.min(1, (clientX - bounds.left) / bounds.width)) * (to - from);
+      let lo = 0, hi = entry.points.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (entry.points[mid].timestamp < target) lo = mid + 1;
+        else hi = mid;
+      }
+      const closest = lo && target - entry.points[lo-1].timestamp <= entry.points[lo].timestamp - target ? lo - 1 : lo;
+      if (selected === closest && !tooltip.hidden) return;
+      selected = closest;
       show(entry.points[selected]);
+    };
+    const pointer = (event) => {
+      clientX = event.clientX;
+      if (!pending) pending = requestAnimationFrame(pick);
     };
     svg.addEventListener("pointerenter", pointer);
     svg.addEventListener("pointermove", pointer);
-    svg.addEventListener("pointerdown", (event) => { svg.focus({ preventScroll: true }); pointer(event); });
+    svg.addEventListener("pointerdown", (event) => {
+      pointer(event);
+      svg.focus({preventScroll:true});
+    });
+    svg.addEventListener("pointercancel", hide);
     svg.addEventListener("pointerleave", (event) => { if (event.pointerType !== "touch") hide(); });
-    svg.addEventListener("focus", () => show(entry.points[selected]));
+    svg.addEventListener("focus", () => { if (!pending) show(entry.points[selected]); });
     svg.addEventListener("blur", hide);
     svg.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") { hide(); return; }
+      if (event.key === "Escape" && !tooltip.hidden) {
+        event.preventDefault();
+        hide();
+        return;
+      }
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      cancelPointer();
+
       event.preventDefault();
       selected = event.key === "Home" ? 0 : event.key === "End" ? entry.points.length - 1
         : Math.max(0, Math.min(entry.points.length - 1, selected + (event.key === "ArrowLeft" ? -1 : 1)));
@@ -2385,6 +2636,9 @@ function deviceRuntimePreparationReason(agent) {
 }
 
 function pendingMiningControlReason(agent) {
+  if (state.miningRequests?.has(agent?.id) || state.miningBatchRequest?.ids?.has(agent?.id)) {
+    return "正在提交矿工控制请求，请等待完成";
+  }
   return (Array.isArray(state.commands) ? state.commands : []).some((command) => command.agent_id === agent?.id
     && ["stop_mining", "restart_mining"].includes(command.action) && ["queued", "dispatched", "running"].includes(command.status))
     ? "已有停止或启动挖矿任务，请等待完成" : "";
@@ -2410,6 +2664,7 @@ function miningProcessIsConfirmed(status, agent) {
 
 function miningStatisticsLabel(status, agent) {
   const display = miningDisplayState(status, agent);
+  if (agent?.status === "online" && ["stopped", "inactive"].includes(display)) return "未挖矿";
   if (["running", "active", "degraded"].includes(display)) return "已收到新鲜统计";
   if (display === "running_zero_hashrate") return "已收到新鲜统计（上报算力为 0）";
   if (display === "running_partial_hashrate") return "部分矿工算力待确认";
@@ -2421,10 +2676,19 @@ function miningStatisticsLabel(status, agent) {
 
 function miningStatusErrorMessages(status) {
   if (!status || typeof status !== "object") return [];
+  const reboot = "host rebooted; managed miner was not restarted";
+  const stoppedAfterBoot = status.state === "stopped" && status.process_verified === true
+    && [reboot, `primary: ${reboot}; secondary: ${reboot}`, `secondary: ${reboot}; primary: ${reboot}`].includes(status.process_error);
   if (!miningStatusUsesHiveos(status)) return [
     status.error,
-    status.process_error,
-  ].filter(Boolean).map(String);
+    stoppedAfterBoot ? null : status.process_error,
+  ].filter(Boolean).map(value => String(value)
+    .replaceAll("managed miner has no live process record", "运行记录与当前进程不一致")
+    .replaceAll("managed miner identity is ambiguous", "发现同名进程，无法确认归属，已阻止重复启动")
+    .replaceAll("managed miner PID creation time does not match", "进程创建时间与记录不符，无法确认归属")
+    .replaceAll("managed miner process command line does not match", "进程启动参数与记录不符，无法确认归属")
+    .replaceAll("previous managed miner API is still listening", "原矿工端口仍在监听，已阻止重复启动")
+    .replaceAll("managed miner absence could not be verified", "暂时无法确认矿工已停止"));
   const messages = [];
   if (status.process_error) messages.push("矿工进程检查未通过，请采集诊断信息");
   if (status.error && !status.stats_error) messages.push("矿工状态需要检查，请采集诊断信息");
@@ -2631,22 +2895,60 @@ function flightTargetEligibility(agent, sheet) {
   }
   if (sheet.miner_type === "imported") {
     const adapter = importedByProfile(sheet.miner_profile);
-    const reason = importedFlightIssue(sheet) || importedDeviceIssue(agent, adapter, sheet.extra_config);
-    return {eligible: !reason, reason, warning: reason ? "" : `适配脚本 · ${adapter.name} ${adapter.release} · ${adapter.algorithm} · 原生运行`};
+    const reason = importedDeviceIssue(agent, adapter, sheet.extra_config, sheet.secondary);
+    const mode = sheet.secondary ? (sheet.secondary_mode === "independent" ? "独立双挖" : "同进程双挖") : "原生运行";
+    return {eligible: !reason, reason, warning: reason ? "" : `适配脚本 · ${adapter.name} ${adapter.release} · ${adapter.algorithm} · ${mode}`};
   }
   return { eligible: true, reason: "", warning: "" };
 }
 
+// Bind each visible option to the controller's snapshot. A heartbeat can
+// change device counts without changing the configuration being confirmed.
+function syncFlightChoices(batch, reset = false) {
+  const select = $(batch ? "#flightBatchApplySheet" : "#deploySelect");
+  const id = reset ? "" : select.value;
+  const revisions = new Map();
+  const markup = '<option value="">请选择飞行表</option>' + state.flightSheets.map(sheet => {
+    const revision = sheet.dispatch_revision;
+    const issue = batch ? flightSheetVersionIssue(sheet) : flightTargetEligibility(state.selectedAgent, sheet).reason;
+    const reason = issue || (!/^[0-9a-f]{64}$/.test(revision || "") ? "缺少配置版本，请刷新" : "");
+    if (!reason) revisions.set(sheet.id, revision);
+    const label = [sheet.name, sheet.coin + (sheet.secondary?.coin ? " + " + sheet.secondary.coin : ""), reason].filter(Boolean);
+    return `<option value="${escapeHtml(sheet.id)}"${reason ? " disabled" : ""}>${escapeHtml(label.join(" · "))}</option>`;
+  }).join("");
+  const previous = select.flightChoices;
+  const stale = id && (!revisions.has(id) || previous?.revisions.get(id) !== revisions.get(id));
+  if (reset || stale || previous?.markup !== markup) {
+    select.innerHTML = markup;
+    select.value = stale ? "" : id;
+  }
+  select.flightChoices = {markup, revisions};
+  if (stale) {
+    if (batch) {
+      clearFlightBatchResults();
+      $("#flightBatchApplyAgents").innerHTML = '<div class="batch-choice-empty">重新选择飞行表后，请再次勾选设备。</div>';
+    }
+    $(batch ? "#flightBatchApplyError" : "#deployError").textContent = "原飞行表已变更或不可用，请重新选择并确认。";
+  }
+  return revisions.get(select.value) || "";
+}
+
 function syncDeploySelection() {
   const agent = state.agents.find((item) => item.id === state.selectedAgent?.id) || state.selectedAgent;
+  const pending = state.flightRequests.has(state.deployAgentId);
+  const revision = syncFlightChoices(false);
   const sheet = state.flightSheets.find((item) => item.id === $("#deploySelect").value);
   const eligibility = state.deployAgentId !== agent?.id
-    ? { eligible: false, reason: "目标设备已变化，请重新打开下发窗口", warning: "" }
+    ? {eligible: false, reason: "目标设备已变化，请重新打开下发窗口", warning: ""}
     : flightTargetEligibility(agent, sheet);
-  $("#submitDeployButton").disabled = !eligibility.eligible;
-  $("#deployWarning").classList.toggle("hidden", !(eligibility.reason || eligibility.warning));
-  $("#deployWarningText").textContent = eligibility.reason || eligibility.warning;
-  return eligibility;
+  $("#deploySelect").disabled = pending;
+  $("#submitDeployButton").disabled = pending || !revision || !eligibility.eligible;
+  $("#submitDeployButton").textContent = pending ? "提交中…" : "确认下发";
+  const message = pending ? "此设备正在提交飞行表，关闭窗口不会取消已提交的请求。"
+    : eligibility.reason || eligibility.warning;
+  $("#deployWarning").classList.toggle("hidden", !message);
+  $("#deployWarningText").textContent = message;
+  return { ...eligibility, revision, eligible: eligibility.eligible && !!revision && !pending };
 }
 
 function miningControlPresentation(agent, status, miningState) {
@@ -2671,7 +2973,8 @@ function miningControlPresentation(agent, status, miningState) {
     stopped: ["未挖矿", "disabled", false, "挖矿已经停止"],
     inactive: ["未挖矿", "disabled", false, "挖矿已经停止"],
     not_configured: ["未配置", "disabled", false, "设备尚未应用飞行表"],
-    stale: ["未挖矿 · 状态残留", "warning", false, "未检测到矿工进程，仅存在旧的运行状态"],
+    stale: ["未挖矿 · 状态残留", "warning", false, "无法确认旧运行记录对应的进程"],
+    process_conflict: ["矿工进程异常", "danger", false, "请先核实进程归属，避免误停或重复启动"],
     failed: ["未挖矿 · 运行失败", "warning", false, "矿工启动失败，当前没有可停止的矿工进程"],
     error: ["未挖矿 · 状态异常", "warning", false, "矿工状态异常，当前没有已确认的矿工进程"],
     unknown: ["状态未知", "disabled", false, "尚未确认矿工进程状态"],
@@ -2692,7 +2995,7 @@ function miningControlPresentation(agent, status, miningState) {
 function scriptRestartIssue(agent, status) {
   const id = status?.flight_sheet_id;
   const sheet = id && state.flightSheets?.find(row => row.id === id);
-  const route = status?.runtime_adapter;
+  const route = status?.runtime_adapters?.primary || status?.runtime_adapter;
   if (sheet?.miner_type !== "imported" && status?.miner_type !== "imported" && route?.source !== "imported") return "";
   if (sheet?.script_retired) return "旧适配已停用，仍可安全停止当前进程";
   if (!sheet || sheet.miner_type !== "imported") return "无法确认原适配脚本，请重新核对飞行表";
@@ -2702,7 +3005,14 @@ function scriptRestartIssue(agent, status) {
   if (route && (route.source !== "imported" || route.adapter_id !== adapter.id || route.script_version !== adapter.script_version)) {
     return "当前脚本与运行记录不一致，请核对并重新应用飞行表";
   }
-  return importedDeviceIssue(agent, adapter, sheet.extra_config);
+  const second = status?.runtime_adapters?.secondary;
+  if (second && (sheet.secondary?.miner_type === "imported" || second.source === "imported")) {
+    const peer = importedByProfile(sheet.secondary?.miner_profile);
+    if (!peer || second.source !== "imported" || second.adapter_id !== peer.id || second.script_version !== peer.script_version) {
+      return "第二矿工运行记录与脚本不一致，请重新应用飞行表";
+    }
+  }
+  return importedDeviceIssue(agent, adapter, sheet.extra_config, sheet.secondary);
 }
 
 function miningControlButtons(agent) {
@@ -2719,16 +3029,15 @@ function miningControlButtons(agent) {
     ? `<span class="fleet-state-long">${escapeHtml(presentation.label)}</span><span class="fleet-state-short">挖矿中</span>` : escapeHtml(presentation.label);
   const stateMarkup = `<span class="status-pill mining-list-state ${presentation.className}" title="${escapeHtml(stateTitle)}">${cardLabel}</span>`;
   if (!canOperate) return stateMarkup;
-  const hasPendingControl = state.commands.some((command) => command.agent_id === agent.id
-    && ["stop_mining", "restart_mining"].includes(command.action)
-    && ["queued", "dispatched", "running"].includes(command.status));
+  const hasPendingControl = Boolean(pendingMiningControlReason(agent));
   let unavailable = "";
   if (agent.status !== "online") unavailable = "设备离线，无法下发矿工控制任务";
   else if (!agentSupportsMiningControl(agent.agent_version)) unavailable = "需要 RigPilot Agent 0.5.2 或更高版本";
   else if (!configured) unavailable = "设备尚未应用飞行表";
   else if (hasPendingControl) unavailable = "已有停止或重启挖矿任务正在执行";
   const stopUnavailable = unavailable || (!presentation.stopActive ? presentation.stopReason : "");
-  const restartUnavailable = unavailable || (miningStatusUsesHiveos(miningStatus) ? "HiveOS 已停止支持，不能重启该矿工" : scriptRestartIssue(agent, miningStatus));
+  const restartUnavailable = unavailable || (miningState === "process_conflict" && presentation.stopReason)
+    || (miningStatusUsesHiveos(miningStatus) ? "HiveOS 已停止支持，不能重启该矿工" : scriptRestartIssue(agent, miningStatus));
   const button = (action, label, disabledReason, className = "") => `<button class="text-button mining-control-button ${className}" type="button" data-mining-action="${action}" data-agent-id="${escapeHtml(agent.id)}" data-agent-name="${escapeHtml(agent.name)}"${disabledReason ? ` disabled title="${escapeHtml(disabledReason)}"` : ""}>${label}</button>`;
   return stateMarkup
     + button("stop_mining", "停止挖矿", stopUnavailable, "danger-text")
@@ -3080,7 +3389,8 @@ function agentUpdateProgress(agent) {
     }
   }
   if (pending?.status === "request_failed") {
-    if (age < 90_000) return pending;
+    const activeJob = latest && ["queued", "dispatched", "activating"].includes(latest.status);
+    if (!activeJob && age < 90_000) return pending;
     delete state.agentUpdateRequests[agent.id];
     pending = null;
   }
@@ -3279,13 +3589,13 @@ function gpuMiningHashrateSnapshot(agent, gpu) {
     const gpuHashrates = Array.isArray(detail.gpu_hashrates) ? detail.gpu_hashrates : [];
     for (const reading of gpuHashrates) {
       if (!reading || typeof reading !== "object") continue;
-      if (!miningHashrateDetailIsFresh(status, reading, agent)) continue;
       const readingIndex = typeof reading.index === "string" && /^\d+$/.test(reading.index)
         ? Number(reading.index)
         : reading.index;
+      if (readingIndex !== index || !miningHashrateDetailIsFresh(status, reading, agent)) continue;
       if (!hasHashrateAmount(reading.hashrate)) continue;
       const hashrate = Number(reading.hashrate);
-      if (readingIndex !== index || !Number.isFinite(hashrate) || hashrate < 0) continue;
+      if (!Number.isFinite(hashrate) || hashrate < 0) continue;
       const observedAt = Date.parse(
         readingTimestamp(reading)
         || readingTimestamp(detail)
@@ -3536,8 +3846,9 @@ function configurationRefreshBadge(agent, detailed = false) {
     expired: ["配置更新失败", "failed"],
   }[status];
   if (!display) return "";
-  const pendingHint = agent.status === "offline"
-    ? "设备上线并开始挖矿后自动下发最新配置"
+  const pendingHint = String(refresh.trigger_id || "").startsWith("desired:")
+    ? "等待设备确认后下发已选择的飞行表"
+    : agent.status === "offline" ? "设备上线并开始挖矿后自动下发最新配置"
     : "等待设备进入挖矿状态后下发最新配置";
   const hint = status === "pending"
     ? pendingHint
@@ -3727,7 +4038,7 @@ function renderOverviewAggregateSummary() {
   const { groups, missingOnline } = overviewHashrateGroups();
   const breakdown = $("#summaryHashrateGroups");
   if (groups.length) {
-    breakdown.innerHTML = groups.map((group) => {
+    const rendered = groups.map((group) => {
       const algorithms = [...group.algorithms].sort().join(" / ");
       const detail = [
         group.coin,
@@ -3738,7 +4049,12 @@ function renderOverviewAggregateSummary() {
       ].filter(Boolean).join(" · ");
       return `<span role="listitem" title="${escapeHtml(detail)}"><b>${escapeHtml(group.coin)}</b><strong>${escapeHtml(formatHashrateAmount(group.hps, "H/s"))}</strong></span>`;
     }).join("");
+    if (rendered !== breakdown.renderedMarkup) {
+      breakdown.innerHTML = rendered;
+      breakdown.renderedMarkup = rendered;
+    }
   } else {
+    breakdown.renderedMarkup = null;
     const reason = state.agents.some(overviewFreshOnlineAgent)
       ? "在线设备尚无可用的新鲜币种算力" : "暂无在线设备或新鲜算力统计";
     breakdown.innerHTML = `<span class="summary-hashrate-empty" role="listitem" title="${escapeHtml(reason)}">—</span>`;
@@ -3747,10 +4063,109 @@ function renderOverviewAggregateSummary() {
   const known = telemetry.reduce((total, item) => total + item.powerCount, 0);
   const total = telemetry.reduce((sum, item) => sum + item.total, 0);
   const watts = telemetry.reduce((sum, item) => sum + item.powerW, 0);
-  $("#summaryGpuPower").textContent = known ? overviewFormatPower(watts) : "—";
+  const power = known ? overviewFormatPower(watts) : "—";
+  if ($("#summaryGpuPower").textContent !== power) $("#summaryGpuPower").textContent = power;
   $("#summaryGpuPowerNote").textContent = known
     ? `${known} 张在线 GPU 已上报${total > known ? `，${total - known} 张缺失` : ""}；不含 CPU/主机`
     : "暂无在线 GPU 功耗上报；不含 CPU/主机";
+}
+
+// Keep the row and unchanged cells in the document. A heartbeat often changes
+// only the timestamp and measurements. Never rebind buttons in retained cells.
+const renderedFleetRows = new WeakMap();
+
+// Telemetry is display-only. Reuse the actual text nodes, bars and tiles, so
+// a single temperature tick doesn't replace every GPU or the card menu.
+function patchFleetReading(current, fresh) {
+  if (current.isEqualNode(fresh)) return;
+  if (current.nodeName !== fresh.nodeName || current.childNodes.length !== fresh.childNodes.length) {
+    current.replaceWith(fresh);
+    return;
+  }
+  if (current.nodeType !== Node.ELEMENT_NODE) {
+    current.data = fresh.data;
+    return;
+  }
+  for (const key of current.getAttributeNames()) {
+    if (!fresh.hasAttribute(key)) current.removeAttribute(key);
+  }
+  for (const attr of fresh.attributes) {
+    if (current.getAttribute(attr.name) !== attr.value) current.setAttribute(attr.name, attr.value);
+  }
+  const updates = Array.from(fresh.childNodes);
+  updates.forEach((child, index) => patchFleetReading(current.childNodes[index], child));
+}
+
+function reconcileFleetRows(body, agents, html) {
+  const previous = new Map(Array.from(body.rows, row => [row.dataset.agentId, row]));
+  const scratch = document.createElement("tbody");
+  const active = document.activeElement;
+  let restore = null;
+  for (let i = 0; i < agents.length; i++) {
+    const id = String(agents[i].id);
+    let row = previous.get(id);
+    previous.delete(id);
+    if (!row || renderedFleetRows.get(row) !== html[i]) {
+      scratch.innerHTML = html[i];
+      const next = scratch.rows[0];
+      if (!row) {
+        row = next;
+        bindAgentRows([row]);
+        bindFleetActions(row);
+      } else {
+        const focusedCell = active?.closest("td");
+        const cells = Array.from(next.cells);
+        for (const [index, cell] of cells.entries()) {
+          const old = row.cells[index];
+          if (old.isEqualNode(cell)) continue;
+          if (old.matches(".fleet-col-cpu, .fleet-col-memory, .fleet-col-hashrate, .fleet-col-gpu")
+              && old.childNodes.length === cell.childNodes.length) {
+            patchFleetReading(old, cell);
+            continue;
+          }
+          if (old === focusedCell) {
+            const buttons = $$("button", cell);
+            const preserved = buttons.find(button => button.isEqualNode(active));
+            restore = preserved || row;
+          }
+          old.replaceWith(cell);
+          bindFleetActions(cell);
+        }
+        const name = "打开设备 " + (row.querySelector("strong")?.textContent || "详情");
+        if (row.getAttribute("aria-label") !== name) row.setAttribute("aria-label", name);
+      }
+      renderedFleetRows.set(row, html[i]);
+    }
+    if (body.rows[i] !== row) {
+      if (!restore && row.contains(active)) restore = active;
+      body.insertBefore(row, body.rows[i] || null);
+    }
+  }
+  for (const row of previous.values()) row.remove();
+  if (restore?.isConnected && !restore.disabled && document.activeElement !== restore) {
+    restore.focus({preventScroll:true});
+  }
+}
+
+function bindFleetActions(root) {
+  $$('[data-delete-agent]', root).forEach((button) => button.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    deleteOfflineAgent(button.dataset.deleteAgent, button.dataset.agentName);
+  }));
+  $$('[data-mining-action]', root).forEach((button) => button.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    controlMining(button.dataset.miningAction, button.dataset.agentId, button.dataset.agentName, button);
+  }));
+
+  $$('[data-agent-update-release]', root).forEach((button) => button.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openAgentUpdateDialog(button.dataset.agentUpdateRelease, button.dataset.agentUpdateAgent);
+  }));
+  bindConfigurationRefreshDismiss(root);
+  bindAgentUpdateDismiss(root);
 }
 
 function renderDevices() {
@@ -3765,28 +4180,31 @@ function renderDevices() {
     button.classList.toggle("active", selected);
     button.setAttribute("aria-pressed", String(selected));
   });
-  $("#deviceTableBody").innerHTML = agents.map(deviceTableRow).join("");
-  $("#deviceEmpty").classList.toggle("hidden", agents.length > 0);
-  setTableVisible($("#deviceTableBody").closest("table"), agents.length > 0);
-  bindAgentRows($$('tr[data-agent-id]', $("#deviceTableBody")));
-  $$('[data-delete-agent]', $("#deviceTableBody")).forEach((button) => button.addEventListener("click", (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    deleteOfflineAgent(button.dataset.deleteAgent, button.dataset.agentName);
-  }));
-  $$('[data-mining-action]', $("#deviceTableBody")).forEach((button) => button.addEventListener("click", (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    controlMining(button.dataset.miningAction, button.dataset.agentId, button.dataset.agentName, button);
-  }));
-
-  $$('[data-agent-update-release]', $("#deviceTableBody")).forEach((button) => button.addEventListener("click", (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    openAgentUpdateDialog(button.dataset.agentUpdateRelease, button.dataset.agentUpdateAgent);
-  }));
-  bindConfigurationRefreshDismiss($("#deviceTableBody"));
-  bindAgentUpdateDismiss($("#deviceTableBody"));
+  const body = $("#deviceTableBody");
+  const html = agents.map(deviceTableRow);
+  if (body.rows?.length && agents.length) {
+    reconcileFleetRows(body, agents, html);
+  } else {
+    body.innerHTML = html.join("");
+    const rows = $$("tr[data-agent-id]", body);
+    if (rows.length) {
+      rows.forEach((row, index) => renderedFleetRows.set(row, html[index]));
+      bindAgentRows(rows);
+      bindFleetActions(body);
+    }
+  }
+  const empty = $("#deviceEmpty");
+  empty.classList.toggle("hidden", agents.length > 0);
+  if (!agents.length) {
+    const filtered = Boolean(state.agents.length);
+    const description = filtered ? "尝试其他名称、地址或挖矿状态。"
+      : state.user?.role === "admin" ? "从「接入设备」开始，完成注册后会在这里显示。" : "设备完成注册后会出现在这里。";
+    const title = filtered ? "没有匹配的设备" : "还没有设备";
+    if ($("h3", empty).textContent !== title) $("h3", empty).textContent = title;
+    if ($("p", empty).textContent !== description) $("p", empty).textContent = description;
+    $("#resetFleetFilters").classList.toggle("hidden", !filtered);
+  }
+  setTableVisible(body.closest("table"), agents.length > 0);
   syncConfigurationRefreshClearButton();
 }
 
@@ -3823,8 +4241,9 @@ async function clearAgentUpdateHistory() {
   const button = $("#clearAgentUpdateHistoryButton");
   button.disabled = true;
   try {
-    await api("/api/agent-updates/history", { method: "DELETE" });
-    toast("被控端更新历史已清理");
+    const result = await api("/api/agent-updates/history", { method: "DELETE" });
+    const count = result?.update_jobs_deleted;
+    toast(Number.isSafeInteger(count) ? (count ? `已清理 ${count} 条被控端更新记录` : "没有可清理的更新记录") : "被控端更新历史已清理");
     await refreshAll(true);
   } catch (error) {
     toast(error.message, "error");
@@ -4020,10 +4439,11 @@ function renderUsers() {
   const visibleUsers = state.users.filter((user) => user?.is_active !== false);
   container.innerHTML = visibleUsers.map((user) => {
     const isCurrent = user.username === state.user.username;
-    return `<div class="user-row">
+    const role = ["admin", "operator", "viewer"].includes(user.role) ? user.role : "";
+    return `<div class="user-row" data-role="${role}">
       <span class="avatar">${escapeHtml(user.username.slice(0, 1).toUpperCase())}</span>
-      <div><strong>${escapeHtml(user.username)}${isCurrent ? "（当前账号）" : ""}</strong><small>可登录 · ${formatTime(user.created_at, false)}</small></div>
-      <div class="user-row-actions"><span class="command-status">${roleLabel(user.role)}</span>${!isCurrent ? `<button class="text-button danger-text" type="button" data-delete-user="${escapeHtml(user.id)}" data-user-name="${escapeHtml(user.username)}">删除</button>` : ""}</div>
+      <div><strong>${escapeHtml(user.username)}${isCurrent ? '<span class="current-account">当前账号</span>' : ""}</strong><small>可登录 · ${formatTime(user.created_at, false)}</small></div>
+      <div class="user-row-actions"><span class="command-status">${escapeHtml(roleLabel(user.role))}</span>${!isCurrent ? `<button class="text-button danger-text" type="button" data-delete-user="${escapeHtml(user.id)}" data-user-name="${escapeHtml(user.username)}">删除</button>` : ""}</div>
     </div>`;
   }).join("");
   $$('[data-delete-user]', container).forEach((button) => button.addEventListener("click", () => deleteUser(button.dataset.deleteUser, button.dataset.userName)));
@@ -4070,18 +4490,27 @@ async function controlMining(action, agentId, agentName, button) {
     ? `确认停止设备“${displayName}”当前的挖矿进程？\n\n停止矿工后会尝试把设备上的 NVML OC 恢复为硬件默认值；控制端保存的 OC 配置不会删除。恢复失败时任务会明确标记失败。`
     : `确认重启设备“${displayName}”当前的挖矿进程？\n\n挖矿会短暂中断。`;
   if (!window.confirm(question)) return;
-  button.disabled = true;
+  const ticket = { epoch: state.authEpoch };
+  state.miningRequests.set(agentId, ticket);
+  renderDevices();
+  refreshSelectedAgentDrawer(true);
   try {
     await api(`/api/agents/${encodeURIComponent(agentId)}/commands`, {
       method: "POST",
       body: { action, payload: {} },
     });
-    toast(`${actionNames[action]}任务已进入队列`);
+    if (ticket.epoch !== state.authEpoch) return;
+    toast(`${displayName} · ${actionNames[action]}任务已进入队列`);
     await refreshAll(true);
   } catch (error) {
-    toast(error.message, "error");
+    if (ticket.epoch === state.authEpoch) toast(`${displayName} · ${error.message}`, "error");
   } finally {
-    if (button.isConnected) button.disabled = false;
+    if (state.miningRequests.get(agentId) === ticket) {
+      state.miningRequests.delete(agentId);
+      renderDevices();
+      refreshSelectedAgentDrawer(true);
+      if ($("#miningControlBatchDialog").open) syncMiningControlBatchSelection();
+    }
   }
 }
 
@@ -4123,7 +4552,7 @@ function renderPools() {
 
 function openPoolDialog(pool = null) {
   if (!["operator", "admin"].includes(state.user?.role)) return;
-  resetResourceEditor($("#savePoolButton"));
+  resetResourceEditor($("#savePoolButton"), pool);
   $("#poolForm").reset();
   $("#poolError").textContent = "";
   state.editingPoolId = pool?.id || null;
@@ -4149,6 +4578,7 @@ async function savePool() {
     const editing = state.editingPoolId;
     await api(editing ? `/api/pools/${encodeURIComponent(editing)}` : "/api/pools", {
       method: editing ? "PUT" : "POST",
+      headers: editorHeaders(button, editing, state.pools),
       body: { name: $("#poolName").value.trim(), coin: $("#poolCoin").value.trim(),
         pool_url: $("#poolUrl").value.trim(), pool_password: $("#poolPassword").value,
         note: $("#poolNote").value.trim() },
@@ -4286,7 +4716,8 @@ function renderScriptLibrary() {
   const cards = stale ? "" : scripts.map(script => {
     const records = versions.filter(v => v.script_key === script.key);
     const profiles = new Set(records.map(v => v.miner_profile));
-    const used = (state.flightSheets || []).filter(s => !s.script_retired && s.miner_type === "imported" && profiles.has(s.miner_profile));
+    const used = (state.flightSheets || []).filter(sheet => [sheet, sheet.secondary].some(s =>
+      s?.miner_type === "imported" && !s.script_retired && profiles.has(s.miner_profile)));
     const github = new Set(records.filter(row=>row.origin==="github").map(row=>row.release));
     const releases = [...new Set(script.bindings.filter(b=>b.origin!=="github").map(b=>b.release))]
       .sort((a,b) => b.localeCompare(a,"en",{numeric:true}));
@@ -4604,8 +5035,7 @@ function renderAgentReleases() {
   const releases = state.agentReleases.filter((release) => platformFilter === "all" || release.platform === platformFilter);
   const count = $("#releaseCount");
   if (count) count.textContent = String(releases.length);
-  rememberDisclosures(body);
-  body.innerHTML = releases.map((release) => {
+  const markup = releases.map((release) => {
     const hasHistory = state.agentUpdates.some((update) => update.release_id === release.id);
     const platform = release.platform === "linux" ? "ubuntu" : release.platform === "windows" ? "windows" : "";
     const archive = release.platform === "linux" ? "TAR.GZ" : release.platform === "windows" ? "ZIP" : "";
@@ -4624,11 +5054,15 @@ function renderAgentReleases() {
       <td class="release-owner"><span>${escapeHtml(release.created_by || "—")}</span><time>${escapeHtml(formatTime(release.created_at, false))}</time></td>
       <td class="release-actions"><div class="table-row-actions">
         <button class="text-button update-release-button" type="button" data-deploy-agent-release="${id}" ${release.deployable ? "" : 'disabled title="旧包没有更新清单，只能下载"'}><svg class="editor-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 21 3l-7 18-3-8-8-3Zm8 3L21 3"/></svg>${release.deployable ? "指定设备下发" : "不可下发"}</button>
-        <button class="text-button" type="button" data-download-agent-release="${id}">下载</button>
+        <button class="text-button" type="button" data-download-agent-release="${id}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>下载</button>
         ${isAdmin ? `<button class="text-button danger-text" type="button" data-delete-agent-release="${id}" data-agent-release-version="${escapeHtml(release.version)}" ${hasHistory ? 'disabled title="已有更新历史，不能删除"' : ""}>删除</button>` : ""}
       </div></td>
     </tr>`;
   }).join("");
+  if (body.renderedMarkup === markup) return;
+  rememberDisclosures(body);
+  body.innerHTML = markup;
+  body.renderedMarkup = markup;
   restoreDisclosures(body);
   $("#agentReleaseEmpty").classList.toggle("hidden", releases.length > 0);
   setTableVisible(body.closest("table"), releases.length > 0);
@@ -4661,7 +5095,7 @@ function renderAgentUpdates() {
   });
   const count = $("#updateCount");
   if (count) count.textContent = String(updates.length);
-  body.innerHTML = updates.map((update) => {
+  const markup = updates.map((update) => {
     const canCancel = update.status === "queued";
     const stalled = update.status === "activating" && Boolean(update.stalled_at);
     const statusClass = update.status === "activating" ? (stalled ? "failed" : "running") : update.status;
@@ -4684,6 +5118,9 @@ function renderAgentUpdates() {
       <td>${canCancel ? `<button class="text-button danger-text" type="button" data-cancel-agent-update="${escapeHtml(update.command_id)}">取消</button>` : ""}${retry ? `<button class="text-button" type="button" data-agent-update-release="${escapeHtml(retry.release.id)}" data-agent-update-agent="${escapeHtml(retry.agent.id)}" title="重新下发更新（目标 Agent ${escapeHtml(retry.release.version)}）">重试更新</button>` : ""}</td>
     </tr>`;
   }).join("");
+  if (updates.length && body.renderedMarkup === markup) return;
+  body.innerHTML = markup;
+  body.renderedMarkup = markup;
   $("#agentUpdateEmpty").classList.toggle("hidden", updates.length > 0);
   if (!updates.length) {
     const filtered = state.agentUpdates.length > 0;
@@ -4703,6 +5140,8 @@ function openAgentUpdateDialog(releaseId, preselectedAgentId = "") {
   if (!release) return;
   const form = $("#agentUpdateForm");
   form.reset();
+  form.updateView = {};
+  setSingleUpdatePending(false);
   form.dataset.releaseId = release.id;
   $("#agentUpdateError").textContent = "";
   $("#agentUpdateEligibilityDetail").classList.remove("is-error");
@@ -4726,6 +5165,14 @@ function openAgentUpdateDialog(releaseId, preselectedAgentId = "") {
   $("#agentUpdateForm").scrollTop = 0;
 }
 
+function setSingleUpdatePending(pending) {
+  $("#agentUpdateAgent").disabled = pending;
+  $("#agentUpdateConfirm").disabled = pending;
+  const button = $("#deployAgentReleaseButton");
+  button.disabled = pending;
+  button.textContent = pending ? "正在提交更新请求…" : "确认下发到此设备";
+}
+
 function syncAgentUpdateSelection() {
   $("#agentUpdateConfirm").checked = false;
   const release = state.agentReleases.find((item) => item.id === $("#agentUpdateForm").dataset.releaseId);
@@ -4744,6 +5191,9 @@ function syncAgentUpdateSelection() {
 async function deployAgentRelease() {
   if (state.user?.role !== "admin") return;
   const form = $("#agentUpdateForm");
+  const dialog = $("#agentUpdateDialog");
+  const view = form.updateView;
+  if (!view || !dialog.open || $("#deployAgentReleaseButton").disabled) return;
   const release = state.agentReleases.find((item) => item.id === form.dataset.releaseId);
   const agent = state.agents.find((item) => item.id === $("#agentUpdateAgent").value);
   const errorElement = $("#agentUpdateError");
@@ -4761,8 +5211,6 @@ async function deployAgentRelease() {
     errorElement.textContent = "请确认只向选中的这一台设备下发。";
     return;
   }
-  const button = $("#deployAgentReleaseButton");
-  const buttonLabel = button.textContent;
   const authEpoch = state.authEpoch;
   const requestId = ++state.agentUpdateRequestSequence;
   const pending = {
@@ -4771,9 +5219,9 @@ async function deployAgentRelease() {
   };
   state.agentUpdateRequests[agent.id] = pending;
   renderDevices();
-  button.disabled = true;
-  button.textContent = "正在提交更新请求…";
-  button.dataset.updateRequestId = String(requestId);
+  setSingleUpdatePending(true);
+  const ownsDialog = () => dialog.open && form.updateView === view && form.dataset.releaseId === release.id
+    && $("#agentUpdateAgent").value === agent.id;
   const stillCurrent = () => state.authEpoch === authEpoch
     && state.user?.role === "admin"
     && state.agentUpdateRequests[agent.id] === pending;
@@ -4791,7 +5239,7 @@ async function deployAgentRelease() {
     pending.serverCreatedAt = String(queued.created_at);
     pending.startedAt = Date.now();
     renderDevices();
-    $("#agentUpdateDialog").close();
+    if (ownsDialog()) dialog.close();
     toast(`已为 ${agent.name}（${agent.id}）排队更新 Agent ${release.version}`);
     await refreshAll(true);
   } catch (error) {
@@ -4800,13 +5248,10 @@ async function deployAgentRelease() {
     pending.error = error.message;
     pending.startedAt = Date.now();
     renderDevices();
-    if ($("#agentUpdateDialog").open) errorElement.textContent = error.message;
+    if (ownsDialog()) errorElement.textContent = error.message;
+    else toast(`${agent.name} 更新请求失败 · ${error.message}`, "error");
   } finally {
-    if (button.dataset.updateRequestId === String(requestId)) {
-      button.disabled = false;
-      button.textContent = buttonLabel;
-      delete button.dataset.updateRequestId;
-    }
+    if (form.updateView === view && authEpoch === state.authEpoch) setSingleUpdatePending(false);
   }
 }
 
@@ -4814,6 +5259,7 @@ function openAgentBatchUpdateDialog() {
   if (state.user?.role !== "admin") return;
   const form = $("#agentBatchUpdateForm");
   form.reset();
+  form.updateView = {};
   $("#agentBatchUpdateError").textContent = "";
   $("#agentBatchUpdateResults").innerHTML = "";
   $("#agentBatchUpdateResults").classList.add("hidden");
@@ -4828,7 +5274,7 @@ function openAgentBatchUpdateDialog() {
     : '<div class="batch-choice-empty">当前没有支持 agent_update.v1 的可下发发布包。</div>';
   $("#agentBatchUpdateEligibilityDetail").textContent = releases.length ? "请先选择发布包。" : "请先上传可远程下发的被控端包。";
   $("#agentBatchUpdateSelectedCount").textContent = "已选择 0 台";
-  $("#deployAgentReleaseBatchButton").disabled = true;
+  syncAgentBatchUpdateSelection();
   $("#agentBatchUpdateDialog").showModal();
   $("#agentBatchUpdateForm").scrollTop = 0;
 }
@@ -4853,7 +5299,12 @@ function renderAgentBatchUpdateAgents() {
       <span><strong>${escapeHtml(agent.name)}</strong><small>${escapeHtml(agent.id)} · 当前 ${escapeHtml(agent.agent_version || "未知")} → ${escapeHtml(release.version)} · ${escapeHtml(eligibility.reason)}</small></span>
     </label>`;
   }).join("") : '<div class="batch-choice-empty">当前没有已接入设备。</div>';
-  $$("[data-agent-batch-update]", container).forEach((input) => input.addEventListener("change", syncAgentBatchUpdateSelection));
+  $$("[data-agent-batch-update]", container).forEach((input) => input.addEventListener("change", () => {
+    $("#agentBatchUpdateResults").replaceChildren();
+    $("#agentBatchUpdateResults").classList.add("hidden");
+    $("#agentBatchUpdateError").textContent = "";
+    syncAgentBatchUpdateSelection();
+  }));
   const eligibleCount = agents.filter((agent) => agentUpdateEligibility(agent, release).eligible).length;
   $("#agentBatchUpdateEligibilityDetail").textContent = eligibleCount
     ? `前端预筛选：${eligibleCount} 台设备当前可选；最终结果以控制端逐台校验为准。`
@@ -4870,7 +5321,15 @@ function selectedAgentBatchUpdateItems() {
 function syncAgentBatchUpdateSelection() {
   const selected = selectedAgentBatchUpdateItems();
   $("#agentBatchUpdateSelectedCount").textContent = `已选择 ${selected.length} 台`;
-  $("#deployAgentReleaseBatchButton").disabled = !$("#agentBatchUpdateRelease").value || selected.length === 0;
+  const busy = Boolean(state.updateBatchRequest);
+  const release = $("#agentBatchUpdateRelease");
+  const button = $("#deployAgentReleaseBatchButton");
+  release.disabled = busy;
+  $("#agentBatchUpdateAgents").inert = busy;
+  button.textContent = busy ? "正在逐台提交…" : "确认批量更新";
+  const pkg = state.agentReleases.find(item => item.id === release.value);
+  button.disabled = busy || !pkg || !selected.length
+    || selected.some(agent => !agentUpdateEligibility(agent, pkg).eligible);
 }
 
 function batchResponseEntries(response, key) {
@@ -4908,7 +5367,9 @@ function renderBatchOperationResults(target, selected, response, idKeys) {
 }
 
 async function deployAgentReleaseBatch() {
-  if (state.user?.role !== "admin") return;
+  const dialog = $("#agentBatchUpdateDialog");
+  const form = $("#agentBatchUpdateForm");
+  if (state.user?.role !== "admin" || state.updateBatchRequest || !form.updateView || !dialog.open) return;
   const release = state.agentReleases.find((item) => item.id === $("#agentBatchUpdateRelease").value);
   const selected = selectedAgentBatchUpdateItems();
   const errorElement = $("#agentBatchUpdateError");
@@ -4921,10 +5382,27 @@ async function deployAgentReleaseBatch() {
     errorElement.textContent = "请明确勾选至少一台设备；系统不会默认全选。";
     return;
   }
+  const checked = $$("[data-agent-batch-update]:checked", $("#agentBatchUpdateAgents"));
+  if (checked.length !== selected.length || new Set(selected.map(item => item.id)).size !== selected.length) {
+    errorElement.textContent = "所选设备已变化，请重新选择发布包和目标设备。";
+    return;
+  }
+  for (const agent of selected) {
+    const eligibility = agentUpdateEligibility(agent, release);
+    if (!eligibility.eligible) {
+      errorElement.textContent = `${agent.name}：${eligibility.reason}。请重新核对选择。`;
+      return;
+    }
+  }
   const names = selected.map((agent) => `${agent.name}（${agent.id}）`).join("\n");
   if (!window.confirm(`确认将 RigPilot Agent ${release.version} 下发到以下 ${selected.length} 台设备？\n\n${names}\n\n这些设备会分别停矿并进入更新流程；未勾选设备不受影响。`)) return;
-  const button = $("#deployAgentReleaseBatchButton");
-  const buttonLabel = button.textContent;
+  const request = { view: form.updateView, ids: selected.map(agent => agent.id) };
+  state.updateBatchRequest = request;
+  const ownsDialog = () => dialog.open && form.updateView === request.view
+    && $("#agentBatchUpdateRelease").value === release.id
+    && selectedAgentBatchUpdateItems().map(a => a.id).join(",") === request.ids.join(",");
+  $("#agentBatchUpdateResults").replaceChildren();
+  $("#agentBatchUpdateResults").classList.add("hidden");
   const authEpoch = state.authEpoch;
   const requestGroup = ++state.agentUpdateRequestSequence;
   const pendingById = new Map(selected.map((agent) => {
@@ -4934,9 +5412,7 @@ async function deployAgentReleaseBatch() {
     return [agent.id, pending];
   }));
   renderDevices();
-  button.disabled = true;
-  button.textContent = "正在逐台提交…";
-  button.dataset.updateRequestId = String(requestGroup);
+  syncAgentBatchUpdateSelection();
   const stillCurrent = () => state.authEpoch === authEpoch && state.user?.role === "admin";
   try {
     const response = await api(`/api/agent-releases/${encodeURIComponent(release.id)}/deploy-batch`, {
@@ -4964,13 +5440,13 @@ async function deployAgentReleaseBatch() {
       pending.startedAt = Date.now();
     }
     renderDevices();
-    renderBatchOperationResults(
+    if (ownsDialog()) renderBatchOperationResults(
       $("#agentBatchUpdateResults"),
       selected.map((agent) => ({ id: agent.id, label: agent.name, detail: agent.id })),
       response,
       ["agent_id", "id"],
     );
-    toast(`批量更新请求已提交，控制端已逐台返回 ${selected.length} 项结果`);
+    toast(`Agent ${release.version} 批量更新已返回，${accepted.length} 台已排队，${rejected.length} 台被拒绝`);
     await refreshAll(true);
   } catch (error) {
     if (!stillCurrent()) return;
@@ -4982,12 +5458,12 @@ async function deployAgentReleaseBatch() {
       pending.startedAt = Date.now();
     }
     renderDevices();
-    errorElement.textContent = error.message;
+    if (ownsDialog()) errorElement.textContent = error.message;
+    else toast(`Agent ${release.version} 批量更新请求失败 · ${error.message}`, "error");
   } finally {
-    if (button.dataset.updateRequestId === String(requestGroup)) {
-      button.disabled = false;
-      button.textContent = buttonLabel;
-      delete button.dataset.updateRequestId;
+    if (state.updateBatchRequest === request) {
+      state.updateBatchRequest = null;
+      if (stillCurrent() && dialog.open) syncAgentBatchUpdateSelection();
     }
   }
 }
@@ -5008,14 +5484,8 @@ function openFlightBatchApplyDialog() {
   const form = $("#flightBatchApplyForm");
   form.reset();
   clearFlightBatchResults();
-  $("#flightBatchApplySheet").innerHTML = '<option value="">请选择飞行表</option>'
-    + state.flightSheets.map((sheet) => {
-      const issue = flightSheetVersionIssue(sheet);
-      const secondary = sheet.secondary?.coin ? ` + ${sheet.secondary.coin}` : "";
-      return `<option value="${escapeHtml(sheet.id)}"${issue ? " disabled" : ""}>`
-        + `${escapeHtml(sheet.name)} · ${escapeHtml(sheet.coin)}${escapeHtml(secondary)}`
-        + `${issue ? " · 当前不可下发" : ""}</option>`;
-    }).join("");
+  syncFlightChoices(true, true);
+  $("#flightBatchApplyEligibilityHint").textContent = "";
   $("#flightBatchApplyAgents").innerHTML = state.flightSheets.length
     ? '<div class="batch-choice-empty">选择飞行表后才会列出设备，且默认一台也不选。</div>'
     : '<div class="batch-choice-empty">当前还没有可用的飞行表。</div>';
@@ -5056,11 +5526,12 @@ function selectedFlightBatchApplyItems() {
 }
 
 function syncFlightBatchApplySelection() {
+  const revision = syncFlightChoices(true);
   const selected = selectedFlightBatchApplyItems();
   $("#flightBatchApplySelectedCount").textContent = `已选择 ${selected.length} 台`;
   const sheet = state.flightSheets.find((item) => item.id === $("#flightBatchApplySheet").value);
   const blocked = selected.map((agent) => ({ agent, eligibility: flightTargetEligibility(agent, sheet) })).find((item) => !item.eligibility.eligible);
-  $("#applyFlightSheetBatchButton").disabled = flightBatchSubmitPending() || !sheet || selected.length === 0 || Boolean(blocked);
+  $("#applyFlightSheetBatchButton").disabled = flightBatchSubmitPending() || !revision || !sheet || selected.length === 0 || Boolean(blocked);
   $("#flightBatchApplyEligibilityHint").textContent = blocked
     ? `${blocked.agent.name}：${blocked.eligibility.reason}；请修改目标选择后再下发。`
     : "";
@@ -5069,6 +5540,8 @@ function syncFlightBatchApplySelection() {
 async function applyFlightSheetBatch() {
   if (!["admin", "operator"].includes(state.user?.role)) return;
   if (flightBatchSubmitPending()) return;
+  const revision = syncFlightChoices(true);
+  if (!revision) { syncFlightBatchApplySelection(); return; }
   const sheet = state.flightSheets.find((item) => item.id === $("#flightBatchApplySheet").value);
   const selected = selectedFlightBatchApplyItems();
   const errorElement = $("#flightBatchApplyError");
@@ -5099,6 +5572,7 @@ async function applyFlightSheetBatch() {
   try {
     const response = await api(`/api/flight-sheets/${encodeURIComponent(sheet.id)}/apply-batch`, {
       method: "POST",
+      headers: {"X-RigPilot-Flight-Revision": revision},
       body: { agent_ids: selected.map((agent) => agent.id) },
     });
     if (current()) {
@@ -5112,7 +5586,10 @@ async function applyFlightSheetBatch() {
     }
     if (request.authEpoch === state.authEpoch) await refreshAll(true);
   } catch (error) {
-    if (current()) errorElement.textContent = error.message;
+    if (current()) {
+      errorElement.textContent = error.message;
+      if (error.status === 409) await refreshAll(true);
+    }
   } finally {
     if (state.flightBatchRequest === request) {
       state.flightBatchRequest = null;
@@ -5126,12 +5603,11 @@ function miningControlBatchEligibility(agent, action) {
   if (!agentSupportsMiningControl(agent.agent_version)) return { eligible: false, reason: "需要 RigPilot Agent 0.5.2 或更高版本" };
   const status = miningStatusForAgent(agent);
   if (status?.configured !== true) return { eligible: false, reason: "设备尚未应用飞行表" };
-  const hasPendingControl = state.commands.some((command) => command.agent_id === agent.id
-    && ["stop_mining", "restart_mining"].includes(command.action)
-    && ["queued", "dispatched", "running"].includes(command.status));
+  const hasPendingControl = Boolean(pendingMiningControlReason(agent));
   if (hasPendingControl) return { eligible: false, reason: "已有停止或重启挖矿任务正在执行" };
-  if (action === "stop_mining") {
-    const presentation = miningControlPresentation(agent, status, miningDisplayState(status, agent));
+  const miningState = miningDisplayState(status, agent);
+  if (action === "stop_mining" || miningState === "process_conflict") {
+    const presentation = miningControlPresentation(agent, status, miningState);
     if (!presentation.stopActive) return { eligible: false, reason: presentation.stopReason || "当前没有可确认运行的矿工进程" };
   } else if (miningStatusUsesHiveos(status)) {
     return { eligible: false, reason: "HiveOS 已停止支持，不能重启该矿工" };
@@ -5164,6 +5640,7 @@ function miningControlBatchConfirmMessage(action, selected, excluded) {
 function openMiningControlBatchDialog(action) {
   if (!["admin", "operator"].includes(state.user?.role)) return;
   if (!["stop_mining", "restart_mining"].includes(action)) return;
+  state.miningBatchView = {};
   state.miningControlBatchAction = action;
   const form = $("#miningControlBatchForm");
   form.reset();
@@ -5195,7 +5672,12 @@ function renderMiningControlBatchAgents() {
       <span><strong>${escapeHtml(agent.name)}</strong><small>${escapeHtml(agent.id)} · ${escapeHtml(statusLabel(agent.status))} · ${escapeHtml(os.short)} · Agent ${escapeHtml(agent.agent_version || "未知")}${eligibility.reason ? ` · ${escapeHtml(eligibility.reason)}` : ""}</small></span>
     </label>`;
   }).join("") : '<div class="batch-choice-empty">当前搜索与状态筛选下没有设备。</div>';
-  $$("[data-mining-control-batch]", container).forEach((input) => input.addEventListener("change", syncMiningControlBatchSelection));
+  $$("[data-mining-control-batch]", container).forEach((input) => input.addEventListener("change", () => {
+    $("#miningControlBatchError").textContent = "";
+    $("#miningControlBatchResults").replaceChildren();
+    $("#miningControlBatchResults").classList.add("hidden");
+    syncMiningControlBatchSelection();
+  }));
   syncMiningControlBatchSelection();
 }
 
@@ -5209,9 +5691,11 @@ function syncMiningControlBatchSelection() {
   const selected = selectedMiningControlBatchItems();
   $("#miningControlBatchSelectedCount").textContent = `已选择 ${selected.length} 台`;
   const blocked = selected.map((agent) => ({ agent, eligibility: miningControlBatchEligibility(agent, state.miningControlBatchAction) })).find((item) => !item.eligibility.eligible);
-  $("#miningControlBatchSubmitButton").disabled = selected.length === 0 || Boolean(blocked);
+  const pending = Boolean(state.miningBatchRequest);
+  $("#miningControlBatchAgents").inert = pending;
+  $("#miningControlBatchSubmitButton").disabled = pending || selected.length === 0 || Boolean(blocked);
   const excluded = excludedMiningControlBatchAgents(state.miningControlBatchAction);
-  $("#miningControlBatchEligibilityHint").textContent = blocked
+  $("#miningControlBatchEligibilityHint").textContent = pending ? "上一笔批量操作正在提交，完成后可继续选择。" : blocked
     ? `${blocked.agent.name}：${blocked.eligibility.reason}；请修改勾选后再执行。`
     : excluded.length
       ? `前端预筛选已排除 ${excluded.length} 台设备（离线、被控端过旧或已有未完成任务）；最终结果以控制端逐台校验为准。`
@@ -5219,7 +5703,7 @@ function syncMiningControlBatchSelection() {
 }
 
 async function submitMiningControlBatch() {
-  if (!["admin", "operator"].includes(state.user?.role)) return;
+  if (!["admin", "operator"].includes(state.user?.role) || state.miningBatchRequest) return;
   const action = state.miningControlBatchAction;
   if (!["stop_mining", "restart_mining"].includes(action)) return;
   const selected = selectedMiningControlBatchItems();
@@ -5232,13 +5716,22 @@ async function submitMiningControlBatch() {
   const blocked = selected.map((agent) => ({ agent, eligibility: miningControlBatchEligibility(agent, action) })).find((item) => !item.eligibility.eligible);
   if (blocked) { errorElement.textContent = `${blocked.agent.name}：${blocked.eligibility.reason}`; syncMiningControlBatchSelection(); return; }
   if (!window.confirm(miningControlBatchConfirmMessage(action, selected, excludedMiningControlBatchAgents(action)))) return;
-  const button = $("#miningControlBatchSubmitButton");
-  button.disabled = true;
+  const request = {epoch: state.authEpoch, view: state.miningBatchView, ids: new Set(selected.map(a => a.id))};
+  state.miningBatchRequest = request;
+  renderDevices();
+  refreshSelectedAgentDrawer(true);
+  const current = () => request.epoch === state.authEpoch && request.view === state.miningBatchView
+    && state.miningControlBatchAction === action && $("#miningControlBatchDialog").open;
+  syncMiningControlBatchSelection();
   try {
     const response = await api("/api/agents/commands/batch", {
       method: "POST",
       body: { action, agent_ids: selected.map((agent) => agent.id) },
     });
+    if (!current()) {
+      if (request.epoch === state.authEpoch) await refreshAll(true);
+      return;
+    }
     renderBatchOperationResults(
       $("#miningControlBatchResults"),
       selected.map((agent) => ({ id: agent.id, label: agent.name, detail: agent.id })),
@@ -5249,9 +5742,14 @@ async function submitMiningControlBatch() {
     toast(`批量${actionLabel}已逐台处理：${response.accepted_count || 0} 台进入队列，${response.rejected_count || 0} 台被拒绝`);
     await refreshAll(true);
   } catch (error) {
-    errorElement.textContent = error.message;
+    if (current()) errorElement.textContent = error.message;
   } finally {
-    syncMiningControlBatchSelection();
+    if (state.miningBatchRequest === request) {
+      state.miningBatchRequest = null;
+      renderDevices();
+      refreshSelectedAgentDrawer(true);
+      if (request.epoch === state.authEpoch && $("#miningControlBatchDialog").open) syncMiningControlBatchSelection();
+    }
   }
 }
 async function cancelAgentUpdate(commandId) {
@@ -5468,7 +5966,8 @@ function renderFlightSheets() {
     const secondaryWalletAddress = secondary?.wallet_address || "";
     const primaryMiner = sheet.miner_type === "imported" ? importedFlightLabel(sheet)
       : managedMinerLabel(sheet.miner_type || "generic", sheet.miner_version);
-    const secondaryMiner = secondary ? managedMinerLabel(secondary.miner_type || "generic", secondary.miner_version) : "";
+    const secondaryMiner = secondary?.miner_type === "imported" ? importedFlightLabel(secondary)
+      : secondary ? managedMinerLabel(secondary.miner_type || "generic", secondary.miner_version) : "";
     const versionIssue = flightSheetVersionIssue(sheet);
     const role = (label) => secondary ? `<span class="flight-card-leg-role">${label}</span>` : "";
     return `<tr class="flight-sheet-card ${secondary ? "has-secondary" : "single-miner"}">
@@ -5477,7 +5976,7 @@ function renderFlightSheets() {
       <td class="flight-card-miner flight-card-data" data-label="挖矿软件"><div class="flight-card-leg-list"><div class="flight-card-leg-row">${role("主挖")}<code title="${escapeHtml(primaryMiner)}">${escapeHtml(primaryMiner)}</code></div>${secondary ? `<div class="flight-card-leg-row">${role("副挖")}<code title="${escapeHtml(secondaryMiner)}">${escapeHtml(secondaryMiner)}</code></div>` : ""}</div></td>
       <td class="flight-card-wallet flight-card-data" data-label="钱包"><div class="flight-card-leg-list"><div class="flight-card-leg-row">${role("主挖")}<div class="flight-card-wallet-copy"><strong class="flight-card-wallet-name" title="${escapeHtml(primaryWalletName)}">${escapeHtml(primaryWalletName)}</strong><code class="address-cell" title="${escapeHtml(primaryWalletAddress)}">${escapeHtml(primaryWalletAddress || "公开地址不可用")}</code></div></div>${secondary ? `<div class="flight-card-leg-row">${role("副挖")}<div class="flight-card-wallet-copy"><strong class="flight-card-wallet-name" title="${escapeHtml(secondaryWalletName)}">${escapeHtml(secondaryWalletName)}</strong><code class="address-cell" title="${escapeHtml(secondaryWalletAddress)}">${escapeHtml(secondaryWalletAddress || "公开地址不可用")}</code></div></div>` : ""}</div></td>
       <td class="flight-card-pool flight-card-data" data-label="矿池"><div class="flight-card-leg-list"><div class="flight-card-leg-row">${role("主挖")}<code class="address-cell" title="${escapeHtml(sheet.pool_url)}">${escapeHtml(sheet.pool_url)}</code></div>${secondary ? `<div class="flight-card-leg-row">${role("副挖")}<code class="address-cell" title="${escapeHtml(secondary.pool_url)}">${escapeHtml(secondary.pool_url)}</code></div>` : ""}</div></td>
-      <td class="flight-card-devices" data-label="使用设备"><strong class="flight-device-count">${Number(sheet.configured_device_count ?? sheet.device_count) || 0}</strong><small class="table-subline">已配置设备</small></td>
+      <td class="flight-card-devices" data-label="使用设备"><strong class="flight-device-count">${Number(sheet.configured_device_count ?? sheet.device_count) || 0}</strong><small class="table-subline">已配置设备</small>${Number(sheet.unconfirmed_device_count) > 0 ? `<span class="sheet-field assignment-pending" title="暂未上报完整配置，仍保留上次绑定">含 ${Number(sheet.unconfirmed_device_count)} 台待确认</span>` : ""}</td>
       <td class="flight-card-actions">${versionIssue ? `<span class="flight-card-warning" role="img" aria-label="${escapeHtml(versionIssue)}" title="${escapeHtml(versionIssue)}">!</span>` : ""}${canEdit ? `<button class="text-button" type="button" data-edit-flight="${escapeHtml(sheet.id)}">编辑</button>` : ""}${isAdmin ? `<button class="text-button danger-text" type="button" data-delete-flight="${escapeHtml(sheet.id)}">删除</button>` : ""}</td>
     </tr>`;
   }).join("");
@@ -6952,6 +7451,13 @@ function ocTemplateAgent(view) {
   return canManageOc(agent) ? agent : null;
 }
 
+function ocEditHeaders(revision) {
+  if (typeof revision !== "string" || !/^[0-9a-f]{64}$/.test(revision)) {
+    throw new Error("缺少 OC 编辑版本，请保留输入并重新打开模板库。");
+  }
+  return {"X-RigPilot-Edit-Revision": revision};
+}
+
 function ocBindingRules(agent) {
   const settings = agent?.oc_manager || {};
   return {enabled: settings.enabled === true, bindings: {...settings.bindings}};
@@ -6981,18 +7487,39 @@ function renderOcBindings(view) {
   $("#ocManagerError").textContent = "";
 }
 
+function ocTemplateSummary(item) {
+  const describe = (scope, values) => {
+    const parameters = gpuOcParameterSummary(values.setting || {}, true);
+    if (!parameters) return {scope, text:"不超频"};
+    return {scope, text:parameters, policy:ocPolicySummary(values.policy)};
+  };
+  if (!item.profiles) {
+    return [describe([item.model, item.brand].filter(Boolean).join(" · ") || "不限型号", item)];
+  }
+  return item.profiles.flatMap(p => {
+    const result = [];
+    if (p.setting && Object.keys(p.setting).length) result.push(describe(p.model + " · 通用", p));
+    for (const b of p.brands || []) result.push(describe(p.model + " · " + b.brand, b));
+    return result;
+  });
+}
+
 function renderOcLibrary(view) {
   const list = $("#ocTemplateList");
   list.innerHTML = view.templates.map((item) => {
-    const matches = [item.algorithm, item.model, item.brand].filter(Boolean).join(" · ") || "默认模板";
+    const matches = item.profiles
+      ? [item.algorithm || "不限算法", item.profiles.length + " 种型号"].join(" · ")
+      : [item.algorithm, item.model, item.brand].filter(Boolean).join(" · ") || "默认模板";
+    const lines = ocTemplateSummary(item).map(({scope, text, policy}) =>
+      `<div class="oc-library-scope"><b>${escapeHtml(scope)}</b><span>${escapeHtml(text)}</span>
+        ${policy ? `<small>${escapeHtml(policy)}</small>` : ""}</div>`).join("");
     return `<article class="oc-library-row">
       <div><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(matches)}</small></div>
       <div class="oc-row-actions">
         <button type="button" class="btn btn-small btn-secondary" data-oc-edit="${escapeHtml(item.id)}">编辑</button>
         ${state.user?.role === "admin" ? `<button type="button" class="btn btn-small btn-secondary danger-text" data-oc-remove="${escapeHtml(item.id)}">删除</button>` : ""}
       </div>
-      <p>${escapeHtml(gpuOcParameterSummary(item.setting, true))}</p>
-      <small>${escapeHtml(ocPolicySummary(item.policy))}</small>
+      ${lines}
     </article>`;
   }).join("") || '<p class="oc-empty">暂无共享模板。可按算法、显卡型号或品牌创建。</p>';
   renderOcBindings(view);
@@ -7018,7 +7545,7 @@ async function openOcTemplates() {
   const agent = state.selectedAgent;
   if (!canManageOc(agent)) return;
   const rules = ocBindingRules(agent);
-  const view = {agentId: agent.id, epoch: state.authEpoch, rules, original: ocRuleKey(rules),
+  const view = {agentId: agent.id, epoch: state.authEpoch, rules, original: ocRuleKey(rules), revision: agent.oc_manager?.edit_revision,
     templates: [], ready: false, editor: null, pending: false};
   state.ocTemplates = view;
   $("#ocManagerAgent").textContent = agent.name;
@@ -7046,16 +7573,19 @@ async function openOcTemplates() {
   }
 }
 
-function ocPreviewMarkup(rows, agent, active) {
-  const settings = rows.map((row) => {
-    const gpu = agent.metrics?.gpus?.find((item) => gpuMetricIndex(item) === row.index && gpuMetricUuid(item) === row.gpu_uuid);
-    if (!gpu) throw new Error("显卡已变化，请重新预览。");
-    const summary = gpuOcParameterSummary(row.setting || {}, true);
-    return `<article class="oc-preview-row"><b>GPU ${row.index}</b><div>
-      <strong>${escapeHtml([ocSourceText(row.source), row.template_name].filter(Boolean).join(" · "))}</strong>
-      <span>${escapeHtml(summary)}</span><small>${escapeHtml(ocPolicySummary(row.policy))}</small></div></article>`;
-  });
-  return `<p>${active ? "预览" : "试算 · 设备开关未选中"} · 命中 ${settings.length} 张显卡，未下发</p>${settings.join("")}`;
+function ocPreviewMarkup(rows, agent, active, skipped = []) {
+  const settings = [...rows, ...skipped.map(row => ({...row, excluded:true}))]
+    .sort((a, b) => a.index - b.index).map((row) => {
+      const gpu = agent.metrics?.gpus?.find((item) => gpuMetricIndex(item) === row.index && gpuMetricUuid(item) === row.gpu_uuid);
+      if (!gpu) throw new Error("显卡已变化，请重新预览。");
+      const summary = row.excluded ? "品牌覆盖留空 · 不超频" : gpuOcParameterSummary(row.setting || {}, true);
+      const source = row.excluded ? "品牌覆盖" : ocSourceText(row.source);
+      const detail = [gpu.name, row.brand || gpu.board_vendor, row.excluded ? "" : ocPolicySummary(row.policy)].filter(Boolean);
+      return `<article class="oc-preview-row"><b>GPU ${row.index}</b><div>
+        <strong>${escapeHtml([source, row.template_name].filter(Boolean).join(" · "))}</strong>
+        <span>${escapeHtml(summary)}</span><small>${escapeHtml(detail.join(" · "))}</small></div></article>`;
+    });
+  return `<p>${active ? "预览" : "试算 · 设备开关未选中"} · 命中 ${rows.length} 张显卡${skipped.length ? `，跳过 ${skipped.length} 张` : ""}，未下发</p>${settings.join("")}`;
 }
 
 async function previewOcRules() {
@@ -7073,7 +7603,7 @@ async function previewOcRules() {
     });
     const latest = ocTemplateAgent(view);
     if (!latest) return;
-    $("#ocPreviewRows").innerHTML = ocPreviewMarkup(result.rows, latest, view.rules.enabled);
+    $("#ocPreviewRows").innerHTML = ocPreviewMarkup(result.rows, latest, view.rules.enabled, result.skipped);
   } catch (error) {
     if (ocTemplateAgent(view)) {
       $("#ocPreviewRows").textContent = "";
@@ -7107,7 +7637,7 @@ async function saveOcRules(event) {
   setOcTemplatePending(view, true);
   try {
     await api(`/api/agents/${encodeURIComponent(agent.id)}/gpu-oc/manager`, {
-      method: "PUT", body: {enabled, bindings: {...bindings}},
+      method: "PUT", headers: ocEditHeaders(view.revision), body: {enabled, bindings: {...bindings}},
     });
     if (!ocTemplateAgent(view)) return;
     $("#ocManagerDialog").close();
@@ -7121,58 +7651,330 @@ async function saveOcRules(event) {
   }
 }
 
+function ocLabel(value) {
+  if (typeof value !== "string" || /[\x00-\x1f\x7f]/.test(value)) return "";
+  const label = value.trim().replace(/\s+/g, " ");
+  return label.length <= 64 ? label : "";
+}
+
+function ocModelKey(value) {
+  return ocLabel(value).toLowerCase().replace(/^(?:nvidia )?(?:geforce )?(?:rtx |gtx )?/, "");
+}
+
+function ocFleetCatalog(agents) {
+  const models = new Map();
+  const monitorOnly = new Map();
+  for (const agent of agents) {
+    if (!Array.isArray(agent?.metrics?.gpus)) continue;
+    for (const gpu of agent.metrics.gpus) {
+      const eligible = gpuMetricIsNvidia(gpu);
+      const name = ocLabel(gpu?.name);
+      const label = eligible ? name.replace(/^(?:nvidia )?(?:geforce )?/i, "") : name;
+      const key = eligible ? ocModelKey(label) : label.toLowerCase();
+      if (!key || /^(?:unknown|unknown gpu|nvidia|n\/a|gpu|未知|未上报|—|-)$/i.test(key)) continue;
+      const catalog = eligible ? models : monitorOnly;
+      if (!catalog.has(key)) catalog.set(key, {model:label, count:0, brands:new Map()});
+      const entry = catalog.get(key);
+      entry.count++;
+      // Resolve PCI IDs before the reported string just as the controller does.
+      const registry = globalThis.RigPilotPciIdentity;
+      const brand = ocLabel(registry ? registry.boardVendorLabel(gpu.board_vendor_id, gpu.board_vendor) : gpu.board_vendor);
+      if (!brand || /^(?:unknown(?: brand)?|n\/a|未知品牌|品牌未上报|—|-)$/i.test(brand)) continue;
+      const id = brand.toLowerCase();
+      if (!entry.brands.has(id)) entry.brands.set(id, {brand, count:0});
+      entry.brands.get(id).count++;
+    }
+  }
+  return {models, monitorOnly};
+}
+
+function ocChoice(label, count, selected, toggle) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "oc-choice";
+  button.setAttribute("aria-pressed", String(selected));
+  button.innerHTML = `<span>${escapeHtml(label)}</span><small>${count ? count + " 张" : "未上报"}</small>`;
+  button.addEventListener("click", () => {
+    const on = button.getAttribute("aria-pressed") !== "true";
+    if (toggle(on) !== false) button.setAttribute("aria-pressed", String(on));
+  });
+  return button;
+}
+
+function ocSettingPanel(title, source, override = false) {
+  const el = document.createElement("section");
+  el.className = "oc-values" + (override ? " oc-brand-values" : "");
+  const fields = [
+    ["power_limit_w", "功耗上限", "W", 0, null, "any"],
+    ["core_clock_offset_mhz", "核心偏移", "MHz", -2000, 2000],
+    ["core_clock_lock_mhz", "核心锁频", "MHz", 100, 5000],
+    ["memory_clock_offset_mhz", "显存偏移", "MHz", -5000, 5000],
+    ["memory_clock_lock_mhz", "显存锁频", "MHz", 100, 20000],
+    ["fan_percent", "固定转速", "%", 30, 100],
+  ];
+  el.innerHTML = `<div class="oc-values-head"><strong>${escapeHtml(title)}</strong>
+    <small aria-live="polite"></small></div>
+    <div class="oc-inputs oc-triple">${fields.map(([key, label, unit, min, max, step = 1]) =>
+      `<label>${label}<span class="oc-unit-field"><input type="number" data-oc-setting="${key}"
+        step="${step}" min="${min}"${max ? ` max="${max}"` : ""} value="${escapeHtml(source?.setting?.[key])}"
+        aria-label="${escapeHtml(title + " " + label + " " + unit)}" placeholder="${override ? "不设置" : "选填"}"><small>${unit}</small></span></label>`).join("")}
+    </div><div class="oc-policy"></div>`;
+  mountOcPolicy($(".oc-policy", el), source?.policy);
+  const badge = $(".oc-values-head small", el);
+  const summarize = () => {
+    const fields = $$("[data-oc-setting]", el);
+    const count = fields.filter(input => input.value.trim()).length;
+    const invalid = fields.some(input => !input.validity.valid ||
+      (input.value.trim() && !gpuOcNumberIsValid(Number(input.value), input.dataset.ocSetting)));
+    badge.textContent = invalid ? "检查参数" : count ? "已设 " + count + " 项" : override ? "不超频" : "未设置";
+    badge.classList.toggle("oc-unset", !count);
+    badge.classList.toggle("oc-invalid", invalid);
+  };
+  el.addEventListener("input", summarize);
+  summarize();
+  return el;
+}
+
+function ocReadSettings(el, scope) {
+  const setting = {};
+  try {
+    for (const input of $$("[data-oc-setting]", el)) {
+      const field = input.dataset.ocSetting;
+      if (!input.validity.valid || !gpuOcFields.includes(field)) {
+        input.focus();
+        throw new Error("请检查参数范围和数值格式。");
+      }
+      if (!input.value.trim()) continue;
+      const value = Number(input.value);
+      if (!gpuOcNumberIsValid(value, field)) {
+        input.focus();
+        throw new Error("请检查功耗上限，数值须大于 0。");
+      }
+      setting[field] = value;
+    }
+    const policy = readOcPolicy($(".oc-policy", el), setting);
+    if (!Object.keys(setting).length && (policy.delay_seconds || policy.wait_for_load || policy.recover_power || policy.fan)) {
+      throw new Error("未填写参数时请关闭运行策略。");
+    }
+    return {setting, policy};
+  } catch (error) {
+    el.closest("details.oc-target").open = true;
+    el.scrollIntoView({block:"center"});
+    throw new Error(`${scope} · ${error.message}`);
+  }
+}
+
+function ocTargetPanel(entry, initial) {
+  const any = !entry.model;
+  const el = document.createElement("details");
+  el.className = "oc-target";
+  el.open = true;
+  el.dataset.ocModel = entry.model;
+  const meta = entry.count ? `${entry.count} 张 · ${entry.brands.size} 个品牌` : "当前未上报";
+  el.innerHTML = `<summary><strong>${escapeHtml(entry.model || "不限型号")}</strong>
+    <small>${any ? "按算法和品牌匹配" : meta}</small></summary>`;
+  const base = ocSettingPanel(any ? "通用参数" : "型号通用参数", initial);
+  if (any) {
+    const input = document.createElement("label");
+    input.className = "oc-any-brand";
+    input.innerHTML = `适用品牌<input id="ocBrand" type="text" maxlength="64" list="ocBrandList" autocomplete="off"
+      placeholder="不限品牌" value="${escapeHtml(initial?.brand)}"><datalist id="ocBrandList">${
+      [...entry.brands.values()].map(b => `<option value="${escapeHtml(b.brand)}"></option>`).join("")}</datalist>`;
+    el.append(input, base);
+    return {el, base};
+  }
+  const area = document.createElement("section");
+  area.className = "oc-brand-picker";
+  area.innerHTML = `<div class="oc-model-head"><h3>品牌覆盖 <small>可多选</small></h3><span></span></div>
+    <div class="oc-options" role="group" aria-label="${escapeHtml(entry.model)} 品牌"></div>
+    <p class="oc-note">选中品牌后，参数和策略独立生效。留空项不设置，全部留空则该品牌不超频。</p>`;
+  const choices = $(".oc-options", area);
+  const available = new Map(entry.brands);
+  const original = new Map((initial?.brands || []).map(b => [b.brand.toLowerCase(), b]));
+  for (const [key, item] of original) {
+    if (!available.has(key)) available.set(key, {brand:item.brand, count:0});
+  }
+  const selected = new Map();
+  const saved = new Map();
+  const sections = document.createElement("div");
+  const badge = $(".oc-model-head span", area);
+  const update = () => { badge.textContent = selected.size ? `已选 ${selected.size} 个` : "可选"; };
+  for (const [key, {brand, count}] of available) {
+    const change = (on) => {
+      if (on) {
+        if (!saved.has(key)) {
+          const panel = ocSettingPanel(entry.model + " · " + brand, original.get(key), true);
+          panel.dataset.ocBrand = brand;
+          saved.set(key, panel);
+        }
+        const panel = saved.get(key);
+        selected.set(key, panel);
+        sections.append(panel);
+      } else {
+        selected.get(key)?.remove();
+        selected.delete(key);
+      }
+      update();
+    };
+    const checked = original.has(key);
+    if (checked) change(true);
+    choices.append(ocChoice(brand, count, checked, change));
+  }
+  if (!available.size) choices.textContent = "该型号暂未上报可识别的品牌。";
+  update();
+  el.append(base, area, sections);
+  return {el, base, selected};
+}
+
 function openOcEditor(item = null) {
   const view = state.ocTemplates;
-  const agent = ocTemplateAgent(view);
-  if (!agent || view.pending || !view.ready) return;
-  view.editor = {item};
+  if (!ocTemplateAgent(view) || view.pending || !view.ready) return;
   const form = $("#ocEditorForm");
   form.reset();
   $("#ocEditorTitle").textContent = item ? "编辑模板" : "新建模板";
-  $("#ocEditorError").textContent = "";
   $("#ocTemplateName").value = item?.name || "";
   $("#ocAlgorithm").value = item?.algorithm || "";
-  $("#ocModel").value = item?.model || "";
-  $("#ocBrand").value = item?.brand || "";
-  const options = (items) => [...new Set(items.filter(Boolean).filter((value) => value.length <= 64))]
-    .map((value) => `<option value="${escapeHtml(value)}"></option>`).join("");
-  const gpus = (agent.metrics?.gpus || []).filter(gpuMetricIsNvidia);
-  $("#ocAlgorithmList").innerHTML = options(state.flightSheets.flatMap((sheet) => [sheet.algorithm, sheet.secondary?.algorithm]));
-  $("#ocModelList").innerHTML = options(gpus.map((gpu) => gpu.name));
-  $("#ocBrandList").innerHTML = options(gpus.map((gpu) => gpu.board_vendor));
-  // Use the same general input limits as the single-card form. Actual hardware
-  // limits only become available once the rules resolve to particular UUIDs.
-  const fields = [
-    ["power_limit_w", "功耗上限（W）", 0, null, "any"],
-    ["core_clock_offset_mhz", "核心偏移（MHz）", -2000, 2000],
-    ["core_clock_lock_mhz", "核心锁频（MHz）", 100, 5000],
-    ["memory_clock_offset_mhz", "显存偏移（MHz）", -5000, 5000],
-    ["memory_clock_lock_mhz", "显存锁频（MHz）", 100, 20000],
-    ["fan_percent", "固定转速（%）", 30, 100],
-  ];
-  $("#ocTemplateSettings").innerHTML = fields.map(([key, label, min, max, step = 1]) =>
-    `<label>${label}<input type="number" data-oc-setting="${key}" step="${step}" min="${min}"${max ? ` max="${max}"` : ""}
-      value="${escapeHtml(item?.setting?.[key])}" placeholder="选填"></label>`).join("");
-  mountOcPolicy($("#ocTemplatePolicy"), item?.policy);
+  $("#ocAlgorithmList").innerHTML = [...new Set(state.flightSheets.flatMap(s => [s.algorithm, s.secondary?.algorithm])
+    .map(ocLabel).filter(Boolean))].map(v => `<option value="${escapeHtml(v)}"></option>`).join("");
+  // Snapshot the full inventory on open. Periodic refreshes must not erase drafts.
+  const {models: catalog, monitorOnly} = ocFleetCatalog(state.agents);
+  const other = $("#ocOtherModels");
+  other.open = false;
+  other.classList.toggle("hidden", monitorOnly.size === 0);
+  $("p", other).textContent = [...monitorOnly.values()].map(entry =>
+    [entry.model, [...entry.brands.values()].map(b => b.brand).join("、"), entry.count + " 张"]
+      .filter(Boolean).join(" · ")).join("\n");
+  const fleetModels = catalog.size;
+  const count = [...catalog.values()].reduce((n, entry) => n + entry.count, 0);
+  const models = new Map();
+  const profiles = item?.profiles || (item?.model ? [item.brand
+    ? {model:item.model, brands:[item]} : item] : []);
+  const prior = new Map(profiles.map(p => [ocModelKey(p.model), p]));
+  for (const [key, p] of prior) {
+    if (!catalog.has(key)) catalog.set(key, {model:p.model, count:0, brands:new Map()});
+  }
+  const active = new Map();
+  const editor = {item, active};
+  view.editor = editor;
+  const picker = $("#ocModelList");
+  const search = $("#ocModel");
+  const section = $("#ocTemplateSettings");
+  const anyButton = $("#ocAnyModel");
+  const error = $("#ocEditorError");
+  picker.replaceChildren();
+  section.replaceChildren();
+  search.value = "";
+  anyButton.classList.toggle("hidden", Boolean(item?.profiles));
+  anyButton.setAttribute("aria-pressed", "false");
+  const refresh = () => {
+    $("#ocModelCount").textContent = active.has("") ? "不限型号" : `已选 ${active.size} 种`;
+    $("#ocEditorEmpty").classList.toggle("hidden", !!active.size);
+    error.textContent = "";
+  };
+  function select(key, on) {
+    if (view.editor !== editor || view.pending) return false;
+    const model = models.get(key);
+    if (on) {
+      if (key && active.size - Number(active.has("")) >= 64) {
+        error.textContent = "每个模板最多选择 64 种型号。";
+        return false;
+      }
+      if ((key && active.has("")) || (!key && active.size)) {
+        if (!window.confirm("切换匹配范围后，只保存新范围中的参数。继续吗？")) return false;
+        for (const id of [...active.keys()]) select(id, false);
+      }
+      if (!model.panel) model.panel = ocTargetPanel(model.entry, model.initial);
+      active.set(key, model.panel);
+      section.append(model.panel.el);
+    } else {
+      model.panel.el.remove();
+      active.delete(key);
+    }
+    model.button.setAttribute("aria-pressed", String(on));
+    refresh();
+    return true;
+  }
+  function add(key, entry) {
+    const button = ocChoice(entry.model, entry.count, false, on => select(key, on));
+    button.dataset.ocPickModel = key;
+    models.set(key, {entry, initial:prior.get(key), button});
+    picker.append(button);
+  }
+  const allBrands = new Map();
+  for (const [key, entry] of [...catalog].sort((a,b)=>a[1].model.localeCompare(b[1].model, "zh-CN", {numeric:true}))) {
+    add(key, entry);
+    for (const [id, b] of entry.brands) allBrands.set(id, b);
+  }
+  models.set("", {entry:{model:"",brands:allBrands}, button:anyButton,
+    initial:item && !item.model && !item.profiles ? item : null});
+  anyButton.onclick = () => select("", !active.has(""));
+  const filter = () => {
+    const query = search.value.trim().toLowerCase();
+    let visible = 0;
+    for (const [key, row] of models) {
+      if (!key) continue;
+      const hit = !query || row.entry.model.toLowerCase().includes(query) || key.includes(ocModelKey(query) || query);
+      row.button.classList.toggle("hidden", !hit);
+      if (hit) visible++;
+    }
+    const unsupported = monitorOnly.has(query) && !catalog.has(ocModelKey(query));
+    $("#ocModelAdd").disabled = !ocModelKey(query) || unsupported;
+    $("#ocModelHint").textContent = unsupported ? "该型号仅支持监控。" : query && !visible ? "没有匹配的型号，可手动添加。" :
+      `全部已登记设备 · 最近上报 ${fleetModels} 种 NVIDIA 型号，共 ${count} 张。每种型号单独设置。`;
+  };
+  const addCurrent = () => {
+    if ($("#ocModelAdd").disabled) return;
+    const model = ocLabel(search.value);
+    const key = ocModelKey(model);
+    if (!key) return;
+    if (!models.has(key)) add(key, {model, count:0, brands:new Map()});
+    if (!active.has(key) && !select(key, true)) return;
+    search.value = "";
+    filter();
+  };
+  search.oninput = filter;
+  search.onkeydown = event => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      addCurrent();
+    }
+  };
+  $("#ocModelAdd").onclick = addCurrent;
+  filter();
+  for (const key of prior.keys()) select(key, true);
+  if (item && !profiles.length) select("", true);
+  refresh();
   $("#ocEditorDialog").showModal();
+  $("#ocEditorDialog").scrollTop = 0;
 }
 
 function collectOcTemplate() {
   const name = $("#ocTemplateName").value.trim();
   if (!name) throw new Error("请输入模板名称。");
-  const setting = {};
-  for (const input of $$("[data-oc-setting]", $("#ocTemplateSettings"))) {
-    if (!input.value.trim()) continue;
-    const field = input.dataset.ocSetting;
-    const value = Number(input.value);
-    if (!gpuOcFields.includes(field) || !input.validity.valid || !gpuOcNumberIsValid(value, field)) {
-      throw new Error("请检查参数范围和功耗上限。");
-    }
-    setting[field] = value;
+  const algorithm = $("#ocAlgorithm").value.trim();
+  const {active} = state.ocTemplates.editor;
+  if (!active.size) throw new Error("请先选择显卡型号。");
+  if (active.has("")) {
+    const branch = ocReadSettings(active.get("").base, "不限型号");
+    if (!Object.keys(branch.setting).length) throw new Error("请至少填写一项显卡参数。");
+    return {name, algorithm, model:"", brand:$("#ocBrand").value.trim(), ...branch};
   }
-  if (!Object.keys(setting).length) throw new Error("请至少填写一项显卡参数。");
-  return {name, algorithm: $("#ocAlgorithm").value.trim(), model: $("#ocModel").value.trim(),
-    brand: $("#ocBrand").value.trim(), setting, policy: readOcPolicy($("#ocTemplatePolicy"), setting)};
+  const profiles = [];
+  for (const {el, base, selected} of active.values()) {
+    const model = el.dataset.ocModel;
+    const values = ocReadSettings(base, model);
+    const brands = [...selected.values()].map(panel => {
+      const brand = panel.dataset.ocBrand;
+      return {brand, ...ocReadSettings(panel, model+" · "+brand)};
+    });
+    if (!Object.keys(values.setting).length && !brands.some(b=>Object.keys(b.setting).length)) {
+      el.open = true;
+      base.scrollIntoView({block:"center"});
+      throw new Error(`${model} · 请在通用参数或品牌中至少填写一项参数。`);
+    }
+    profiles.push({model, ...values, brands});
+  }
+  return {name, algorithm, profiles};
 }
 
 async function changeOcTemplate(remove = null) {
@@ -7191,14 +7993,18 @@ async function changeOcTemplate(remove = null) {
     error.textContent = validationError.message;
     return;
   }
-  const prompt = remove ? `确认从共享模板库删除“${remove.name}”？`
-    : `确认${target ? "更新" : "新建"}共享模板“${body.name}”？\n${[body.algorithm, body.model, body.brand].filter(Boolean).join(" · ") || "默认模板，匹配所有未指定的显卡"}\n${gpuOcParameterSummary(body.setting, true)}\n${ocPolicySummary(body.policy)}`;
+  const prompt = remove ? '确认从共享模板库删除“' + remove.name + '”？'
+    : ['确认' + (target ? "更新" : "新建") + '共享模板“' + body.name + '”？',
+       body.algorithm || "不限算法",
+       ...ocTemplateSummary(body).map(line => [line.scope, line.text, line.policy].filter(Boolean).join(" · "))].join("\n");
   if (!window.confirm(`${prompt}\n\n此操作会影响所有启用模板的设备。已运行的矿工不会立即改变。`)) return;
   setOcTemplatePending(view, true);
   let changed = false;
   try {
     await api("/api/oc-templates" + (target ? "/" + encodeURIComponent(target.id) : ""), {
-      method: remove ? "DELETE" : target ? "PUT" : "POST", ...(remove ? {} : {body}),
+      method: remove ? "DELETE" : target ? "PUT" : "POST",
+      ...(target ? {headers: ocEditHeaders(target.edit_revision)} : {}),
+      ...(remove ? {} : {body}),
     });
     if (!ocTemplateAgent(view)) return;
     changed = true;
@@ -7249,7 +8055,13 @@ function bindOcManager() {
     if (!$("#ocManagerDialog").open) state.ocTemplates = null;
   });
   $("#ocEditorDialog").addEventListener("close", () => {
-    if (!$("#ocEditorDialog").open && state.ocTemplates) state.ocTemplates.editor = null;
+    if ($("#ocEditorDialog").open) return;
+    if (state.ocTemplates) state.ocTemplates.editor = null;
+    $("#ocModel").oninput = $("#ocModel").onkeydown = null;
+    $("#ocModelAdd").onclick = $("#ocAnyModel").onclick = null;
+    $("#ocModelList").replaceChildren();
+    $("#ocOtherModels p").textContent = "";
+    $("#ocTemplateSettings").replaceChildren();
   });
   $("#ocManagerEnabled").addEventListener("change", (event) => {
     const view = state.ocTemplates;
@@ -7811,12 +8623,16 @@ function showPage(page) {
       // A page shortcut can activate a button outside the mobile nav strip.
       // Scroll the strip alone so a horizontal adjustment cannot move the page.
       const item = element.getBoundingClientRect(), strip = nav.getBoundingClientRect();
-      if (item.left < strip.left) nav.scrollLeft += item.left - strip.left;
-      else if (item.right > strip.right) nav.scrollLeft += item.right - strip.right;
+      // Leave room for both faded edges. Never fade the active label.
+      const gutter = Math.min(20, Math.max(0, (nav.clientWidth - (item.right - item.left)) / 2));
+      if (item.left < strip.left + gutter) nav.scrollLeft += item.left - strip.left - gutter;
+      else if (item.right > strip.right - gutter) nav.scrollLeft += item.right - strip.right + gutter;
     }
   });
   $("#pageKicker").textContent = titles[page][0];
   $("#pageTitle").textContent = titles[page][1];
+  if (changed) renderAll("page");
+  state.syncNavigation?.();
   state.syncGateSpot?.();
   if (changed && document.scrollingElement) document.scrollingElement.scrollTop = 0;
   if (workloadRefreshDue()) refreshWorkloadSummary();
@@ -7838,6 +8654,8 @@ function captureDrawerState() {
     scrollTop: content.scrollTop,
     gpuTableLeft: $(".device-detail-gpus > .table-wrap", content)?.scrollLeft || 0,
     focusGpuUuid: active && content.contains(active) ? active.dataset?.gpuUuid : null,
+    focusLayout: active?.matches?.(".board-switch") ? ".board-switch"
+      : active?.matches?.(".board-flight-toggle") ? ".board-flight-toggle" : "",
     fields,
     focusId: active && content.contains(active) ? active.id : "",
     selectionStart: typeof active?.selectionStart === "number" ? active.selectionStart : null,
@@ -7852,13 +8670,14 @@ function restoreDrawerState(snapshot) {
     const element = $(`#${id}`, content);
     if (!element) continue;
     if (element.type === "checkbox") element.checked = saved.checked;
-    else element.value = saved.value;
+    else if (element.value !== saved.value) element.value = saved.value;
     element.dataset.dirty = "true";
   }
   content.scrollTop = snapshot.scrollTop;
   const gpuTable = $(".device-detail-gpus > .table-wrap", content);
   if (gpuTable) gpuTable.scrollLeft = snapshot.gpuTableLeft;
   let focus = snapshot.focusId ? $(`#${snapshot.focusId}`, content) : null;
+  if (snapshot.focusLayout) focus = $(snapshot.focusLayout, content);
   if (snapshot.focusGpuUuid) {
     focus = $$("button[data-device-gpu-oc]", content).find(button => button.dataset.gpuUuid === snapshot.focusGpuUuid);
   }
@@ -7866,7 +8685,7 @@ function restoreDrawerState(snapshot) {
     focus = $$('details[data-disclosure-key]', content)
       .find((details) => details.dataset.disclosureKey === snapshot.focusDisclosure)?.querySelector("summary");
   }
-  if (focus && !focus.disabled) {
+  if (focus && !focus.disabled && focus !== document.activeElement) {
     focus.focus({ preventScroll: true });
     if (snapshot.selectionStart != null && typeof focus.setSelectionRange === "function") {
       focus.setSelectionRange(snapshot.selectionStart, snapshot.selectionEnd ?? snapshot.selectionStart);
@@ -7878,7 +8697,6 @@ function refreshSelectedAgentDrawer(preserveInputs = true) {
   const drawer = $("#deviceDrawer");
   const agent = state.selectedAgent;
   if (!agent || !drawer?.classList.contains("open")) return;
-  $("#drawerName").textContent = "设备详情";
   renderDrawer(agent, preserveInputs);
 }
 
@@ -7905,6 +8723,7 @@ async function openAgent(agentId) {
   $("#backdrop").classList.remove("hidden");
   $("#deviceDrawer").classList.add("open");
   $("#deviceDrawer").setAttribute("aria-hidden", "false");
+  state.setDrawerFocus?.(true, agentId);
   try {
     const telemetry = await api(`/api/agents/${encodeURIComponent(agent.id)}/telemetry?limit=60`);
     if (stillCurrent()) {
@@ -7924,11 +8743,12 @@ function miningStateLabel(value) {
     degraded: "部分矿工运行",
     starting: "正在启动",
     stopping: "正在停止",
-    stopped: "已停止",
-    inactive: "已停止",
+    stopped: "未挖矿",
+    inactive: "未挖矿",
     failed: "运行失败",
     error: "运行异常",
-    stale: "状态过期/进程已不存在",
+    stale: "状态残留",
+    process_conflict: "矿工进程异常",
     offline: "设备离线/状态未确认",
     not_configured: "未配置",
     unconfirmed: "状态异常/未确认",
@@ -7942,6 +8762,7 @@ function miningStateLabel(value) {
 
 function miningStateClass(value) {
   const stateValue = String(value || "unknown").toLowerCase();
+  if (stateValue === "process_conflict") return "danger";
   if (["running", "active"].includes(stateValue)) return "";
   if (["degraded", "starting", "stopping", "failed", "error", "stale", "unconfirmed", "running_no_stats", "running_attention", "running_zero_hashrate", "running_partial_hashrate"].includes(stateValue)) return "warning";
   return "disabled";
@@ -7953,6 +8774,15 @@ function miningDisplayState(status, agent = null) {
     ? status.running_roles.filter((role) => ["primary", "secondary"].includes(String(role)))
     : [];
   const degraded = status?.degraded === true && runningRoles.length > 0;
+  if (!degraded && ["stale", "error"].includes(rawState) && status?.process_verified === false
+      && String(status.process_error || "").split("; ").some(reason => [
+        "managed miner identity is ambiguous",
+        "managed miner PID creation time does not match",
+        "managed miner process command line does not match",
+        "previous managed miner API is still listening",
+      ].includes(reason.replace(/^(primary|secondary): /, "")))) {
+    return "process_conflict";
+  }
   if (!["running", "active"].includes(rawState) && !degraded) return rawState;
   const processError = String(status?.process_error || "").trim();
   const reportedError = String(status?.error || "").trim();
@@ -8186,7 +9016,8 @@ async function refreshAgentStatus() {
   } catch (error) {
     if (!stillCurrent()) return;
     toast(error.message, "error");
-    if (button) button.disabled = false;
+  } finally {
+    if (stillCurrent() && button?.isConnected) button.disabled = false;
   }
 }
 
@@ -8199,6 +9030,7 @@ async function saveAgentDetails(event) {
   const name = $("#agentDisplayName").value.trim();
   if (!name) return;
   const button = $("#saveAgentDetailsButton");
+  if (button.disabled) return;
   button.disabled = true;
   try {
     const updated = await api(`/api/agents/${encodeURIComponent(agent.id)}`, { method: "PATCH", body: { name } });
@@ -8212,7 +9044,8 @@ async function saveAgentDetails(event) {
   } catch (error) {
     if (!stillCurrent()) return;
     toast(error.message, "error");
-    button.disabled = false;
+  } finally {
+    if (stillCurrent() && button.isConnected) button.disabled = false;
   }
 }
 
@@ -9474,11 +10307,11 @@ function renderDeviceHashrateHistory() {
   container.insertAdjacentHTML("afterbegin", `<div class="device-hashrate-meta"><span>仅 ${escapeHtml(agent.name)} · 按币种显示</span>${view.loading ? '<span>正在更新…</span>' : ""}</div>`);
 }
 
-async function loadDeviceHashrateHistory(agentId) {
+async function loadDeviceHashrateHistory(agentId, keepPlot = false) {
   if (!agentId || state.selectedAgent?.id !== agentId || state.deviceDetailTab !== "gpus") return;
   const prior = state.deviceHashrateHistory?.agentId === agentId ? state.deviceHashrateHistory : null;
   if (prior && (prior.loading || Date.now() - (prior.fetchedAt || 0) < 60000)) {
-    renderDeviceHashrateHistory();
+    if (!keepPlot) renderDeviceHashrateHistory();
     return;
   }
   const requestId = ++state.deviceHashrateRequestId;
@@ -9588,7 +10421,7 @@ function deviceFlightSummaryMarkup(agent, canOperate, preparationReason) {
   return `<div class="device-flight-summary"><div><span>当前飞行表</span><strong>${escapeHtml(name)}</strong></div><div><span>币种</span><strong>${escapeHtml(coins.join(" / ") || status?.coin || "—")}</strong></div><div><span>挖矿软件</span>${runtimeAdapterMarkup(agent,status) || `<strong>${escapeHtml(miner?.name || status?.miner_name || "—")}</strong><small>${escapeHtml(miner?.version || status?.miner_version || "版本未上报")}${hiveos ? ' <span class="hiveos-badge">HiveOS</span>' : ""}</small>`}</div><div class="device-flight-environment"><span>运行环境</span><strong class="${environmentReady ? "is-ready" : "is-pending"}">${escapeHtml(environment)}</strong></div>${canOperate ? `<button class="text-button" type="button" data-agent-config="flight"${preparationReason ? ` disabled title="${escapeHtml(preparationReason)}"` : ""}>${status?.configured ? "更换飞行表" : "应用飞行表"} →</button>` : ""}</div>`;
 }
 
-function switchDeviceDetailTab(tab) {
+function switchDeviceDetailTab(tab, keepPlot = false) {
   if (!["overview", "gpus", "logs"].includes(tab)) return;
   state.deviceDetailTab = tab;
   setDrawerNetworkVisibility(tab === "overview" && state.drawerNetworkAgentId === state.selectedAgent?.id);
@@ -9604,7 +10437,7 @@ function switchDeviceDetailTab(tab) {
     section.classList.toggle("hidden", target !== tab);
   });
   if (tab === "logs") loadDeviceActivity(state.selectedAgent?.id);
-  if (tab === "gpus") loadDeviceHashrateHistory(state.selectedAgent?.id);
+  if (tab === "gpus") loadDeviceHashrateHistory(state.selectedAgent?.id, keepPlot);
   if (tab === "overview") {
     const agentId = state.selectedAgent?.id;
     window.requestAnimationFrame(() => {
@@ -9621,8 +10454,53 @@ function resourceMeterMarkup(agent, value) {
   return `<i class="resource-meter" style="--usage: ${percent}%" aria-hidden="true"></i>`;
 }
 
+// Keep focus, IME composition and chart inspection on the same device. All
+// permissions, controls and dynamic values still come from the new template.
+function patchDrawer(content, markup, keepChart) {
+  const draft = document.createElement("template");
+  draft.innerHTML = markup;
+  const keep = new Map();
+  const retain = (selector) => {
+    const old = content.querySelector(selector);
+    const next = draft.content.querySelector(selector);
+    if (old && next) keep.set(next, old);
+  };
+  retain(".device-detail-telemetry");
+  retain(".device-detail-tabs");
+  const name = content.querySelector("#agentDisplayName");
+  if (name && (name.dataset.dirty === "true" || name === document.activeElement)) retain(".device-detail-identity");
+
+  // The graph is the first, independent section of the GPU panel. The table
+  // following it still needs to be rebuilt when live card readings change.
+  const oldGrid = content.querySelector(".device-detail-gpus");
+  const grid = draft.content.querySelector(".device-detail-gpus");
+  const chart = oldGrid?.querySelector(".device-hashrate-panel");
+  const keepPlot = Boolean(keepChart && chart && grid?.firstElementChild?.matches(".device-hashrate-panel"));
+  if (keepPlot) {
+    for (const child of Array.from(oldGrid.childNodes)) if (child !== chart) child.remove();
+    grid.firstElementChild.remove();
+    oldGrid.append(...Array.from(grid.childNodes));
+    keep.set(grid, oldGrid);
+  }
+  // The retained sections keep their relative order. Insert only the changing
+  // sections around them so a focused input is never detached from the DOM.
+  const retained = new Set(keep.values());
+  for (const node of Array.from(content.childNodes)) if (!retained.has(node)) node.remove();
+  let anchor = content.firstChild;
+  for (const node of Array.from(draft.content.children)) {
+    if (keep.has(node)) anchor = keep.get(node).nextSibling;
+    else content.insertBefore(node, anchor);
+  }
+  return keepPlot;
+}
+
+function handleDeviceTab(event) {
+  switchDeviceDetailTab(event.currentTarget.dataset.deviceTab);
+}
+
 function renderDrawer(agent, preserveInputs = true) {
-  $("#drawerName").textContent = agent.name;
+  const renamed = $("#drawerName").textContent !== agent.name;
+  if (renamed) $("#drawerName").textContent = agent.name;
   const content = $("#drawerContent");
   const sameDevice = content.dataset.agentId === agent.id;
   if (!sameDevice) state.drawerNetworkAgentId = null;
@@ -9653,7 +10531,7 @@ function renderDrawer(agent, preserveInputs = true) {
     ? `${Math.round(gpuTelemetry.temperatures.reduce((sum, value) => sum + value, 0) / gpuTelemetry.temperatures.length)}°C`
     : "—";
   if (!gpus.length && state.deviceDetailTab === "gpus") state.deviceDetailTab = "overview";
-  $("#drawerContent").innerHTML = `
+  const markup = `
     <div class="device-hero"><div class="device-hero-copy"><div class="device-hero-title"><span class="status-pill ${escapeHtml(agent.status)}">${statusLabel(agent.status)}</span>${configurationRefreshBadge(agent, true)}${agentUpdateStatusMarkup(agent)}</div><p>${escapeHtml(agent.hostname)} · ${escapeHtml(agent.platform || agent.os_family)} · Agent ${escapeHtml(agent.agent_version)}${bootstrapLabel ? ` · ${escapeHtml(bootstrapLabel)}` : ""}</p></div><div class="device-hero-shortcuts"><button class="btn btn-secondary btn-small" type="button" data-device-tab="logs">日志</button><div class="device-hero-mining-controls">${miningControlButtons(agent)}</div></div></div>
     <div class="device-kpi-strip">
       <div><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>当前算力</span>${deviceMiningColumnMarkup(deviceTableMiningSnapshot(agent), "hashrate")}</div>
@@ -9704,10 +10582,24 @@ function renderDrawer(agent, preserveInputs = true) {
     </div></section>` : ""}
     ${isAdmin ? `<section class="drawer-section device-detail-identity"><div class="drawer-section-head"><h4>设备名称</h4><small>管理员可修改</small></div><form id="agentDetailsForm" class="agent-details-form"><label>显示名称<input id="agentDisplayName" maxlength="80" required value="${escapeHtml(agent.name)}"></label><button id="saveAgentDetailsButton" class="btn btn-secondary btn-small" type="submit">保存名称</button></form></section>` : ""}
     <section class="drawer-section device-detail-info"><h4>设备信息</h4><div class="metric-box"><span>设备 ID</span><strong>${escapeHtml(agent.id)}</strong></div></section>`;
-  switchDeviceDetailTab(state.deviceDetailTab);
-  $$('[data-device-tab]', $("#drawerContent")).forEach((button) => button.addEventListener("click", () => {
-    switchDeviceDetailTab(button.dataset.deviceTab);
-  }));
+  // Keep the live canvas, selection, scroll position and open disclosures on an unchanged heartbeat.
+  if (sameDevice && preserveInputs && state.drawerMarkup === markup) {
+    const prior = state.deviceHashrateHistory;
+    if (state.deviceDetailTab === "gpus" && !prior?.loading
+        && (!prior || Date.now() - prior.fetchedAt >= 60000)) loadDeviceHashrateHistory(agent.id);
+    if (state.deviceDetailTab === "logs") loadDeviceActivity(agent.id);
+    syncDrawerOverlays();
+    return;
+  }
+  let keepPlot = false;
+  if (snapshot) keepPlot = patchDrawer(content, markup, !renamed);
+  else content.innerHTML = markup;
+  state.drawerMarkup = markup;
+  switchDeviceDetailTab(state.deviceDetailTab, keepPlot);
+  // Fold the mobile flight summary and select the board layout before restoring
+  // scroll. A later observer would reflow content above the active field.
+  state.enhanceDrawer?.(content);
+  $$('[data-device-tab]', content).forEach(button => button.addEventListener("click", handleDeviceTab));
   $$('[data-mining-action]', $("#drawerContent")).forEach((button) => button.addEventListener("click", () => {
     controlMining(button.dataset.miningAction, button.dataset.agentId, button.dataset.agentName, button);
   }));
@@ -9727,6 +10619,10 @@ function renderDrawer(agent, preserveInputs = true) {
   if (inspected) $("#telemetryChart").dataset.inspected = inspected;
   restoreDrawerState(snapshot);
   restoreDeviceActivity(activity);
+  syncDrawerOverlays();
+}
+
+function syncDrawerOverlays() {
   state.controllerNodeView?.sync();
   if (state.ocReport) renderOcReport();
   if (state.ocTemplates && !ocTemplateAgent(state.ocTemplates)) {
@@ -9808,7 +10704,13 @@ function drawTelemetry(points) {
       $(".trend-stat.is-" + key + " strong", card).textContent = formatted(row ? row[key] : model[key].last);
     }
   };
+  let frame = 0, pointerX = 0;
+  const cancelInspection = () => {
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+  };
   const clear = () => {
+    cancelInspection();
     tooltip.hidden = marker.hidden = true;
     range.hidden = false;
     if (compact) readout(null);
@@ -9816,7 +10718,7 @@ function drawTelemetry(points) {
   };
   const inspected = canvas.dataset.inspected;
   clear();
-  canvas.onpointerdown = canvas.onpointermove = canvas.onpointerleave = null;
+  canvas.onpointerdown = canvas.onpointermove = canvas.onpointerleave = canvas.onpointercancel = null;
   canvas.onfocus = canvas.onblur = canvas.onkeydown = null;
   canvas.tabIndex = hasData ? 0 : -1;
   canvas.setAttribute("role", hasData ? "slider" : "img");
@@ -9933,21 +10835,29 @@ function drawTelemetry(points) {
     const w = tooltip.offsetWidth;
     tooltip.style.left = Math.max(0, Math.min(width - w, px + w + 12 <= width ? px + 12 : px - w - 12)) + "px";
   };
-  const point = event => {
-    const pointer = event.clientX - canvas.getBoundingClientRect().left;
+  const point = () => {
+    frame = 0;
+    // A newer telemetry snapshot can replace the canvas handlers between frames.
+    if (!canvas.isConnected || canvas.onpointermove !== inspect || state.deviceDetailTab !== "overview") return;
+    const pointer = pointerX - canvas.getBoundingClientRect().left;
     const nearest = rows.reduce((best, row, i) =>
       Math.abs(x(row.position) - pointer) <= Math.abs(x(rows[best].position) - pointer) ? i : best, 0);
     if (tooltip.hidden || nearest !== index) select(nearest);
   };
+  const inspect = event => {
+    pointerX = event.clientX;
+    if (!frame) frame = requestAnimationFrame(point);
+  };
   canvas.setAttribute("aria-valuemin", "1");
   canvas.setAttribute("aria-valuemax", String(rows.length));
-  canvas.onpointermove = point;
-  canvas.onpointerdown = event => { canvas.focus({preventScroll:true}); point(event); };
+  canvas.onpointermove = inspect;
+  canvas.onpointerdown = event => { inspect(event); canvas.focus({preventScroll:true}); };
+  canvas.onpointercancel = clear;
   canvas.onpointerleave = event => { if (event.pointerType !== "touch") clear(); };
-  canvas.onfocus = () => select(index);
+  canvas.onfocus = () => { if (!frame) select(index); };
   canvas.onblur = clear;
   canvas.onkeydown = event => {
-    if (event.key === "Escape" && !tooltip.hidden) {
+    if (event.key === "Escape" && (frame || !tooltip.hidden)) {
       event.stopPropagation();
       clear();
       return;
@@ -9955,6 +10865,7 @@ function drawTelemetry(points) {
     const positions = {ArrowLeft:index - 1, ArrowDown:index - 1, ArrowRight:index + 1, ArrowUp:index + 1, Home:0, End:rows.length - 1};
     if (!Object.hasOwn(positions, event.key)) return;
     event.preventDefault();
+    cancelInspection();
     select(positions[event.key]);
   };
   const previous = rows.findIndex(row => row.at === Number(inspected));
@@ -9963,6 +10874,11 @@ function drawTelemetry(points) {
 
 function closeDrawer() {
   state.deviceTelemetryRequestId += 1;
+  if ($("#actionDialog")?.open) $("#actionDialog").close();
+  state.selectedAction = null;
+  state.deployView = null;
+  state.deployAgentId = null;
+  if ($("#deployDialog")?.open) $("#deployDialog").close();
   state.controllerNodeView?.dialog.close();
   if ($("#minerCacheDialog")?.open) closeMinerCacheCleanup();
   if ($("#liveMinerLogDialog")?.open) $("#liveMinerLogDialog").close();
@@ -9982,6 +10898,8 @@ function closeDrawer() {
   state.deviceHashrateHistory = null;
   state.deviceDetailTab = "gpus";
   setDrawerNetworkVisibility(false);
+  state.setDrawerFocus?.(false, state.selectedAgent?.id);
+  state.drawerMarkup = null;
   $("#deviceDrawer")?.classList.remove("open");
   $("#deviceDrawer")?.setAttribute("aria-hidden", "true");
   $("#backdrop")?.classList.add("hidden");
@@ -9998,6 +10916,7 @@ function openAction(action) {
     const unavailable = deviceDiagnosticUnavailableReason(state.selectedAgent);
     if (unavailable) { toast(unavailable, "error"); return; }
   }
+  resetResourceEditor($("#submitActionButton"));
   state.selectedAction = action;
   const destructive = ["reboot", "shutdown", "remove_flight_sheet"].includes(action);
   $("#actionTitle").textContent = actionNames[action] || action;
@@ -10033,16 +10952,22 @@ async function submitAction() {
     if ($("#confirmName").value !== agent.name) { $("#actionError").textContent = `请输入“${agent.name}”以确认。`; return; }
   }
   const button = $("#submitActionButton");
-  button.disabled = true;
+  if (!$("#actionDialog").open) return;
+  const current = beginResourceSave(button);
+  if (!current) return;
+  const epoch = state.authEpoch;
   try {
     await api(`/api/agents/${encodeURIComponent(agent.id)}/commands`, { method: "POST", body: { action, payload } });
-    $("#actionDialog").close();
+    if (epoch !== state.authEpoch) return;
+    if (current() && $("#actionDialog").open) $("#actionDialog").close();
     toast(`${actionNames[action]}已进入队列`);
     await refreshAll(true);
   } catch (error) {
-    $("#actionError").textContent = error.message;
+    if (epoch !== state.authEpoch) return;
+    if (current() && $("#actionDialog").open) $("#actionError").textContent = error.message;
+    else toast(`${agent.name} · ${error.message}`, "error");
   } finally {
-    button.disabled = false;
+    if (current()) button.disabled = false;
   }
 }
 
@@ -10088,7 +11013,7 @@ function updateEnrollmentMode() {
 function updateReplacementConfirmationHint() {
   const selected = state.agents.find((agent) => agent.id === $("#replacementAgent").value);
   $("#replacementConfirmHint").textContent = selected
-    ? `请输入“${selected.name}”以确认；旧设备必须保持离线。`
+    ? `请输入“${selected.name}”以确认。旧设备须保持离线。若绑定已变更或关闭自启，继承后需手动应用飞行表。`
     : "请先让旧受控端离线并刷新设备列表。";
 }
 
@@ -10154,9 +11079,32 @@ async function copyToken() {
 // Each opening owns its draft, even when the same record is opened again.
 const resourceEditorOpenings = new WeakMap();
 
-function resetResourceEditor(button) {
-  resourceEditorOpenings.set(button, {});
+function resetResourceEditor(button, record = null) {
+  resourceEditorOpenings.set(button, {record, revision: record?.edit_revision ?? record?.dispatch_revision});
   button.disabled = false;
+}
+
+function editorHeaders(button, id, rows) {
+  if (!id) return {};
+  const opening = resourceEditorOpenings.get(button);
+  const original = opening?.record;
+  const revision = opening?.revision;
+  if (original?.id !== id || !/^[0-9a-f]{64}$/.test(revision || "")) {
+    throw new Error("缺少编辑版本。请保留草稿并刷新页面后重新打开。");
+  }
+  const latest = rows.find(item => item.id === id);
+  const current = latest?.edit_revision ?? latest?.dispatch_revision;
+  if (current && current !== revision) {
+    const fields = [
+      ["name", "名称"], ["coin", "币种"], ["address", "收款地址"], ["note", "备注"],
+      ["pool_url", "矿池地址"], ["pool_password", "矿池密码"], ["wallet_id", "钱包"],
+      ["wallet_address", "收款地址"], ["miner_version", "矿工版本"], ["worker_name_template", "矿工名"],
+      ["extra_config", "矿工参数"], ["secondary", "副挖配置"], ["gpu_oc", "OC 配置"],
+    ].filter(([key]) => JSON.stringify(original[key]) !== JSON.stringify(latest[key]))
+      .map(([, label]) => label);
+    throw new Error(`${fields.join("、") || "配置"}已被修改。草稿已保留，请复制需要的内容，重新打开核对后再保存。`);
+  }
+  return { "X-RigPilot-Edit-Revision": revision };
 }
 
 function beginResourceSave(button) {
@@ -10168,7 +11116,7 @@ function beginResourceSave(button) {
 }
 
 function openWalletDialog(wallet = null) {
-  resetResourceEditor($("#createWalletButton"));
+  resetResourceEditor($("#createWalletButton"), wallet);
   $("#walletForm").reset();
   $("#walletError").textContent = "";
   state.editingWalletId = wallet?.id || null;
@@ -10229,6 +11177,7 @@ async function saveWallet() {
     const editingId = state.editingWalletId;
     const result = await api(editingId ? `/api/wallets/${encodeURIComponent(editingId)}` : "/api/wallets", {
       method: editingId ? "PUT" : "POST",
+      headers: editorHeaders(button, editingId, state.wallets),
       body: {
         name: $("#walletName").value.trim(),
         coin: $("#walletCoin").value.trim(),
@@ -10420,9 +11369,12 @@ function presetMatchesPlatform(adapter, platform, options) {
     && (cuda === "auto" || entry === "miner-" + cuda);
 }
 
-function importedDeviceIssue(agent, adapter, options) {
+function importedDeviceIssue(agent, adapter, options, secondary = null) {
   if (!adapter) return "适配版本或对应平台包不可用";
   const caps = Array.isArray(agent?.capabilities) ? agent.capabilities : [];
+  if (secondary && (!agentVersionAtLeast(agent.agent_version, [0,9,8])
+      || !caps.includes("managed_mining.flight_scripts.srb_dual.v1")
+      || !caps.includes("managed_mining.flight_scripts.v2"))) return "脚本双挖需要 Agent 0.9.8+ 及双挖能力";
   if (adapter.requires_v2 && (!agentVersionAtLeast(agent?.agent_version, [0,9,7])
       || !caps.includes("managed_mining.flight_scripts.v2"))) return "此版本和算法需 Agent 0.9.7+ 并上报新版适配脚本能力";
   if (!agentVersionAtLeast(agent?.agent_version, [0,9,6]) || !caps.includes("managed_mining.flight_scripts.v1")
@@ -10433,12 +11385,18 @@ function importedDeviceIssue(agent, adapter, options) {
   if (options && Object.keys(options).length && !presetMatchesPlatform(adapter, agent.os_family, options)) {
     return "此平台绑定的程序与所选参数不匹配";
   }
+  if (secondary?.miner_type === "imported") {
+    const error = importedDeviceIssue(agent, importedByProfile(secondary.miner_profile), secondary.extra_config);
+    if (error) return "第二矿工 · " + error;
+  } else if (secondary && !scriptSecondaryPlatforms(secondary).includes(agent.os_family)) {
+    return "第二矿工没有匹配的平台包";
+  }
   return "";
 }
 
-function importedAvailability(adapter, options) {
+function importedAvailability(adapter, options, secondary = null) {
   const agents = state.agents || [];
-  const count = agents.filter((agent) => !importedDeviceIssue(agent, adapter, options)).length;
+  const count = agents.filter((agent) => !importedDeviceIssue(agent, adapter, options, secondary)).length;
   return agents.length ? `平台及能力匹配 ${count} / ${agents.length} 台` : "暂无设备可核对";
 }
 
@@ -10449,12 +11407,79 @@ function importedFlightIssue(sheet) {
   if (!adapter || adapter.release !== sheet.miner_version || adapter.algorithm.toLowerCase() !== String(sheet.algorithm).toLowerCase()
       || (sheet.script_origin && adapter.origin!==sheet.script_origin)
       || (sheet.script_key && adapter.script_key!==sheet.script_key)
+      || (sheet.script_sha256 && adapter.script_sha256!==sheet.script_sha256)
       || !adapter.coins.includes(String(sheet.coin || "").toUpperCase())) {
     return "原脚本、算法、币种或软件包不可用，请核对软件库";
   }
-  if (sheet.secondary || sheet.gpu_oc || sheet.device_indices?.length || sheet.execution_mode === "wsl") {
-    return "适配脚本仅支持主矿工原生运行，不允许双挖、选卡或矿工 OC";
+  if (sheet.gpu_oc || sheet.execution_mode === "wsl") return "适配脚本仅支持原生运行，不接管矿工 OC";
+  if (!sheet.secondary) return sheet.device_indices?.length || sheet.secondary_mode === "independent" ? "脚本单挖配置无效" : "";
+  if (adapter.launch.preset !== "srbminer") return "仅 SRBMiner 脚本支持双挖";
+  return scriptDualIssue(sheet, sheet.secondary, sheet.secondary_mode || "integrated");
+}
+
+// Both script legs must resolve to the same target OS. An integrated pair
+// shares an executable, but its two algorithm profiles have different IDs.
+function scriptSecondaryPlatforms(leg) {
+  if (leg.miner_type === "imported") {
+    const adapter = importedByProfile(leg.miner_profile);
+    return Object.keys(adapter?.platforms || {}).filter(os => presetMatchesPlatform(adapter, os, leg.extra_config || {}));
   }
+  const entry = managedVersionEntry(leg.miner_type, leg.miner_version);
+  const available = platform => {
+    const asset = managedVersionAsset(entry, platform);
+    return asset && asset.available !== false;
+  };
+  return ["windows", "linux"].filter(os => {
+    if (leg.miner_type !== "pearlminer") return available(os);
+    const backend = leg.extra_config?.gpu_backend || "auto";
+    if (os === "windows") return backend !== "amd" && available(os);
+    return (backend !== "amd" && (available("linux-nvidia") || available("linux")))
+      || (backend !== "nvidia" && available("linux-amd"));
+  });
+}
+
+function integratedScriptChoices(primary) {
+  if (primary?.launch.preset !== "srbminer") return [];
+  return importedMinerVersions().filter(row => row.launch.preset === "srbminer"
+    && row.script_key === primary.script_key && row.script_sha256 === primary.script_sha256
+    && row.algorithm !== primary.algorithm && versionChoice(row) === versionChoice(primary)
+    && Object.keys(primary.platforms).some(os => row.platforms[os] && row.programs[os] === primary.programs[os])
+    && srbDualPairSupported(primary.algorithm, row.algorithm, primary.resource, row.resource));
+}
+
+function scriptDualIssue(primary, secondary, mode) {
+  const first = importedByProfile(primary.miner_profile);
+  const second = secondary.miner_type === "imported" ? importedByProfile(secondary.miner_profile) : null;
+  if (first?.launch.preset !== "srbminer" || !["integrated","independent"].includes(mode)
+      || secondary.execution_mode === "wsl" || secondary.secondary || secondary.gpu_oc) {
+    return "脚本双挖仅支持以 SRBMiner 脚本为主的原生任务";
+  }
+  if (secondary.miner_type === "imported") {
+    const issue = importedFlightIssue({...secondary, device_indices:[]});
+    if (issue || second?.launch.format !== "preset") return "第二矿工 · " + (issue || "请选择原生脚本");
+  } else if (!minerAdapterDefinition(secondary.miner_type) || !secondary.miner_version
+      || !managedVersionIsAvailable(secondary.miner_type, secondary.miner_version)) {
+    return "第二矿工或版本不可用，请重新选择";
+  }
+  const indices = primary.device_indices || [], peers = secondary.device_indices || [];
+  const valid = list => Array.isArray(list) && list.every(i => Number.isInteger(i) && i >= 0 && i < 32)
+    && new Set(list).size === list.length;
+  if (!valid(indices) || !valid(peers)) return "独立双挖需要有效且唯一的 GPU 索引";
+  if (mode === "integrated") {
+    if (indices.length || peers.length || !integratedScriptChoices(first).some(row => row.miner_profile === second?.miner_profile)) {
+      return "同进程双挖需要相同脚本、来源、版本与平台，请核对算法组合";
+    }
+    return "";
+  }
+  if (!scriptSecondaryPlatforms(secondary).some(os => first.platforms[os])) return "主挖与第二矿工没有共同支持的系统";
+  const resource = second?.resource || (secondary.miner_type === "xmrig" ? "cpu" :
+    minerAdapterAlgorithmResource(secondary.miner_type, secondary.algorithm, secondary.extra_config?.resource_kind));
+  if (!["cpu", "gpu"].includes(resource)) return "请确认第二矿工的算法和资源";
+  if (first.resource !== "gpu" || resource !== "gpu") {
+    return indices.length || peers.length ? "仅两个独立的 GPU 矿工可在脚本双挖中指定显卡" : "";
+  }
+  if ((second?.launch.preset || secondary.miner_type) !== "srbminer") return "两路独立 GPU 挖矿需要使用支持指定显卡的 SRBMiner";
+  if (!indices.length || !peers.length || indices.some(index => peers.includes(index))) return "请为两路 GPU 分别填写互不重叠的显卡索引";
   return "";
 }
 
@@ -10471,7 +11496,7 @@ function readPresetOptions(elements, kind) {
   const set = (name, value, fallback) => {
     if (value !== fallback || saved.has(name)) options[name] = value;
   };
-  for (const input of $$("[data-adapter-option]", adapterOptionContainer("flight"))) {
+  for (const input of $$("[data-adapter-option]", adapterOptionContainer(elements.prefix || "flight"))) {
     if (input.disabled) continue;
     const key=input.dataset.adapterOption;
     if (input.type === "checkbox") set(key, input.checked, false);
@@ -10528,8 +11553,9 @@ function validatePresetOptions(adapter, options) {
 }
 
 function syncPresetFields(elements, adapter) {
+  const prefix = elements.prefix;
   const preset = adapter?.launch.format === "preset" ? adapter.launch.preset : "";
-  const info = $("#flightScriptInfo");
+  const info = $(`#${prefix}ScriptInfo`);
   if (elements.extraArgs.dataset.placeholder == null) elements.extraArgs.dataset.placeholder = elements.extraArgs.placeholder;
   elements.extraArgs.placeholder = elements.extraArgs.dataset.placeholder;
   info.classList.toggle("hidden", !adapter);
@@ -10538,10 +11564,10 @@ function syncPresetFields(elements, adapter) {
   if (adapter) {
     info.innerHTML = `<strong>${escapeHtml(adapter.name)} ${escapeHtml(adapter.release)}</strong>
       <span>${escapeHtml(scriptVersionText(adapter))} · ${escapeHtml(adapter.algorithm)}</span>
-      <small>需 Agent ${adapter.requires_v2 ? "0.9.7" : "0.9.6"} 及以上。${preset ? "采用原生单挖，TLS 由矿池协议决定。" : "脚本负责启动和统计，不支持自定义参数。"}</small>`;
+      <small>${preset ? "使用本机原生程序，TLS 由矿池协议决定。" : "脚本负责启动和统计，不支持自定义参数。"}</small>`;
   }
   const pearl = preset === "pearlminer";
-  const pearlHints = $$("#flightPearlGpuFields .field-hint");
+  const pearlHints = $$(`#${prefix}PearlGpuFields .field-hint`);
   pearlHints.forEach((hint, i) => {
     if (!hint.dataset.initial) hint.dataset.initial = hint.textContent;
     hint.textContent = !pearl ? hint.dataset.initial : i === 0
@@ -10554,12 +11580,12 @@ function syncPresetFields(elements, adapter) {
         presetMatchesPlatform(adapter, os, {[key]:option.value}));
     }
   }
-  $("#flightPearlGpuFields").classList.toggle("hidden", !pearl);
+  $(`#${prefix}PearlGpuFields`).classList.toggle("hidden", !pearl);
   elements.gpuBackend.disabled = !pearl;
   const amd = pearl && elements.gpuBackend.value === "amd";
   if (amd) elements.cudaVariant.value = "auto";
   elements.cudaVariant.disabled = !pearl || amd;
-  $("#flightCudaVariantField").classList.toggle("hidden", amd);
+  $(`#${prefix}CudaVariantField`).classList.toggle("hidden", amd);
   if (!adapter) {
     info.innerHTML="";
     delete info.dataset.script;
@@ -10567,43 +11593,47 @@ function syncPresetFields(elements, adapter) {
   }
   info.dataset.script=adapter.script_key;
   elements.extraArgs.disabled = !preset;
-  $("#flightExtraArgsField").classList.toggle("hidden", !preset);
+  $(`#${prefix}ExtraArgsField`).classList.toggle("hidden", !preset);
   if (preset) {
     const example = {srbminer:"--hashrate-report-interval 30", xmrig:"--print-time=30", pearlminer:adapter.algorithm==="pearlhash"?"--startup-bench":""}[preset];
     elements.extraArgs.placeholder = example ? "例如 " + example : "留空使用此算法的默认设置";
-    $("#flightExtraArgsField").querySelectorAll(".field-hint")[1].textContent =
+    $(`#${prefix}ExtraArgsField`).querySelectorAll(".field-hint")[1].textContent =
       "按当前软件校验。连接、身份、配置路径、API 和超频由系统管理，不可在此覆盖。";
   }
-  syncCpuRandomxFields("flight", preset);
+  syncCpuRandomxFields(prefix, preset);
   if (preset === "srbminer" && adapter.resource==="cpu") {
-    $("#flightCpuRandomxHeading").textContent="CPU / "+adapter.algorithm;
-    $("#flightCpuThreadsHint").textContent = "留空自动分配。手动指定线程时，请清空“减少 CPU 线程数”。";
-    $("#flightCpuRandomxHint").textContent = "使用 SRBMiner 的 CPU 模式。参数仅适用于当前算法。";
+    $(`#${prefix}CpuRandomxHeading`).textContent="CPU / "+adapter.algorithm;
+    $(`#${prefix}CpuThreadsHint`).textContent = "留空自动分配。手动指定线程时，请清空“减少 CPU 线程数”。";
+    $(`#${prefix}CpuRandomxHint`).textContent = "使用 SRBMiner 的 CPU 模式。参数仅适用于当前算法。";
   }
   if (preset === "xmrig") {
-    $("#flightCpuRandomxHint").textContent = "按当前 XMRig 脚本的线程与内存设置运行";
+    $(`#${prefix}CpuRandomxHint`).textContent = "按当前 XMRig 脚本的线程与内存设置运行";
     elements.cpuHint.placeholder = "自动";
   }
 }
 
 function selectScriptProfile(elements, selectedVersion, resetVersion, preserveAlgorithm) {
+  const prefix = elements.prefix || "flight";
   const current = importedByProfile(elements.type.value);
   if (!current) return null;
-  const candidates = importedMinerVersions().filter(v=>v.script_key===current.script_key);
+  const integrated = prefix === "flightSecondary" && usesIntegratedSrbDual();
+  const candidates = integrated ? integratedScriptChoices(importedByProfile($("#flightMinerType").value))
+    : importedMinerVersions().filter(v=>v.script_key===current.script_key);
   // Restore only within the original source, even if the other channel has the same number.
   const explicit = selectedVersion && current.origin==="github" && !selectedVersion.startsWith("github:")
     ? "github:"+selectedVersion : selectedVersion;
-  const key = explicit || (!resetVersion && elements.version.value) || versionChoice(current);
+  const key = integrated ? $("#flightMinerVersion").value
+    : explicit || (!resetVersion && elements.version.value) || versionChoice(current);
   const algorithms = candidates.filter(v=>versionChoice(v)===key);
   const desired = preserveAlgorithm ? elements.algorithm.value : current.algorithm;
   const match = algorithms.find(v=>v.algorithm===desired);
   const adapter = match || algorithms[0];
-  if (!adapter || (selectedVersion && adapter.origin!==current.origin)) return null;
+  if (!adapter || (!integrated && selectedVersion && adapter.origin!==current.origin)) return null;
   const missing = Boolean(preserveAlgorithm && desired && !match);
   const previous = elements.type.dataset;
   if (!resetVersion && previous.scriptKey===adapter.script_key && previous.scriptSha!==adapter.script_sha256) return null;
   if (previous.scriptKey===adapter.script_key && previous.currentAlgorithm && previous.currentAlgorithm!==adapter.algorithm) {
-    setManagedExtra("flight",{});
+    setManagedExtra(prefix,{});
   }
   previous.scriptKey=adapter.script_key;
   previous.scriptSha=adapter.script_sha256;
@@ -10615,7 +11645,7 @@ function selectScriptProfile(elements, selectedVersion, resetVersion, preserveAl
   elements.version.innerHTML=scriptReleaseOptions(candidates);
   if (elements.version.dataset) elements.version.dataset.renderedVersions=elements.version.innerHTML;
   elements.version.value=key;
-  elements.version.disabled=candidates.every(v=>versionChoice(v)===key);
+  elements.version.disabled=integrated || candidates.every(v=>versionChoice(v)===key);
   elements.algorithm.innerHTML=(missing ? '<option value="">请重新选择算法</option>' : '') + algorithms.map(a=>
     `<option value="${escapeHtml(a.algorithm)}">${escapeHtml(a.algorithm)} · ${escapeHtml(a.resource.toUpperCase())}</option>`).join("");
   elements.algorithm.value=missing ? "" : adapter.algorithm;
@@ -10625,34 +11655,40 @@ function selectScriptProfile(elements, selectedVersion, resetVersion, preserveAl
 }
 
 function syncImportedLeg(elements, selectedVersion, resetVersion, preserveAlgorithm) {
+  const prefix = elements.prefix;
   const profile=elements.type.value;
   const imported=profile.startsWith("imported-");
   const secondary=$("#flightSecondaryEnabled");
-  secondary.disabled=imported;
-  secondary.closest(".flight-editor-add-row")?.classList.toggle("hidden",imported);
-  $("#flightPoolPassword").disabled=false;
-  const hint=$("#flightPackageHint");
+  if (prefix === "flight") {
+    const canDual = !imported || importedByProfile(profile)?.launch.preset === "srbminer";
+    secondary.disabled = !canDual;
+    secondary.closest(".flight-editor-add-row")?.classList.toggle("hidden", !canDual);
+    if (!canDual && secondary.checked) setSecondaryEnabled(false);
+    $("#flightSecondaryHint").textContent = imported
+      ? "同一进程运行两个算法，或选择独立第二矿工。需 Agent 0.9.8 及以上。"
+      : "可使用受支持矿工的同进程双挖，或启动第二个独立托管矿工进程。";
+  }
+  $(`#${prefix}PoolPassword`).disabled=false;
+  const hint=$(`#${prefix}PackageHint`);
   if (hint.dataset.original==null) hint.dataset.original=hint.textContent;
   hint.textContent=imported?"设备按系统使用已绑定的原包。":hint.dataset.original;
-  const field=$("#flightAlgorithmField");
+  const field=$(`#${prefix}AlgorithmField`);
   const algorithmHint=field.querySelector("small");
   if (algorithmHint.dataset.original==null) algorithmHint.dataset.original=algorithmHint.textContent;
-  if (imported) $("#flightSoftwareGrid").append(field);
+  if (imported) $(`#${prefix}SoftwareGrid`).append(field);
   else {
-    $("#flightAdvanced .inline-grid").prepend(field);
+    $(`#${prefix}Advanced .inline-grid`).prepend(field);
     algorithmHint.textContent=algorithmHint.dataset.original;
   }
-  $("#flightSoftwareGrid").classList.toggle("script-choice",imported);
+  $(`#${prefix}SoftwareGrid`).classList.toggle("script-choice",imported);
   if (!imported) {
     for (const key of ["imported","scriptSha","scriptKey","scriptResource","currentAlgorithm"]) delete elements.type.dataset[key];
     delete elements.version.dataset.renderedVersions;
     elements.version.disabled=false;
     elements.algorithm.setCustomValidity("");
     syncPresetFields(elements,null);
-    $("#flightSecondaryHint").textContent="可使用受支持矿工的同进程双挖，或启动第二个独立托管矿工进程。";
     return false;
   }
-  if (secondary.checked) setSecondaryEnabled(false);
   elements.type.dataset.imported="true";
   const oldAlgorithm=elements.type.dataset.currentAlgorithm;
   const oldCoin=elements.coin.value;
@@ -10665,47 +11701,48 @@ function syncImportedLeg(elements, selectedVersion, resetVersion, preserveAlgori
     elements.version.innerHTML=`<option>${escapeHtml(selectedVersion || "暂无可用版本")}</option>`;
     elements.algorithm.innerHTML='<option value="">暂无可用算法</option>';
     elements.algorithm.setCustomValidity("");
-    $("#flightMinerVersionHint").textContent=waiting ? scriptVersionText(waiting) : "适配脚本不可用或已更新，请重新打开。";
+    $(`#${prefix}MinerVersionHint`).textContent=waiting ? scriptVersionText(waiting) : "适配脚本不可用或已更新，请重新打开。";
     hint.textContent=waiting ? catalogStatus(waiting) || "请刷新目录或先绑定适用原包。" : "请核对软件库。";
     elements.wallet.setCustomValidity("请重新核对适配脚本");
-    renderManagedVersionCompatibility("flight");
+    renderManagedVersionCompatibility(prefix);
     return true;
   }
-  elements.devices.value="";
+  // Independent GPU assignment is resolved only after both legs are selected.
+  if (!secondary.checked || usesIntegratedSrbDual()) elements.devices.value="";
   elements.devices.disabled=true;
   const coins=adapter.coins;
   algorithmHint.textContent=elements.algorithm.value?"支持币种 "+coins.join(" / "):"此版本不支持原算法，请重新选择。";
   const walletCoin=()=>elements.wallet.selectedOptions[0]?.dataset.coin?.toUpperCase();
   if (!coins.includes(walletCoin()) && !selectedVersion) {
     const option=[...elements.wallet.options].find(o=>coins.includes(o.dataset.coin?.toUpperCase()));
-    if (option) elements.wallet.value=option.value;
+    elements.wallet.value=option?.value || "";
   }
   elements.wallet.setCustomValidity(coins.includes(walletCoin()) ? "" : "请选择 "+coins.join(" / ")+" 钱包");
-  syncFlightCoin("#flightWallet","#flightCoin");
+  syncFlightCoin(`#${prefix}Wallet`,`#${prefix}Coin`);
   if (!selectedVersion && oldAlgorithm && oldAlgorithm!==adapter.algorithm
-      && (oldCoin!==elements.coin.value || scriptPoolReason(adapter,$("#flightPool").value))) {
-    $("#flightSavedPool").value="";
-    $("#flightPool").value="";
-    $("#flightPoolPassword").value=adapter.launch.flags.password ? "x" : "";
-    delete $("#flightPoolPassword").dataset.dirty;
+      && (oldCoin!==elements.coin.value || scriptPoolReason(adapter,$(`#${prefix}Pool`).value))) {
+    $(`#${prefix}SavedPool`).value="";
+    $(`#${prefix}Pool`).value="";
+    $(`#${prefix}PoolPassword`).value=adapter.launch.flags.password ? "x" : "";
+    delete $(`#${prefix}PoolPassword`).dataset.dirty;
   }
   syncPresetFields(elements, adapter);
-  syncManagedExecutionMode("flight");
+  syncManagedExecutionMode(prefix);
   syncFlightGpuOcVisibility();
-  $("#flightDeviceIndicesHint").textContent = "适配脚本由矿工选择设备，无法在此指定编号。";
-  $("#flightMinerVersionHint").textContent = adapter ? scriptVersionText(adapter) : "此适配暂不可用";
-  $("#flightExecutionModeHint").textContent = "按目标系统选择 Windows 或 Linux x64 原生软件包。";
+  $(`#${prefix}DeviceIndicesHint`).textContent = "适配脚本由矿工选择设备，无法在此指定编号。";
+  $(`#${prefix}MinerVersionHint`).textContent = adapter ? scriptVersionText(adapter) : "此适配暂不可用";
+  $(`#${prefix}ExecutionModeHint`).textContent = "按目标系统选择 Windows 或 Linux x64 原生软件包。";
   const password = !!adapter?.launch?.flags?.password;
-  $("#flightPoolPasswordField").classList.toggle("hidden", !password);
-  $("#flightPoolPassword").disabled = !password;
-  if (!password) $("#flightPoolPassword").value = "";
-  $("#flightPoolLabelText").textContent = "矿池地址";
+  $(`#${prefix}PoolPasswordField`).classList.toggle("hidden", !password);
+  $(`#${prefix}PoolPassword`).disabled = !password;
+  if (!password) $(`#${prefix}PoolPassword`).value = "";
+  $(`#${prefix}PoolLabelText`).textContent = "矿池地址";
   const pf=adapter.launch.preset==="pearlminer";
-  $("#flightPool").placeholder = pf && adapter.algorithm==="proxima" ? "pearl://pool.example.test:3333"
+  $(`#${prefix}Pool`).placeholder = pf && adapter.algorithm==="proxima" ? "pearl://pool.example.test:3333"
     : pf && adapter.algorithm==="tenrai" ? "stratum+tls://pool.example.test:4444" : "stratum+tcp://pool.example.test:3333";
-  $("#flightPoolHint").textContent=scriptPoolHint(adapter);
-  renderManagedVersionCompatibility("flight");
-  syncManagedProtocolUI("flight");
+  $(`#${prefix}PoolHint`).textContent=scriptPoolHint(adapter);
+  renderManagedVersionCompatibility(prefix);
+  syncManagedProtocolUI(prefix);
   return true;
 }
 
@@ -10743,10 +11780,13 @@ function buildImportedLeg(elements) {
       || adapter.script_sha256 !== elements.type.dataset.scriptSha || elements.version.dataset?.catalogMissing === "true") {
     throw new Error("适配版本已变化，请关闭后重新核对软件库。");
   }
-  if ($("#flightSecondaryEnabled").checked || elements.executionMode.value !== "native") {
-    throw new Error("适配脚本仅支持单个原生主矿工。");
+  const prefix = elements.prefix || "flight";
+  const dual = $("#flightSecondaryEnabled").checked;
+  if (elements.executionMode.value !== "native" || (dual &&
+      (adapter.launch.format !== "preset" || (prefix === "flight" && adapter.launch.preset !== "srbminer")))) {
+    throw new Error("脚本双挖需要 SRBMiner 原生主矿工。");
   }
-  const pool = $("#flightPool").value.trim();
+  const pool = $(`#${prefix}Pool`).value.trim();
   const poolError=scriptPoolReason(adapter,pool);
   if (poolError) throw new Error(poolError);
   const coin=elements.wallet.selectedOptions[0]?.dataset.coin?.toUpperCase() || "";
@@ -10763,8 +11803,9 @@ function buildImportedLeg(elements) {
     miner_package_id:null, execution_mode:"native", algorithm:adapter.algorithm,
     coin,
     wallet_id:elements.wallet.value, pool_url:pool,
-    pool_password:adapter.launch?.flags?.password ? $("#flightPoolPassword").value : "",
-    device_indices:[], extra_config:options,
+    pool_password:adapter.launch?.flags?.password ? $(`#${prefix}PoolPassword`).value : "",
+    device_indices:dual && !elements.devices.disabled ? parseDeviceIndices(`#${prefix}DeviceIndices`, "GPU 索引") : [],
+    extra_config:options,
   };
 }
 
@@ -11559,7 +12600,10 @@ function populateManagedMinerTypeSelect(prefix, selectedType = "") {
     const minerType = String(adapter.miner_type || "").trim().toLowerCase();
     return `<option value="${escapeHtml(minerType)}" data-adapter-id="${escapeHtml(adapter.adapter_id || "")}">${escapeHtml(minerAdapterOptionLabel(adapter))}</option>`;
   }).join("");
-  const imports = prefix === "flight" && state.minerScripts?.length ? importedMinerVersions() : [];
+  const canChooseScript = prefix === "flight" || ($("#flightMinerType").value.startsWith("imported-")
+    && importedByProfile($("#flightMinerType").value)?.launch.preset === "srbminer");
+  const imports = canChooseScript && state.minerScripts?.length
+    ? importedMinerVersions().filter(item => prefix === "flight" || item.launch.format === "preset") : [];
   const pending = prefix==="flight" && !state.minerScriptsStale ? (state.minerScripts || []).filter(s=>!imports.some(v=>v.script_key===s.key)) : [];
   let restored = "";
   if (imports.length || pending.length) {
@@ -11643,6 +12687,7 @@ function algorithmVersionReason(spec, version) {
 
 function managedLegResource(prefix) {
   const elements = managedLegElements(prefix);
+  if (elements.type.value.startsWith("imported-")) return importedByProfile(elements.type.value)?.resource || "";
   return minerAdapterAlgorithmResource(elements.type.value, effectiveFlightAlgorithm(prefix), adapterSchemaOptionValue(prefix, "resource_kind", ""));
 }
 
@@ -11900,6 +12945,7 @@ function syncFlightCoin(walletSelector, coinSelector) {
 
 function managedLegElements(prefix) {
   return {
+    prefix,
     type: $(`#${prefix}MinerType`),
     version: $(`#${prefix}MinerVersion`),
     wallet: $(`#${prefix}Wallet`),
@@ -11927,7 +12973,9 @@ function effectiveFlightAlgorithm(prefix) {
 }
 
 function managedLegUsesCpuRandomX(prefix) {
-  return managedLegElements(prefix).type.value === "xmrig" || managedLegResource(prefix) === "cpu";
+  const type = managedLegElements(prefix).type.value;
+  // Imported options are projected from the verified preset, never a generic CPU flag.
+  return !type.startsWith("imported-") && (type === "xmrig" || managedLegResource(prefix) === "cpu");
 }
 
 function syncCpuRandomxFields(prefix, preset = "") {
@@ -11967,7 +13015,8 @@ function syncCpuRandomxFields(prefix, preset = "") {
 
 function managedLegSupportsWsl(prefix) {
   const elements = managedLegElements(prefix);
-  if (!elements.executionMode || usesIntegratedSrbDual()) return false;
+  if (!elements.executionMode || usesIntegratedSrbDual()
+      || (prefix === "flightSecondary" && $("#flightMinerType").value.startsWith("imported-"))) return false;
   return minerAdapterHasCapability(elements.type.value, "wsl_gpu")
     && managedLegResource(prefix) === "gpu";
 }
@@ -12052,14 +13101,132 @@ function syncSecondaryMinerVersion() {
   }
   const primary = $("#flightMinerVersion").value;
   const primaryType = $("#flightMinerType").value;
+  if (primaryType.startsWith("imported-")) {
+    syncSecondaryMode({ preserveAlgorithm: true });
+    return;
+  }
   if (!primary || !minerAdapterHasCapability(primaryType, "integrated_dual") || $("#flightSecondaryMinerType").value !== primaryType) return;
   populateManagedVersionSelect("flightSecondary", primary, false);
   $("#flightSecondaryMinerVersion").value = primary;
   $("#flightSecondaryMinerVersion").disabled = true;
 }
 
+// A script may select GPUs only when two independent SRBMiner GPU jobs
+// need a partition. Keep the original controls so the modal and validation
+// always read the same indices; clear them as soon as the partition ends.
+function syncScriptGpuSplit() {
+  const primary = $("#flightMinerType");
+  const primaryScript = primary.value.startsWith("imported-");
+  const secondary = $("#flightSecondaryMinerType");
+  const independent = primaryScript && $("#flightSecondaryEnabled").checked && flightSecondaryMode() === "independent";
+  const gpuPair = independent && managedLegResource("flight") === "gpu" && managedLegResource("flightSecondary") === "gpu";
+  const canSplit = gpuPair && (secondary.value === "srbminer" || importedByProfile(secondary.value)?.launch.preset === "srbminer");
+  for (const prefix of ["flight","flightSecondary"]) {
+    const indices = $(`#${prefix}DeviceIndices`);
+    const field = indices.closest("label");
+    if (!field) continue;
+    if (canSplit) {
+      field.firstChild.textContent = "GPU 索引（必填）";
+      field.classList.add("flight-job-core-only","script-split-field");
+      $(`#${prefix}MinerVersionCompatibility`).after(field);
+      $(`#${prefix}DeviceIndicesHint`).textContent = "两个进程分别指定显卡，GPU 索引不能重叠。";
+      indices.disabled = false;
+      indices.required = true;
+    } else {
+      if (field.classList.contains("script-split-field")) {
+        field.classList.remove("flight-job-core-only","script-split-field");
+        field.firstChild.textContent = "GPU 索引（可选）";
+        $(`#${prefix}Advanced .inline-grid`).append(field);
+        indices.value = "";
+        indices.required = false;
+      }
+      if (primaryScript) {
+        indices.value = "";
+        indices.disabled = true;
+        $(`#${prefix}DeviceIndicesHint`).textContent = "只有两个独立 GPU 任务需要指定显卡。";
+      }
+    }
+  }
+  if (independent) $("#flightSecondaryModeHint").textContent = gpuPair
+    ? (canSplit ? "两个独立 GPU 进程，分别指定显卡。" : "主挖已使用 GPU。请选择 CPU 矿工，或使用可分配显卡的 SRBMiner。")
+    : "启动两个独立进程。第二矿工可单独选择软件、版本和参数。";
+}
+
+function resetScriptSecondary() {
+  const fields = managedLegElements("flightSecondary");
+  const primary = importedByProfile($("#flightMinerType").value);
+  const mode = $("#flightSecondaryMode");
+  mode.value = primary?.launch.preset === "srbminer" && integratedScriptChoices(primary).length
+    ? "integrated" : "independent";
+  const fallback = primary?.resource === "gpu" ? "xmrig" : "pearlminer";
+  // A disabled choice from the previous primary may become available again.
+  for (const option of mode.options) option.disabled = false;
+  populateManagedMinerTypeSelect("flightSecondary", fallback);
+  setManagedExtra("flightSecondary");
+  fields.algorithm.setCustomValidity("");
+  fields.wallet.setCustomValidity("");
+  $("#flightSecondarySavedPool").value = "";
+  $("#flightSecondaryPool").value = "";
+  $("#flightSecondaryPoolPassword").value = "x";
+  delete $("#flightSecondaryPoolPassword").dataset.dirty;
+  syncScriptGpuSplit();
+}
+
+function syncScriptSecondary(primary, {preserveAlgorithm, selectedVersion, resetVersion}) {
+  const mode = $("#flightSecondaryMode");
+  const option = [...mode.options].find(row => row.value === "integrated");
+  const choices = integratedScriptChoices(primary);
+  const fields = managedLegElements("flightSecondary");
+  const integrated = mode.value === "integrated";
+  option.disabled = !choices.length && !integrated;
+  option.textContent = "SRBMiner 同进程双挖";
+  const hint = $("#flightSecondaryModeHint");
+  const current = fields.type.value;
+  if (integrated) {
+    const target = choices.find(row => preserveAlgorithm && row.algorithm === fields.algorithm.value)
+      || choices.find(row => state.wallets.some(w => row.coins.includes(w.coin?.toUpperCase())))
+      || choices[0];
+    hint.textContent = choices.length
+      ? "共用主挖程序、版本与来源。第二路只列出当前版本支持的组合。"
+      : "当前版本没有可用组合，请更换主挖算法或选择独立模式。";
+    const profile = target?.miner_profile || primary.miner_profile;
+    if (!selectedVersion && importedByProfile(current)?.script_key !== primary.script_key) {
+      preserveAlgorithm = false;
+      setManagedExtra("flightSecondary");
+      $("#flightSecondaryPool").value = "";
+      $("#flightSecondaryPoolPassword").value = "x";
+      $("#flightSecondarySavedPool").value = "";
+      delete $("#flightSecondaryPoolPassword").dataset.dirty;
+    }
+    populateManagedMinerTypeSelect("flightSecondary", profile);
+  } else {
+    populateManagedMinerTypeSelect("flightSecondary", current);
+  }
+  fields.type.disabled = integrated;
+  syncManagedLeg("flightSecondary", {preserveAlgorithm, selectedVersion, resetVersion});
+  if (integrated) {
+    fields.version.disabled = true;
+    $("#flightSecondaryMinerVersionHint").textContent = "跟随主挖的 SRBMiner 版本";
+  } else if (!fields.type.value.startsWith("imported-")) {
+    fields.version.disabled = false;
+    $("#flightSecondaryMinerVersionHint").textContent = "第二矿工独立选版。";
+  }
+  syncManagedExecutionMode("flight");
+  syncManagedExtraArgsHint("flight");
+  syncManagedExtraArgsHint("flightSecondary");
+  syncScriptGpuSplit();
+  renderManagedVersionCompatibility("flight");
+}
+
 function syncSecondaryMode({ preserveAlgorithm = false, selectedVersion = "", resetVersion = false } = {}) {
-  $("#flightSecondaryHint").textContent = "可使用受支持矿工的同进程双挖，或启动第二个独立托管矿工进程。";
+  const script = $("#flightMinerType").value.startsWith("imported-")
+    ? importedByProfile($("#flightMinerType").value) : null;
+  if (script?.launch.preset === "srbminer" && $("#flightSecondaryEnabled").checked) {
+    syncScriptSecondary(script,{ preserveAlgorithm, selectedVersion, resetVersion });
+    return;
+  }
+  if (script) syncScriptGpuSplit();
+  if (!script) $("#flightSecondaryHint").textContent = "可使用受支持矿工的同进程双挖，或启动第二个独立托管矿工进程。";
   if (!$("#flightSecondaryEnabled").checked) {
     syncManagedExecutionMode("flight");
     renderManagedVersionCompatibility("flight");
@@ -12117,6 +13284,12 @@ function syncManagedExtraArgsHint(prefix) {
   if (!hint) return;
   const integrated = usesIntegratedSrbDual();
   const primaryType = $("#flightMinerType").value;
+  if (primaryType.startsWith("imported-")) {
+    hint.textContent = integrated
+      ? "两路共享一个进程。程序级选项只需填写一次，避免重复。"
+      : "仅传入当前进程。连接、身份、API 和超频由系统管理。";
+    return;
+  }
   const primaryName = minerAdapterDefinition(primaryType)?.display_name || primaryType;
   const modeHint = integrated
     ? (primaryType === "srbminer"
@@ -12137,13 +13310,13 @@ function renderManagedVersionCompatibility(prefix) {
     badge.hidden=!label;
     badge.dataset.channel=label==="官方"?"official":"test";
   };
-  output.classList.toggle("script-compat",prefix === "flight" && elements.type.value.startsWith("imported-"));
-  if (prefix === "flight" && elements.type.value.startsWith("imported-")) {
+  output.classList.toggle("script-compat",elements.type.value.startsWith("imported-"));
+  if (elements.type.value.startsWith("imported-")) {
     const adapter = importedByProfile(elements.type.value);
     const preset = adapter?.launch.format === "preset";
     const stale = adapter && elements.type.dataset.scriptSha!==adapter.script_sha256;
     mark(!stale && adapter ? adapter.label : "");
-    const hint=$("#flightPackageHint");
+    const hint=$(`#${prefix}PackageHint`);
     if (adapter && hint && !stale) {
       const script=state.minerScripts?.find(row=>row.key===adapter.script_key);
       const source=adapter.origin==="github" ? (adapter.cached ? "GitHub · 原包已缓存" : "GitHub · 保存时下载并校验原包") : "已上传的原包";
@@ -12163,10 +13336,24 @@ function renderManagedVersionCompatibility(prefix) {
       output.textContent="当前版本不支持原算法，请重新选择后核对钱包与矿池。";
       return;
     }
-    output.classList.toggle("warning", !adapter || !platforms);
-    output.innerHTML = adapter ? `<strong>${escapeHtml(platforms || "无匹配平台")}</strong>
-      <span>原生单挖 · Agent ${adapter.requires_v2 ? "0.9.7" : "0.9.6"}+ · 需适配脚本能力</span>
-      <span>${escapeHtml(importedAvailability(adapter, options))}</span>`
+    const dual = $("#flightSecondaryEnabled").checked;
+    const peer = dual && (prefix === "flight" ? "flightSecondary" : "flight");
+    const other = peer && managedLegElements(peer);
+    const otherAdapter = peer && importedByProfile(other.type.value);
+    const secondary = peer ? {
+      miner_type: otherAdapter ? "imported" : other.type.value, miner_profile: other.type.value,
+      miner_version: otherAdapter?.release || other.version.value,
+      extra_config: otherAdapter ? readPresetOptions(other, otherAdapter.launch.preset) : {gpu_backend:other.gpuBackend.value}
+    } : null;
+    const mode = dual ? (usesIntegratedSrbDual() ? "同进程双挖" : "独立双挖") : "原生单挖";
+    const peers = secondary ? scriptSecondaryPlatforms(secondary) : null;
+    const common = peers && adapter ? importedPlatforms({platforms:Object.fromEntries(
+      peers.filter(os=>adapter.platforms[os] && (!custom || compatible.includes(os))).map(os=>[os,true]))}) : platforms;
+    const required = dual ? "0.9.8" : adapter?.requires_v2 ? "0.9.7" : "0.9.6";
+    output.classList.toggle("warning", !adapter || !platforms || common === "平台包缺失");
+    output.innerHTML = adapter ? `<strong>${escapeHtml(common || "无匹配平台")}</strong>
+      <span>${mode} · Agent ${required}+${dual ? "" : " · 需适配脚本能力"}</span>
+      <span>${escapeHtml(importedAvailability(adapter, options, secondary))}</span>`
       : "<strong>当前没有可用的适配版本。请刷新 GitHub 目录，或在软件库中核对原包绑定。</strong>";
     return;
   }
@@ -12210,9 +13397,12 @@ function pearlMinerPoolUrlSupported(value) {
 function syncManagedLeg(prefix, { preserveAlgorithm = false, selectedVersion = "", resetVersion = false } = {}) {
   const elements = managedLegElements(prefix);
   const minerType = elements.type.value;
-  if (prefix === "flight" && elements.type.dataset) elements.type.dataset.currentProfile = minerType;
-  if (prefix === "flight" && (minerType.startsWith("imported-") || elements.type.dataset?.imported)) {
-    if (syncImportedLeg(elements, selectedVersion, resetVersion, preserveAlgorithm)) return;
+  if (elements.type.dataset) elements.type.dataset.currentProfile = minerType;
+  if (minerType.startsWith("imported-") || elements.type.dataset?.imported) {
+    if (syncImportedLeg(elements, selectedVersion, resetVersion, preserveAlgorithm)) {
+      if (prefix === "flightSecondary" || !selectedVersion) syncScriptGpuSplit();
+      return;
+    }
   }
   const isXmrig = minerType === "xmrig";
   const isPearl = minerType === "pearlminer";
@@ -12309,6 +13499,7 @@ function syncManagedLeg(prefix, { preserveAlgorithm = false, selectedVersion = "
   renderManagedVersionCompatibility(prefix);
   syncFlightGpuOcVisibility();
   syncManagedProtocolUI(prefix);
+  if (prefix === "flightSecondary" && $("#flightMinerType").value.startsWith("imported-")) syncScriptGpuSplit();
 }
 
 function setManagedExtra(prefix, extra = {}) {
@@ -12473,11 +13664,14 @@ function openFlightDialog(sheetId = null) {
     return;
   }
   closeFlightMinerConfig({ restoreFocus: false });
-  resetResourceEditor($("#createFlightButton"));
   $("#flightForm").reset();
-  for (const key of ["scriptKey","scriptSha","scriptResource","currentAlgorithm"]) delete $("#flightMinerType").dataset[key];
+  if ($("#flightDeviceIndices").required) syncScriptGpuSplit();
+  for (const prefix of ["flight","flightSecondary"]) {
+    for (const key of ["scriptKey","scriptSha","scriptResource","currentAlgorithm"]) delete $(`#${prefix}MinerType`).dataset[key];
+  }
   $("#flightError").textContent = "";
   const sheet = sheetId ? state.flightSheets.find((item) => item.id === sheetId) : null;
+  resetResourceEditor($("#createFlightButton"), sheet);
   state.editingFlightSheetId = sheet?.id || null;
   state.flightMigrationSourceId = null;
   state.flightHistoricalReadOnly = false;
@@ -12489,7 +13683,7 @@ function openFlightDialog(sheetId = null) {
   if (syncNote) {
     const usage = Number.isSafeInteger(sheet?.configured_device_count) ? `已配置 ${sheet.configured_device_count} 台设备。` : "";
     syncNote.textContent = sheet
-      ? `${usage}仅改名称不会下发。运行参数修改后，正在使用此表挖矿的设备会自动同步，其余设备上线并开始挖矿后同步。`
+      ? `${usage}仅改名称不会下发。运行参数修改后，已排队的同一张表将更新配置。其他设备确认正在使用此表挖矿后同步。`
       : "选择矿工、钱包和矿池。保存后可在设备详情中应用飞行表。";
   }
   $("#createFlightButton").textContent = sheet ? "保存修改" : "保存飞行表";
@@ -12537,12 +13731,13 @@ function openFlightDialog(sheetId = null) {
     }
     if (sheet.secondary) {
       const secondaryType = sheet.secondary.miner_type || "srbminer";
-      populateManagedMinerTypeSelect("flightSecondary", secondaryType);
+      const selection = secondaryType === "imported" ? sheet.secondary.miner_profile || "imported-missing" : secondaryType;
+      populateManagedMinerTypeSelect("flightSecondary", selection);
       const secondaryMode = ["integrated", "independent"].includes(sheet.secondary_mode)
         ? sheet.secondary_mode
         : "independent";
       $("#flightSecondaryMode").value = secondaryMode;
-      $("#flightSecondaryMinerType").value = secondaryType;
+      $("#flightSecondaryMinerType").value = selection;
       $("#flightSecondaryExecutionMode").value = (sheet.secondary.execution_mode || sheet.secondary_execution_mode) === "wsl" ? "wsl" : "native";
       $("#flightSecondaryWallet").value = sheet.secondary.wallet_id;
       $("#flightSecondaryPool").value = sheet.secondary.pool_url || "";
@@ -12659,7 +13854,7 @@ function editingFlightVersionIsUnchanged(prefix, minerType, minerVersion) {
 function buildManagedLeg(prefix, label) {
   const elements = managedLegElements(prefix);
   const minerType = elements.type.value;
-  if (prefix === "flight" && minerType.startsWith("imported-")) return buildImportedLeg(elements);
+  if (minerType.startsWith("imported-")) return buildImportedLeg(elements);
   if (!minerAdapterDefinition(minerType)) throw new Error(`${label}矿工 ${RETIRED_MINER_LABELS[minerType] || minerType || "未知"} 已退休或不受支持；请明确选择当前支持的矿工。`);
   const adapterOptions = minerAdapterOptionNames(minerType);
   const usesCpuRandomx = managedLegUsesCpuRandomX(prefix);
@@ -12755,7 +13950,12 @@ async function saveFlightSheet() {
     if ($("#flightSecondaryEnabled").checked) {
       secondaryMode = flightSecondaryMode();
       secondary = buildManagedLeg("flightSecondary", "副挖");
-      if (secondaryMode === "integrated") {
+      if (primary.miner_type === "imported") {
+        const issue = scriptDualIssue(primary, secondary, secondaryMode);
+        if (issue) throw new Error(issue);
+      } else if (secondary.miner_type === "imported") {
+        throw new Error("请先选择 SRBMiner 脚本作为主挖。");
+      } else if (secondaryMode === "integrated") {
         secondary.miner_version = primary.miner_version;
         validateIntegratedDualFlight(primary, secondary);
       }
@@ -12770,10 +13970,12 @@ async function saveFlightSheet() {
   const editing = state.editingFlightSheetId;
   const migrating = Boolean(!editing && state.flightMigrationSourceId);
   try {
-    if (primary.script_origin==="github") button.textContent="正在核对 GitHub 原包…";
+    const prepareGithub = primary.script_origin==="github" || secondary?.script_origin==="github";
+    if (prepareGithub) button.textContent="正在核对 GitHub 原包…";
     const result = await api(editing ? `/api/flight-sheets/${encodeURIComponent(editing)}` : "/api/flight-sheets", {
       method: editing ? "PUT" : "POST",
-      ...(primary.script_origin==="github" ? {timeoutMs:300000} : {}),
+      headers: editorHeaders(button, editing, state.flightSheets),
+      ...(prepareGithub ? {timeoutMs:300000} : {}),
       body: {
         name: $("#flightName").value.trim(),
         ...primary,
@@ -12840,11 +14042,8 @@ function openDeploy(type) {
   $("#deployTitle").textContent = "应用飞行表";
   $("#deployDescription").textContent = `选择要下发到 ${agent.name} 的飞行表。第二矿工会按飞行表模式以内置双挖或独立进程启动；Agent 会再次检查软件包、资源隔离与额外字段。`;
   $("#deploySelectLabel").firstChild.textContent = "选择飞行表";
-  $("#deploySelect").innerHTML = '<option value="">请明确选择飞行表</option>' + profiles.map((profile) => {
-    const eligibility = flightTargetEligibility(agent, profile);
-    return `<option value="${escapeHtml(profile.id)}"${eligibility.eligible ? "" : " disabled"}>${escapeHtml(profile.name)} · ${escapeHtml(profile.coin)}${profile.secondary ? ` + ${escapeHtml(profile.secondary.coin)}` : ""}${eligibility.reason ? ` · ${escapeHtml(eligibility.reason)}` : ""}</option>`;
-  }).join("");
-  $("#deploySelect").value = "";
+  state.deployView = {};
+  syncFlightChoices(false, true);
   $("#deployWarning").classList.add("hidden");
   $("#deployError").textContent = "";
   syncDeploySelection();
@@ -12852,51 +14051,145 @@ function openDeploy(type) {
 }
 
 async function submitDeploy() {
-  const agent = state.agents.find((item) => item.id === state.selectedAgent?.id) || state.selectedAgent;
-  const type = state.selectedDeployType;
+  const agent = state.agents.find(item => item.id === state.selectedAgent?.id);
+  if (!agent || state.selectedDeployType !== "flight" || state.flightRequests.has(agent.id)
+      || !$("#deployDialog").open || !state.deployView) return;
+  const {eligible, reason, revision} = syncDeploySelection();
   const profileId = $("#deploySelect").value;
-  if (!agent || type !== "flight" || !profileId) return;
-  const sheet = state.flightSheets.find((item) => item.id === profileId);
-  const versionIssue = flightSheetVersionIssue(sheet);
-  if (versionIssue) {
-    $("#deployError").textContent = `${versionIssue}。请先编辑飞行表并选择当前可用版本。`;
-    return;
-  }
-  const eligibility = syncDeploySelection();
-  if (!eligibility.eligible) { $("#deployError").textContent = eligibility.reason; return; }
-  const button = $("#submitDeployButton");
-  button.disabled = true;
+  if (!profileId) return;
+  if (!eligible) { $("#deployError").textContent = reason; return; }
+
+  const request = {epoch: state.authEpoch, view: state.deployView};
+  const current = () => state.authEpoch === request.epoch && state.deployView === request.view
+    && state.selectedAgent?.id === agent.id && $("#deployDialog").open && $("#deploySelect").value === profileId;
+  state.flightRequests.set(agent.id, request);
   $("#deployError").textContent = "";
+  syncDeploySelection();
   try {
-    await api(`/api/agents/${encodeURIComponent(agent.id)}/flight-sheets/${encodeURIComponent(profileId)}/apply`, { method: "POST" });
-    $("#deployDialog").close();
-    toast("飞行表任务已进入队列");
-    closeDrawer();
+    await api(`/api/agents/${encodeURIComponent(agent.id)}/flight-sheets/${encodeURIComponent(profileId)}/apply`, {
+      method: "POST", headers: {"X-RigPilot-Flight-Revision": revision},
+    });
+    if (request.epoch !== state.authEpoch) return;
+    if (current()) {
+      $("#deployDialog").close();
+      closeDrawer();
+    }
+    toast(`${agent.name} 的飞行表任务已进入队列`);
     await refreshAll(true);
   } catch (error) {
-    $("#deployError").textContent = error.message;
+    if (request.epoch !== state.authEpoch) return;
+    if (current()) $("#deployError").textContent = error.message;
+    else toast(`${agent.name} 的飞行表提交失败 · ${error.message}`, "error");
+    if (error.status === 409) await refreshAll(true);
   } finally {
-    syncDeploySelection();
+    if (state.flightRequests.get(agent.id) === request) {
+      state.flightRequests.delete(agent.id);
+      if (state.deployAgentId === agent.id && $("#deployDialog").open) syncDeploySelection();
+    }
   }
 }
 
 async function createUser() {
   const button = $("#createUserButton");
+  const dialog = $("#userDialog");
+  if (!dialog.open || state.user?.role !== "admin" || button.disabled) return;
+  const username = $("#newUsername").value.trim();
+  const role = $("#newRole").value;
   $("#userError").textContent = "";
-  button.disabled = true;
+  if (role === "admin" && !window.confirm(`确认将“${username}”创建为管理员？该账号可以管理用户和设备。`)) return;
+  const current = beginResourceSave(button);
+  if (!current) return;
+  const epoch = state.authEpoch;
   try {
-    await api("/api/users", { method: "POST", body: { username: $("#newUsername").value.trim(), password: $("#newPassword").value, role: $("#newRole").value } });
-    $("#userDialog").close();
-    toast("用户已创建");
+    await api("/api/users", { method: "POST", body: {username, password: $("#newPassword").value, role} });
+    if (epoch !== state.authEpoch) return;
+    if (current() && dialog.open) dialog.close();
+    toast(`用户“${username}”已创建`);
     await refreshAll(true);
   } catch (error) {
-    $("#userError").textContent = error.message;
+    if (epoch !== state.authEpoch) return;
+    if (current() && dialog.open) $("#userError").textContent = error.message;
+    else toast(`用户“${username}”创建失败 · ${error.message}`, "error");
   } finally {
-    button.disabled = false;
+    if (current()) button.disabled = false;
   }
 }
 
+function bindConsoleNavigation() {
+  const app = $("#appView");
+  const nav = $("#mainSidebar .nav-list");
+  const drawer = $("#deviceDrawer");
+  let frame = 0;
+  let opener = null;
+  const syncEdges = () => {
+    frame = 0;
+    const left = nav.scrollLeft > 1;
+    const right = nav.scrollWidth - nav.clientWidth - nav.scrollLeft > 1;
+    const clipped = left ? (right ? "both" : "start") : right ? "end" : "";
+    if (nav.dataset.clipped !== clipped) nav.dataset.clipped = clipped;
+  };
+  const queueEdges = () => { if (!frame) frame = requestAnimationFrame(syncEdges); };
+  nav.addEventListener("scroll", queueEdges, {passive:true});
+  nav.addEventListener("keydown", event => {
+    if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || event.isComposing) return;
+    const step = {ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1}[event.key];
+    if (!step && !["Home","End"].includes(event.key)) return;
+    const items = $$(".nav-item", nav).filter(button => !button.disabled && button.getClientRects().length);
+    const index = items.indexOf(event.target);
+    if (index < 0) return;
+    event.preventDefault();
+    const next = step ? (index + step + items.length) % items.length : event.key === "End" ? items.length - 1 : 0;
+    items[next].focus();
+  });
+  if (typeof ResizeObserver === "function") new ResizeObserver(queueEdges).observe(nav);
+  else nav.ownerDocument.defaultView?.addEventListener("resize", queueEdges, {passive:true});
+  state.syncNavigation = queueEdges;
+  queueEdges();
+
+  state.setDrawerFocus = (open, agentId) => {
+    if (open) {
+      if (!app.inert) opener = document.activeElement;
+      drawer.inert = false;
+      app.inert = true;
+      $("[data-close-drawer]", drawer).focus({preventScroll:true});
+    } else {
+      const restore = app.inert && state.user && !app.classList.contains("hidden");
+      app.inert = false;
+      drawer.inert = true;
+      if (restore && !$("dialog[open]")) {
+        const row = $$("#deviceTableBody tr[data-agent-id]").find(el => el.dataset.agentId === agentId);
+        const target = opener?.isConnected && app.contains(opener) && opener.getClientRects().length
+          ? opener : row || $(".nav-item.active");
+        target?.focus({preventScroll:true});
+      }
+      opener = null;
+    }
+  };
+  const bar = $(".topbar");
+  const refresh = $("#refreshButton");
+  const health = $("#mainSidebar .secure-pill");
+  const status = $(".secure-label", health);
+  const stale = $("#syncIssue");
+  state.showSyncStatus = (failed, partial = false) => {
+    const message = failed ? "设备列表未刷新，已保留上次数据" : partial ? "部分数据未刷新" : "";
+    const feedback = message ? message + "，点击重试" : "";
+    if (message) {
+      bar.dataset.sync = "stale";
+      health.dataset.sync = "stale";
+    } else {
+      delete bar.dataset.sync;
+      delete health.dataset.sync;
+    }
+    const caption = message || "控制平面运行中";
+    if (status.textContent !== caption) status.textContent = caption;
+    if (stale.textContent !== message) stale.textContent = message;
+    refresh.title = feedback || "刷新";
+    refresh.setAttribute("aria-label", feedback || "刷新设备数据");
+  };
+}
+
 function bindEvents() {
+  bindConsoleNavigation();
   bindScriptLibrary();
   bindOcManager();
   $("#logoutButton").addEventListener("click", () => logout());
@@ -13001,7 +14294,7 @@ function bindEvents() {
   $("#userForm").addEventListener("submit", (event) => { event.preventDefault(); if (event.currentTarget.reportValidity()) createUser(); });
   $("#walletForm").addEventListener("submit", (event) => { event.preventDefault(); if (event.currentTarget.reportValidity()) saveWallet(); });
   $("#poolForm").addEventListener("submit", (event) => { event.preventDefault(); if (event.currentTarget.reportValidity()) savePool(); });
-  $("#poolDialog").addEventListener("close", () => { state.editingPoolId = null; });
+  $("#poolDialog").addEventListener("close", () => { if (!$("#poolDialog").open) state.editingPoolId = null; });
   $("#minerPackageForm").addEventListener("submit", (event) => { event.preventDefault(); if (event.currentTarget.reportValidity()) createMinerPackage(); });
   $("#agentReleaseForm").addEventListener("submit", (event) => { event.preventDefault(); if (event.currentTarget.reportValidity()) uploadAgentRelease(); });
   $("#agentReleasePlatform").addEventListener("change", syncAgentReleasePlatform);
@@ -13013,6 +14306,11 @@ function bindEvents() {
   $("#agentUpdateStatusFilter").addEventListener("change", renderAgentUpdates);
   $("#agentUpdateForm").addEventListener("submit", (event) => { event.preventDefault(); if (event.currentTarget.reportValidity()) deployAgentRelease(); });
   $("#agentUpdateAgent").addEventListener("change", syncAgentUpdateSelection);
+  for (const dialog of [$("#agentUpdateDialog"), $("#agentBatchUpdateDialog")]) {
+    dialog.addEventListener("close", () => {
+      if (!dialog.open) dialog.querySelector("form").updateView = null;
+    });
+  }
   $("#openAgentBatchUpdateButton").addEventListener("click", openAgentBatchUpdateDialog);
   $("#agentBatchUpdateRelease").addEventListener("change", renderAgentBatchUpdateAgents);
   $("#agentBatchUpdateForm").addEventListener("submit", (event) => { event.preventDefault(); if (event.currentTarget.reportValidity()) deployAgentReleaseBatch(); });
@@ -13063,7 +14361,10 @@ function bindEvents() {
   $("#clearDeviceGpuOcBatchButton").addEventListener("click", clearDeviceGpuOcBatch);
   $("#deviceGpuOcBatchDialog").addEventListener("close", (event) => { if (!event.currentTarget.open) state.deviceGpuOcBatchTarget = null; });
   $("#deployForm").addEventListener("submit", (event) => { event.preventDefault(); if (event.currentTarget.reportValidity()) submitDeploy(); });
-  $("#deploySelect").addEventListener("change", syncDeploySelection);
+  $("#deploySelect").addEventListener("change", () => {
+    $("#deployError").textContent = "";
+    syncDeploySelection();
+  });
   $("#addWalletButton").addEventListener("click", () => openWalletDialog());
   $("#addPoolButton").addEventListener("click", () => openPoolDialog());
   $("#addMinerPackageButton").addEventListener("click", openMinerPackageDialog);
@@ -13088,6 +14389,9 @@ function bindEvents() {
     const presetFor = profile => profile.startsWith("imported-") ? importedByProfile(profile)?.launch.preset : profile;
     const kind = presetFor(select.value);
     if (previous.startsWith("imported-") || select.value.startsWith("imported-")) {
+      // Changing the primary must not carry a hidden second miner or GPU split.
+      setSecondaryEnabled(false);
+      resetScriptSecondary();
       const fields = managedLegElements("flight");
       const carried = kind && kind === presetFor(previous) ? readPresetOptions(fields, kind) : {};
       if (["srbminer","xmrig"].includes(kind) && kind === presetFor(previous) && !select.value.startsWith("imported-") && !("keepalive" in carried)) carried.keepalive = false;
@@ -13123,26 +14427,44 @@ function bindEvents() {
       }
       if (event.target.dataset.adapterOption === "resource_kind") {
         syncManagedExecutionMode(prefix); syncCpuRandomxFields(prefix); syncFlightGpuOcVisibility();
+        if ($("#flightMinerType").value.startsWith("imported-")) syncScriptGpuSplit();
       }
       syncManagedProtocolUI(prefix);
     });
   }
-  $("#flightAdvanced").addEventListener("input", () => {
-    if ($("#flightMinerType").value.startsWith("imported-")) renderManagedVersionCompatibility("flight");
-  });
+  for (const prefix of ["flight","flightSecondary"]) {
+    $(`#${prefix}Advanced`).addEventListener("input", () => {
+      if ($("#flightMinerType").value.startsWith("imported-")) {
+        renderManagedVersionCompatibility("flight");
+        if ($("#flightSecondaryEnabled").checked) renderManagedVersionCompatibility("flightSecondary");
+      }
+    });
+  }
   $("#flightMinerVersion").addEventListener("change", () => {
     syncManagedLeg("flight", { preserveAlgorithm: true });
     renderManagedVersionCompatibility("flight");
-    syncSecondaryMinerVersion();
+    if ($("#flightMinerType").value.startsWith("imported-") && $("#flightSecondaryEnabled").checked) {
+      syncSecondaryMode({ preserveAlgorithm:true });
+      populateSavedPoolSelectors();
+    } else syncSecondaryMinerVersion();
   });
   $("#flightSecondaryMinerVersion").addEventListener("change", () => {
     syncManagedLeg("flightSecondary", { preserveAlgorithm: true });
     renderManagedVersionCompatibility("flightSecondary");
+    if ($("#flightMinerType").value.startsWith("imported-")) renderManagedVersionCompatibility("flight");
+    populateSavedPoolSelectors();
   });
   $("#flightExecutionMode").addEventListener("change", () => syncManagedLeg("flight", { preserveAlgorithm: true }));
   $("#flightSecondaryExecutionMode").addEventListener("change", () => syncManagedLeg("flightSecondary", { preserveAlgorithm: true }));
   $("#flightSecondaryMinerType").addEventListener("change", (event) => {
-    resetAdapterSchemaOptionValues("flightSecondary");
+    const select = event.currentTarget;
+    if (select.dataset.currentProfile?.startsWith("imported-") || select.value.startsWith("imported-")) {
+      setManagedExtra("flightSecondary");
+      $("#flightSecondaryPool").value = "";
+      $("#flightSecondaryPoolPassword").value = "x";
+      $("#flightSecondarySavedPool").value = "";
+      delete $("#flightSecondaryPoolPassword").dataset.dirty;
+    } else resetAdapterSchemaOptionValues("flightSecondary");
     const pool = $("#flightSecondaryPool");
     if (event.currentTarget.value === "pearlminer") {
       if (!pearlMinerPoolUrlSupported(pool.value)) pool.value = "";
@@ -13150,6 +14472,8 @@ function bindEvents() {
       pool.value = "";
     }
     syncManagedLeg("flightSecondary", { resetVersion: true });
+    if ($("#flightMinerType").value.startsWith("imported-")) renderManagedVersionCompatibility("flight");
+    populateSavedPoolSelectors();
   });
   $("#flightWallet").addEventListener("change", () => { syncManagedLeg("flight"); populateSavedPoolSelectors(); });
   $("#flightSecondaryWallet").addEventListener("change", () => { syncManagedLeg("flightSecondary"); populateSavedPoolSelectors(); });
@@ -13166,6 +14490,7 @@ function bindEvents() {
   $("#flightAlgorithm").addEventListener("change", () => {
     if ($("#flightMinerType").value.startsWith("imported-")) {
       syncManagedLeg("flight", {preserveAlgorithm:true});
+      if ($("#flightSecondaryEnabled").checked) syncSecondaryMode({preserveAlgorithm:true});
       populateSavedPoolSelectors();
       return;
     }
@@ -13176,21 +14501,34 @@ function bindEvents() {
     syncManagedProtocolUI("flight");
   });
   $("#flightSecondaryAlgorithm").addEventListener("change", () => {
+    if ($("#flightSecondaryMinerType").value.startsWith("imported-")) {
+      syncManagedLeg("flightSecondary", { preserveAlgorithm:true });
+      renderManagedVersionCompatibility("flight");
+      populateSavedPoolSelectors();
+      return;
+    }
     syncManagedExecutionMode("flightSecondary");
     syncCpuRandomxFields("flightSecondary");
     renderManagedVersionCompatibility("flightSecondary");
     syncFlightGpuOcVisibility();
     syncManagedProtocolUI("flightSecondary");
+    if ($("#flightMinerType").value.startsWith("imported-")) syncScriptGpuSplit();
   });
   $("#flightDeviceIndices").addEventListener("input", updateFlightGpuOcIndexHints);
   $("#flightSecondaryDeviceIndices").addEventListener("input", updateFlightGpuOcIndexHints);
   $("#addFlightGpuOcRowButton").addEventListener("click", () => addFlightGpuOcRow());
   $("#flightSecondaryEnabled").addEventListener("change", (event) => {
     setSecondaryEnabled(event.currentTarget.checked);
+    if ($("#flightMinerType").value.startsWith("imported-")) resetScriptSecondary();
     if (event.currentTarget.checked) syncSecondaryMode({ resetVersion: true });
     else syncSecondaryMode();
+    populateSavedPoolSelectors();
   });
-  $("#flightSecondaryMode").addEventListener("change", () => syncSecondaryMode({ resetVersion: true }));
+  $("#flightSecondaryMode").addEventListener("change", () => {
+    const script = $("#flightMinerType").value.startsWith("imported-");
+    syncSecondaryMode(script ? { preserveAlgorithm:true } : { resetVersion:true });
+    populateSavedPoolSelectors();
+  });
   $("#workloadRangeForm").addEventListener("submit", (event) => {
     event.preventDefault();
     if (event.currentTarget.reportValidity()) refreshWorkloadSummary();
@@ -13225,6 +14563,12 @@ function bindEvents() {
   });
   setWorkloadPreset(24, false, true);
   $("#deviceSearch").addEventListener("input", renderDevices);
+  $("#resetFleetFilters").addEventListener("click", () => {
+    $("#deviceSearch").value = "";
+    state.filter = "all";
+    renderDevices();
+    $("#deviceSearch").focus({preventScroll:true});
+  });
   $("#fleetLayout").addEventListener("click", event => {
     const full = $("#devicesPage").classList.toggle("fleet-full");
     const label = full ? "卡片" : "表格";
@@ -13257,7 +14601,18 @@ function bindEvents() {
   $("[data-close-drawer]").addEventListener("click", closeDrawer);
   $("#copyTokenButton").addEventListener("click", copyToken);
   $("#addUserButton").addEventListener("click", () => {
-    $("#newUsername").value = ""; $("#newPassword").value = ""; $("#userError").textContent = ""; $("#userDialog").showModal();
+    resetResourceEditor($("#createUserButton"));
+    $("#userForm").reset();
+    $("#newUsername").value = "";
+    $("#newPassword").value = "";
+    $("#newRole").value = "viewer";
+    $("#userError").textContent = "";
+    $("#userDialog").showModal();
+  });
+  $("#userDialog").addEventListener("close", () => {
+    if ($("#userDialog").open) return;
+    $("#newPassword").value = "";
+    $("#newRole").value = "viewer";
   });
   $("#changePasswordButton").addEventListener("click", openPasswordChange);
   $("#passwordChangeForm").addEventListener("submit", changeOwnPassword);
@@ -13280,7 +14635,9 @@ function bindEvents() {
     if (!state.setupLoading && !state.setupSaving) void updateSetupState("later");
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !$("#liveMinerLogDialog").open && !state.controllerNodeView?.dialog.open) closeDrawer();
+    // Native dialogs own Escape. Closing an editor must leave the drawer underneath intact.
+    if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing && state.selectedAgent
+        && !$("dialog[open]") && !state.controllerNodeView?.dialog.open) closeDrawer();
   });
   if (typeof ResizeObserver === "function") {
     new ResizeObserver(updateLiveMinerLogPosition).observe($("#liveMinerLogOutput"));
@@ -13297,7 +14654,7 @@ async function boot() {
   const refreshVisibleApp = () => {
     if (document.hidden || $("#appView").classList.contains("hidden")) return;
     if (state.selectedAgent?.oc_manager) expireOcReadings(state.selectedAgent);
-    refreshAll(true);
+    if (!state.refreshing && !state.nextRefresh) refreshAll(true);
     const agent = state.selectedAgent;
     if (agent && $("#deviceDrawer")?.classList.contains("open") && state.deviceDetailTab === "logs") {
       loadDeviceActivity(agent.id, { force: true });
@@ -13334,6 +14691,12 @@ function installConsoleViews() {
     edit: '<path d="m15 5 4 4M4 20l4-1L21 6l-4-4L4 15zM12 20h8"/>',
     remove: '<path d="M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7"/>',
     search: '<circle cx="10" cy="10" r="6.7"/><path d="m15 15 6 6"/>',
+    copy: '<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/>',
+    archive: '<path d="m3 7 9-5 9 5v10l-9 5-9-5V7Zm0 0 9 5 9-5m-9 5v10M8 4.2l9 5"/>',
+    lock: '<rect x="5" y="10" width="14" height="11" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/>',
+    user: '<circle cx="9" cy="8" r="4"/><path d="M2 20v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2m3-13v6m-3-3h6"/>',
+    setup: '<path d="M3 5c4-1 6-1 9 1 3-2 5-2 9-1v14c-4-1-6-1-9 1-3-2-5-2-9-1zM12 6v14"/>',
+    action: '<path d="M14 2 4 14h7l-1 8 10-12h-7Z"/>',
   };
   function icon(id) {
     const el = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -13344,6 +14707,55 @@ function installConsoleViews() {
     return el;
   }
   const make = (tag, cls, text = "") => Object.assign(document.createElement(tag), {className:cls, textContent:text});
+  for (const [id, symbol] of Object.entries({
+    wallet:"wallet", pool:"pool", user:"user", passwordChange:"lock", enroll:"devices",
+    minerPackage:"archive", setup:"setup", action:"action", deploy:"flight",
+    flightBatchApply:"flight", miningControlBatch:"miner", deviceGpuOcBatch:"miner",
+  })) {
+    const title = document.querySelector("#" + id + "Dialog .modal-head > div:first-child");
+    if (!title || title.querySelector(".dialog-emblem")) continue;
+    const mark = make("span", "dialog-emblem");
+    mark.append(icon(symbol));
+    title.prepend(mark);
+  }
+
+  function decorateResource(row, kind) {
+    const first = row.cells[0];
+    if (!first || first.querySelector(".resource-emblem")) return;
+    const symbol = {wallets:"wallet",pools:"pool",miners:"archive"}[kind];
+    const name = make("div","resource-name");
+    const emblem = make("span","resource-emblem");
+    emblem.append(icon(symbol));
+    const lines = make("div","resource-lines");
+    lines.append(...first.childNodes);
+    name.append(emblem, lines);
+    first.append(name);
+    if (kind === "miners") return;
+    const address = row.cells[2]?.querySelector(".address-cell");
+    if (address?.textContent) {
+      const cluster = make("div","resource-address");
+      const copy = make("button","address-copy");
+      const caption = kind === "wallets" ? "复制钱包公开地址" : "复制矿池地址";
+      copy.type = "button";
+      copy.title = caption;
+      copy.setAttribute("aria-label", caption + " · " + (lines.querySelector("strong")?.textContent || ""));
+      copy.append(icon("copy"));
+      copy.addEventListener("click", async () => {
+        const epoch = state.authEpoch;
+        try {
+          await navigator.clipboard.writeText(address.textContent);
+          if (epoch === state.authEpoch) toast("地址已复制");
+        } catch {
+          if (epoch === state.authEpoch) toast("无法访问剪贴板，请选中地址手动复制","error");
+        }
+      });
+      address.before(cluster);
+      cluster.append(address,copy);
+    }
+    row.querySelectorAll(".table-row-actions button").forEach(button => {
+      button.prepend(icon(button.classList.contains("danger-text") ? "remove" : "edit"));
+    });
+  }
   function decorateFlight(row, sheet) {
     const count = row.querySelector(".flight-device-count");
     row.classList.toggle("no-allocation", count?.textContent === "0");
@@ -13351,7 +14763,10 @@ function installConsoleViews() {
     const emblem = make("span", "sheet-emblem");
     emblem.append(icon("flight"));
     title.prepend(emblem);
-    if (row.classList.contains('has-secondary')) title.append(make("span","sheet-dual","双挖"));
+    if (row.classList.contains('has-secondary')) {
+      const label = sheet?.miner_type === "imported" ? (sheet.secondary_mode === "independent" ? "独立双挖" : "同进程双挖") : "双挖";
+      title.append(make("span","sheet-dual",label));
+    }
     if (sheet?.miner_type === "imported") {
       const adapter = importedByProfile(sheet.miner_profile);
       title.append(make("span","sheet-script",sheet.script_retired ? "旧适配已停用" : adapter ? scriptVersionText(adapter) : "脚本不可用"));
@@ -13450,7 +14865,7 @@ function installConsoleViews() {
     const missing = make("div","library-no-match hidden");
     const clear = make("button","text-button","清空搜索");
     clear.type = "button";
-    missing.append("没有匹配的记录",clear);
+    missing.append(icon("search"),"没有匹配的记录",clear);
     wrap.append(missing);
     let items = [];
     const filter = () => {
@@ -13502,15 +14917,18 @@ function installConsoleViews() {
     };
     const refresh = () => {
       items = Array.from(body.rows,(row,i) => {
-        if (kind === "flights" && !row.querySelector(".sheet-emblem")) decorateFlight(row,state.flightSheets[i]);
+        if (kind === "flights") {
+          if (!row.querySelector(".sheet-emblem")) decorateFlight(row,state.flightSheets[i]);
+        } else decorateResource(row,kind);
         const text = Array.from(row.cells).slice(0,-1).map(c=>c.textContent).concat(
-          Array.from(row.querySelectorAll("[title]"),node=>node.title)).join(" ").toLowerCase();
+          Array.from(row.querySelectorAll("[title]:not(button)"),node=>node.title)).join(" ").toLowerCase();
         return {row,text};
       });
       filter();
     };
-    search.addEventListener("input",()=>{filter();wrap.scrollTop=0;});
-    clear.addEventListener("click",()=>{search.value=""; filter();search.focus();});
+    const applySearch = () => { filter(); wrap.scrollTop = 0; };
+    search.addEventListener("input", applySearch);
+    clear.addEventListener("click", () => { search.value = ""; applySearch(); search.focus(); });
     new MutationObserver(refresh).observe(body,{childList:true});
     refresh();
   }
@@ -13529,16 +14947,17 @@ function installConsoleViews() {
   plot.className = "overview-analytics";
   panel.before(plot);
   plot.append(panel);
-  panel.querySelector("h2").textContent = "算力趋势";
+  const headingIcon = path => `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`;
+  panel.querySelector("h2").innerHTML = headingIcon("M3 4v16h18M6.5 14l4.5-5 3.5 3 6-7") + "算力趋势";
   meta.before(Object.assign(document.createElement("div"), { className: "overview-periods" }));
   const periods = panel.querySelector(".overview-periods");
   periods.setAttribute("role", "group");
   periods.setAttribute("aria-label", "算力趋势时间范围");
   periods.innerHTML = [1, 6, 24].map(hours =>
     `<button type="button" data-window-hours="${hours}" aria-pressed="${hours === 24}">${hours} 小时</button>`).join("");
-  chart.before(meta);
+  periods.before(meta);
   plot.insertAdjacentHTML("beforeend", `<section class="panel overview-compare">
-    <div class="panel-head"><h2>设备对比</h2>
+    <div class="panel-head"><h2>${headingIcon("M4 20v-8h3v8zm6.5 0V4h3v16zm6.5 0V9h3v11z")}设备对比</h2>
       <div class="overview-periods" role="group" aria-label="按设备指标排序">
         <button type="button" data-compare-mode="efficiency" aria-pressed="true">能效</button>
         <button type="button" data-compare-mode="power" aria-pressed="false">功耗</button>
@@ -13559,6 +14978,51 @@ function installConsoleViews() {
   let mode = "efficiency";
   let groupKey = "";
 
+  // Use the complete value as accessible text, even when only the unit is secondary.
+  function splitValue(element) {
+    const parts = element?.textContent.match(/^([\d,.]+)\s+([^\s]+)$/u);
+    if (!parts || element.querySelector("small")) return;
+    element.replaceChildren(parts[1], " ", Object.assign(document.createElement("small"), {textContent:parts[2]}));
+  }
+
+  const rankChevron = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>';
+  function paintRanking(rows, max) {
+    const existing = new Map(Array.from(list.children, el => [el.firstElementChild.dataset.rankAgent, el]));
+    for (const [index, row] of rows.slice(0,5).entries()) {
+      const key = String(row.id);
+      let item = existing.get(key);
+      existing.delete(key);
+      if (!item) {
+        item = document.createElement("li");
+        item.innerHTML = '<button type="button"><small></small><span></span><i aria-hidden="true"><b></b></i><strong></strong>' + rankChevron + '</button>';
+        item.firstElementChild.dataset.rankAgent = key;
+      }
+      const button = item.firstElementChild;
+      const update = (selector, text) => {
+        const node = button.querySelector(selector);
+        if (node.textContent !== text) node.textContent = text;
+      };
+      update("small",String(index+1).padStart(2,"0"));
+      update("span",row.name);
+      update("strong",row.label);
+      button.title = [row.name,row.detail || row.label,"查看设备"].join(" · ");
+      button.setAttribute("aria-label","查看设备 " + row.name + "，" + row.label);
+      button.querySelector("b").style.width = (row.value / max * 100).toFixed(2) + "%";
+      if (list.children[index] !== item) {
+        const focused = document.activeElement === button;
+        list.insertBefore(item, list.children[index] || null);
+        if (focused) button.focus({preventScroll:true});
+      }
+    }
+    for (const item of existing.values()) item.remove();
+  }
+
+  list.addEventListener("click", (event) => {
+    const item = event.target.closest("[data-rank-agent]");
+    if (item) openAgent(item.dataset.rankAgent);
+  });
+
+
   function enrichSeries(series) {
     const samples = series.filter(item => item && typeof item === "object");
     for (const svg of chart.querySelectorAll("svg[data-series-index]")) {
@@ -13577,6 +15041,7 @@ function installConsoleViews() {
         month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hour12:false
       });
       value.title = "最后采样 " + time;
+      splitValue(value);
       value.insertAdjacentHTML("beforebegin", '<span class="overview-last-sample">最后采样</span>');
       if (rates.length > 1 && mean > 0 && Number.isFinite(mean)) {
         const delta = (last - mean) * 100 / mean;
@@ -13656,7 +15121,7 @@ function installConsoleViews() {
         (typeof gpu.power_w === "number" || typeof gpu.power_w === "string" && gpu.power_w.trim() !== "") &&
         Number.isFinite(Number(gpu.power_w)) && Number(gpu.power_w) >= 0;
       if (info.total === gpus.length && info.powerCount === info.total && gpus.every(usable)) {
-        power.push({name:agent.name, value:info.powerW, label:overviewFormatPower(info.powerW)});
+        power.push({id:agent.id, name:agent.name, value:info.powerW, label:overviewFormatPower(info.powerW)});
       }
       const details = miningHashrateDetails(miningStatusForAgent(agent));
       const rows = deviceTableMiningSnapshot(agent).rows;
@@ -13679,7 +15144,7 @@ function installConsoleViews() {
         const watts = boards.reduce((v,g) => v + Number(g.power_w),0);
         const hps = readings.reduce((v,r) => v + hashrateToHps(r.hashrate, r.hashrate_unit || details[i].hashrate_unit || miningStatusForAgent(agent)?.hashrate_unit),0);
         if (!(watts > 0) || !Number.isFinite(hps / watts)) continue;
-        local.set(key,{name:agent.name,value:hps / watts,label:row.efficiency.label,detail:row.efficiency.title});
+        local.set(key,{id:agent.id,name:agent.name,value:hps / watts,label:row.efficiency.label,detail:row.efficiency.title});
       }
       for (const [key,reading] of local) {
         if (!reading) continue;
@@ -13711,10 +15176,7 @@ function installConsoleViews() {
     const rows = (byPower ? power : groups.get(groupKey) || []).sort((a,b) => b.value - a.value);
     count.textContent = rows.length > 5 ? `${rows.length} 台中前 5 台` : `共 ${rows.length} 台`;
     const max = rows[0]?.value || 1;
-    list.innerHTML = rows.slice(0,5).map((row,index) =>
-      `<li title="${esc([row.name,row.detail || row.label].join(" · "))}"><small>${String(index+1).padStart(2,"0")}</small>
-        <span>${esc(row.name)}</span><i aria-hidden="true"><b style="width:${(row.value / max * 100).toFixed(2)}%"></b></i>
-        <strong>${esc(row.label)}</strong></li>`).join("");
+    paintRanking(rows, max);
     list.hidden = !rows.length;
     empty.hidden = !!rows.length;
     empty.textContent = byPower ? "暂无完整的 GPU 功耗读数" : "暂无匹配的逐卡算力和功耗读数";
@@ -13724,13 +15186,15 @@ function installConsoleViews() {
     const button = event.target.closest("[data-compare-mode]");
     if (!button) return;
     mode = button.dataset.compareMode;
-    for (const item of rankPanel.querySelectorAll("button")) item.setAttribute("aria-pressed", String(item === button));
+    for (const item of rankPanel.querySelectorAll("[data-compare-mode]")) item.setAttribute("aria-pressed", String(item === button));
     renderComparison();
   });
 
   const originalSummary = renderSummary;
   renderSummary = function () {
     originalSummary();
+    splitValue(dashboard.querySelector("#summaryGpuPower"));
+    for (const amount of dashboard.querySelectorAll("#summaryHashrateGroups strong")) splitValue(amount);
     const {total,online} = state.summary;
     const ratio = total > 0 ? clampPercent(100 * (online || 0) / total) : 0;
     const availability = dashboard.querySelector("#onlineRatio");
@@ -13939,7 +15403,7 @@ function installConsoleViews() {
     const content = document.querySelector('#drawerContent');
     const oc = document.querySelector('#deviceGpuOcDialog');
     if(content) {
-      new MutationObserver(()=>enhanceDrawer(content)).observe(content,{childList:true});
+      state.enhanceDrawer = enhanceDrawer;
       enhanceDrawer(content);
     }
     if (oc) setupComparison(oc);
