@@ -4,6 +4,7 @@ import asyncio
 import base64
 import errno
 import hashlib
+import hmac
 import html
 import http.client
 import ipaddress
@@ -30,7 +31,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Annotated, Any, Callable, Literal
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
@@ -99,6 +100,7 @@ from .schemas import (
     GpuOcPolicy,
     OcManagerConfig,
     OcPreview,
+    OcGroupedTemplate,
     OcTemplate,
     OcRestore,
     AgentEnrollRequest,
@@ -2061,7 +2063,8 @@ def _flight_payload_has_unsupported_miner(payload: Any) -> bool:
         miner_type = leg.get("miner_type", "generic")
         if not isinstance(miner_type, str) or miner_type not in {*MINER_TYPES, "generic", "imported"}:
             return True
-        if miner_type == "imported" and (role != "primary" or payload.get("secondary") is not None):
+        if (miner_type == "imported" and role == "secondary" and
+                (not isinstance(payload.get("primary"), dict) or payload["primary"].get("miner_type") != "imported")):
             return True
         if (is_retired_miner(leg.get("miner_profile")) or
                 isinstance(leg.get("miner_package"), dict) and _retired_package(leg["miner_package"])):
@@ -4340,6 +4343,16 @@ def _review_runtime_report(db, agent_id, capabilities, document) -> bool:
     return True
 
 
+def _oc_edit_revision(kind: str, key: str, values: dict[str, Any]) -> str:
+    # Revision covers the editable document, never volatile observations.
+    encoded = json.dumps([kind, key, values], sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _editable_oc_template(template: dict) -> dict:
+    return {**template, "edit_revision": _oc_edit_revision("oc-template", template["id"], template)}
+
+
 def _serialize_agent(row: sqlite3.Row, settings: Settings) -> dict[str, Any]:
     last_seen = _parse_time(row["last_seen"])
     online = bool(
@@ -4351,6 +4364,8 @@ def _serialize_agent(row: sqlite3.Row, settings: Settings) -> dict[str, Any]:
     # Keep server metadata out of inventory and never infer a node from a
     # browser's request, an old device record or an unrelated sample.
     ingress = inventory.pop(_HEARTBEAT_NODE, None) if isinstance(inventory, dict) else None
+    if isinstance(inventory, dict):
+        inventory.pop(_LAST_BOUND_SHEET, None)
     node = None
     if last_seen and isinstance(ingress, dict) and ingress.get("received_at") == row["last_seen"]:
         node = _node_host(ingress.get("authority"))
@@ -4409,6 +4424,7 @@ def _serialize_agent(row: sqlite3.Row, settings: Settings) -> dict[str, Any]:
     }
     if oc.supported(row) or _optional_row_value(row, "oc_manager_history_json", "{}") != "{}":
         agent["oc_manager"] = oc.snapshot(row, agent, _current_flight_oc_scope(row))
+        agent["oc_manager"]["edit_revision"] = _oc_edit_revision("oc-manager", row["id"], oc.config(row))
     agent["runtime_adapter_supported"] = execution.CAPABILITY in agent["capabilities"]
     agent["alerts"] = _agent_alerts(agent, settings)
     return agent
@@ -4420,6 +4436,10 @@ def _reported_agent_flight_sheet_id(
     """Return the configured sheet independent of online/running state."""
 
     inventory = _json(row["inventory_json"], {})
+    # A verified removal can arrive before the next heartbeat. Do not
+    # reconstruct the old assignment from its pre-removal telemetry.
+    if isinstance(inventory, dict) and inventory.get(_LAST_BOUND_SHEET, "") is None:
+        return None
     metrics = _json(row["metrics_json"], {})
     mining = inventory.get("mining_status") if isinstance(inventory, dict) else None
     if not isinstance(mining, dict) and isinstance(metrics, dict):
@@ -4431,6 +4451,21 @@ def _reported_agent_flight_sheet_id(
         return None
     sheet_id = sheet_id.strip()
     return sheet_id if sheet_id and len(sheet_id) <= 64 else None
+
+
+_LAST_BOUND_SHEET = "_controller_last_bound_sheet_v1"
+
+
+def _protected_flight_id(row: sqlite3.Row) -> str | None:
+    """A binding survives an incomplete sample, never as proof the miner runs."""
+    if _agent_explicitly_reports_no_flight_sheet(row):
+        return None
+    reported = _reported_agent_flight_sheet_id(row)
+    if reported:
+        return reported
+    inventory = _json(row["inventory_json"], {})
+    hint = inventory.get(_LAST_BOUND_SHEET) if isinstance(inventory, dict) else None
+    return hint if isinstance(hint, str) and 0 < len(hint) <= 64 else None
 
 
 def _agent_explicitly_reports_no_flight_sheet(
@@ -5515,6 +5550,13 @@ def _validate_flight_miner_pair(
                 422, "Independent dual mining requires a secondary miner"
             )
         return
+    if primary_type == "imported":
+        if secondary_type == "imported" or (secondary_mode == "independent" and secondary_type in MINER_TYPES):
+            # Only the bound descriptors can establish the script and its resource.
+            return
+        raise HTTPException(422, "脚本副路必须使用已登记的适配脚本或独立内置矿工")
+    if secondary_type == "imported":
+        raise HTTPException(422, "脚本副路必须配合 SRBMiner 脚本主路")
     if secondary_mode == "independent":
         if primary_type not in MINER_TYPES or secondary_type not in MINER_TYPES:
             raise HTTPException(
@@ -5599,7 +5641,7 @@ def _validate_independent_miner_resources(
 ) -> None:
     """Validate declared resources and explicit GPU ownership for independent miners."""
 
-    if secondary_mode != "independent":
+    if secondary_mode != "independent" or primary_type == "imported":
         return
     if secondary_type is None:
         raise HTTPException(
@@ -7311,7 +7353,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                     or binding.get("configuration_fingerprint") != _flight_sheet_configuration_fingerprint(sheet)
                                     or binding.get("runtime_fingerprint") != _flight_runtime_payload_fingerprint(payload)):
                                 raise HTTPException(409, "飞行表配置已变化，请重新应用")
-                            _require_import_file(imports.recheck(db, current, payload, sheet=sheet))
+                            for item in imports.check_flight(db, current, payload, sheet=sheet):
+                                _require_import_file(item)
                         if "oc_plan" in payload:
                             current = db.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
                             config = oc.config(current)
@@ -7371,12 +7414,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db: sqlite3.Connection, agent: sqlite3.Row | dict[str, Any],
     ) -> None:
         """Validate saved miner identities without treating an old draft as runtime truth."""
-        previous_leg = imports.latest_launch(db, agent["id"])
-        assignment = previous_leg.get("miner_type") == "imported"
-        if assignment:
-            current = db.execute("SELECT * FROM agents WHERE id=?", (agent["id"],)).fetchone()
-            key = str((previous_leg.get("miner_package") or {}).get("id") or "")
-            _require_import_file(imports.authorize_download(db, current, key, restart=True))
+        current = db.execute("SELECT * FROM agents WHERE id=?", (agent["id"],)).fetchone()
+        assigned_files = imports.restart_files(db, current)
+        assignment = bool(assigned_files)
+        for item in assigned_files:
+            _require_import_file(item)
         inventory = _json(_optional_row_value(agent, "inventory_json", "{}"), {})
         mining = inventory.get("mining_status") if isinstance(inventory, dict) else None
         if not isinstance(mining, dict):
@@ -7773,8 +7815,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         for row in rows:
             if row["action"] == "apply_flight_sheet":
                 try:
-                    item = imports.recheck(db, agent, _json(row["payload_json"], {}))
-                    if item:
+                    for item in imports.check_flight(db, agent, _json(row["payload_json"], {})):
                         _require_import_file(item)
                 except HTTPException:
                     # Never re-dispatch an incompatible already-running task.
@@ -9224,6 +9265,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
         return False
 
+    def _flight_intents(db: sqlite3.Connection, now: str) -> dict[str, tuple[str, str]]:
+        """Resolve desired applications before filtering the entities being edited."""
+        intents = {
+            row["agent_id"]: (row["flight_sheet_id"], row["trigger_id"])
+            for row in db.execute(
+                """SELECT agent_id,flight_sheet_id,trigger_id FROM configuration_refreshes
+                   WHERE status IN ('pending','preparing') AND trigger_id LIKE 'desired:%'"""
+            )
+        }
+        for row in db.execute(
+            """SELECT agent_id,payload_json FROM commands
+               WHERE action='apply_flight_sheet' AND status IN ('queued','dispatched','running')
+                 AND expires_at >= ? ORDER BY rowid DESC""", (now,)
+        ):
+            payload = _json(row["payload_json"], {})
+            if not isinstance(payload, dict):
+                continue
+            sheet_id = payload.get("flight_sheet_id")
+            marker = payload.get("_controller_auto_reapply")
+            if isinstance(marker, dict) and not marker.get("desired_apply"):
+                continue
+            if isinstance(sheet_id, str) and sheet_id:
+                trigger = str(marker.get("trigger_id") or "") if isinstance(marker, dict) else ""
+                intents.setdefault(row["agent_id"], (sheet_id, trigger))
+        return intents
+
     def _persist_configuration_refreshes(
         db: sqlite3.Connection,
         selected: set[str],
@@ -9252,27 +9319,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         fingerprints = {
             row["id"]: _flight_sheet_configuration_fingerprint(row) for row in sheets
         }
-        # A queued manual apply is durable desired state even though an offline
-        # Agent has not reported the sheet yet.  Preserve that intent while
-        # replacing its stale embedded wallet/pool/config snapshot.
-        desired_apply_by_agent: dict[str, str] = {}
-        apply_rows = db.execute(
-            """SELECT agent_id, status, payload_json FROM commands
-               WHERE action='apply_flight_sheet'
-                 AND status IN ('queued','dispatched','running')
-               ORDER BY created_at DESC"""
-        ).fetchall()
-        for apply_row in apply_rows:
-            payload = _json(apply_row["payload_json"], {})
-            intended_sheet_id = (
-                payload.get("flight_sheet_id") if isinstance(payload, dict) else None
-            )
-            if (
-                isinstance(intended_sheet_id, str)
-                and intended_sheet_id in selected
-                and apply_row["agent_id"] not in desired_apply_by_agent
-            ):
-                desired_apply_by_agent[apply_row["agent_id"]] = intended_sheet_id
+        intents = _flight_intents(db, requested_at)
         marked = 0
         agents = db.execute(
             "SELECT * FROM agents WHERE disabled_at IS NULL ORDER BY name COLLATE NOCASE"
@@ -9283,20 +9330,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 and agent_row["id"] not in target_agent_ids
             ):
                 continue
-            reported_sheet_id = _reported_agent_flight_sheet_id(agent_row)
-            queued_desired_sheet_id = desired_apply_by_agent.get(agent_row["id"])
-            desired_apply = (
-                queued_desired_sheet_id
-                if queued_desired_sheet_id != reported_sheet_id
-                else None
-            )
-            sheet_id = desired_apply or reported_sheet_id
+            desired_apply, source = intents.get(agent_row["id"], (None, ""))
+            sheet_id = desired_apply or _protected_flight_id(agent_row)
             fingerprint = fingerprints.get(sheet_id or "")
             if not sheet_id or not fingerprint:
                 continue
             existing = db.execute(
-                "SELECT command_id FROM configuration_refreshes WHERE agent_id=?",
-                (agent_row["id"],),
+                "SELECT command_id FROM configuration_refreshes WHERE agent_id=? AND flight_sheet_id=?",
+                (agent_row["id"], sheet_id),
             ).fetchone()
             if existing and existing["command_id"]:
                 db.execute(
@@ -9347,8 +9388,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     sheet_id,
                     fingerprint,
                     generation_id,
-                    trigger_type,
-                    (
+                    "flight_sheet" if source.startswith("desired:replacement:") else trigger_type,
+                    source if source.startswith("desired:replacement:") else (
                         f"desired:{trigger_id}" if desired_apply else trigger_id
                     ),
                     user["id"], requested_at, requested_at,
@@ -9416,7 +9457,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 and agent_row["id"] not in target_agent_ids
             ):
                 continue
-            sheet_id = _reported_agent_flight_sheet_id(agent_row)
+            sheet_id = _protected_flight_id(agent_row)
             fingerprint = fingerprints.get(sheet_id or "")
             refresh = refreshes.get(agent_row["id"])
             if (
@@ -9624,50 +9665,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # queueing only after the previous committed state agrees avoids a
             # create-then-cancel command that the Agent never had a chance to
             # observe.
-            if previous_active_sheet_id != sheet_id:
-                return
-            if observed_explicitly_unconfigured:
-                now = utcnow()
-                with database.connection() as db:
-                    db.execute(
-                        """UPDATE configuration_refreshes
-                           SET status='cancelled', updated_at=?, completed_at=?,
-                               last_error='device no longer uses this flight sheet'
-                           WHERE agent_id=? AND desired_fingerprint=? AND generation_id=?
-                             AND EXISTS (SELECT 1 FROM agents a WHERE a.id=configuration_refreshes.agent_id AND a.last_seen=?)
-                             AND status IN ('pending','preparing')""",
-                        (
-                            now,
-                            now,
-                            agent_id,
-                            row["desired_fingerprint"], row["generation_id"], heartbeat_token,
-                        ),
-                    )
-                return
-            if observed_reported_sheet_id != sheet_id:
-                if observed_reported_sheet_id is not None:
-                    now = utcnow()
-                    with database.connection() as db:
-                        db.execute(
-                            """UPDATE configuration_refreshes
-                               SET status='cancelled', updated_at=?, completed_at=?,
-                                   last_error='device no longer uses this flight sheet'
-                               WHERE agent_id=? AND desired_fingerprint=? AND generation_id=?
-                             AND EXISTS (SELECT 1 FROM agents a WHERE a.id=configuration_refreshes.agent_id AND a.last_seen=?)
-                                 AND status IN ('pending','preparing')""",
-                            (
-                                now,
-                                now,
-                                agent_id,
-                                row["desired_fingerprint"], row["generation_id"], heartbeat_token,
-                            ),
-                        )
-                return
-            if observed_active_sheet_id != sheet_id:
-                return
-        reported_sheet_id = _reported_agent_flight_sheet_id(row)
-        if not desired_apply and reported_sheet_id != sheet_id:
-            if reported_sheet_id is not None or _agent_explicitly_reports_no_flight_sheet(row):
+            if observed_explicitly_unconfigured or (
+                observed_reported_sheet_id is not None and observed_reported_sheet_id != sheet_id
+            ):
                 now = utcnow()
                 with database.connection() as db:
                     db.execute(
@@ -9679,7 +9679,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                              AND status IN ('pending','preparing')""",
                         (now, now, agent_id, row["desired_fingerprint"], row["generation_id"], heartbeat_token),
                     )
-            return
+                return
+            if (previous_active_sheet_id != sheet_id or observed_active_sheet_id != sheet_id
+                    or observed_reported_sheet_id != sheet_id or _reported_agent_flight_sheet_id(row) != sheet_id):
+                return
         if not desired_apply and _active_agent_flight_sheet_id(row, settings) != sheet_id:
             return
         claim_token = _claim_configuration_refresh(
@@ -9979,10 +9982,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"changed": True, "reauthenticate": True}
 
     @app.get("/api/market/pearl/metrics")
-    async def pearl_metrics(user: dict[str, Any] = Depends(current_user)) -> JSONResponse:
+    async def pearl_metrics(
+        user: dict[str, Any] = Depends(current_user), include_windows: bool = False,
+    ) -> JSONResponse:
         headers = {"Cache-Control": "private, no-store"}
         try:
-            metrics = await app.state.pearl_market.metrics()
+            metrics = await app.state.pearl_market.metrics(include_windows=include_windows)
         except PearlUnavailable:
             raise HTTPException(503, "PearlFortune 收益参数暂不可用", headers=headers) from None
         return JSONResponse(metrics, headers=headers)
@@ -10296,7 +10301,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             row = db.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
             if name_changed and row["disabled_at"] is None:
-                sheet_id = _reported_agent_flight_sheet_id(row)
+                target = _flight_intents(db, utcnow()).get(agent_id)
+                sheet_id = target[0] if target else _protected_flight_id(row)
                 sheet = (
                     db.execute(
                         """SELECT worker_name_template FROM flight_sheets
@@ -10377,6 +10383,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                    WHERE id=?""",
                 (int(body.enabled), baseline, agent_id),
             )
+            if not body.enabled:
+                # Stop only automatic recovery that has not yet been delivered.
+                # This includes the interval before binding the new command ID.
+                now = utcnow()
+                db.execute(
+                    """UPDATE agent_replacement_tokens SET resume_flight_sheet_id=NULL
+                       WHERE target_agent_id=? AND activated_at IS NULL""", (agent_id,),
+                )
+                db.execute(
+                    """UPDATE commands SET status='cancelled', finished_at=?
+                       WHERE agent_id=? AND action='apply_flight_sheet' AND status='queued'
+                         AND json_extract(payload_json,'$._controller_auto_reapply.trigger_id')
+                             LIKE 'desired:replacement:%'""",
+                    (now, agent_id),
+                )
+                db.execute(
+                    """UPDATE configuration_refreshes
+                       SET status='cancelled',claim_token=NULL,updated_at=?,completed_at=?,
+                           last_error='replacement resume cancelled because autostart was disabled'
+                       WHERE agent_id=? AND trigger_id LIKE 'desired:replacement:%'
+                         AND (status IN ('pending','preparing') OR (status='queued' AND EXISTS (
+                             SELECT 1 FROM commands c WHERE c.id=configuration_refreshes.command_id
+                               AND c.status='cancelled' AND c.dispatched_at IS NULL)))""",
+                    (now, now, agent_id),
+                )
             Database.audit(
                 db,
                 actor=user["username"],
@@ -10532,6 +10563,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """
 
         del user
+        if bucket_minutes % 5:
+            raise HTTPException(422, "算力历史按 5 分钟保存，请选择 5 到 60 之间的 5 的整数倍")
         end = datetime.now(timezone.utc)
         start = end - timedelta(hours=hours)
         bucket_seconds = bucket_minutes * 60
@@ -11222,6 +11255,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             409,
                             "Device has an activating Agent update; finish or clear it before inheritance",
                         )
+                    # The code binds the device, not permission to restore a
+                    # superseded sheet. Never substitute another one silently.
+                    preserved = replacement["resume_flight_sheet_id"]
+                    intended = _flight_intents(db, used_at).get(inherited_agent_id)
+                    if preserved and (
+                        not agent_row["mining_autostart_enabled"]
+                        or _reported_agent_flight_sheet_id(agent_row) != preserved
+                        or (intended and intended[0] != preserved)
+                    ):
+                        db.execute(
+                            "UPDATE agent_replacement_tokens SET resume_flight_sheet_id=NULL WHERE id=?",
+                            (replacement["id"],),
+                        )
+                        Database.audit(
+                            db, actor="controller", action="replacement_resume_skipped",
+                            target_type="agent", target_id=inherited_agent_id,
+                            details={"reason": "autostart or flight changed after issuance"},
+                        )
                     _abandon_agent_commands(
                         db,
                         agent_id=inherited_agent_id,
@@ -11517,6 +11568,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # guarded UPDATE below also rejects stale and superseded identities.
         stamped_inventory = dict(body.inventory)
         stamped_inventory.pop(_HEARTBEAT_NODE, None)
+        stamped_inventory.pop(_LAST_BOUND_SHEET, None)
         switch_result = stamped_inventory.pop("controller_node_result", None)
         latency_result = stamped_inventory.pop("controller_node_latency_result", None)
         stamped_inventory.pop("node_switch", None)
@@ -11548,6 +11600,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         public_ip = (observed_public_ips or reported_public_ips or [None])[0]
         local_ip_addresses_json = json.dumps(local_ip_addresses, separators=(",", ":"))
         with database.connection() as db:
+            if not observed_reported_sheet_id and not observed_explicitly_unconfigured:
+                # Read the predecessor under the same write lock. A superseded identity
+                # or stale heartbeat cannot reintroduce a binding after replacement.
+                db.execute("BEGIN IMMEDIATE")
+                prior = db.execute(
+                    "SELECT inventory_json,metrics_json FROM agents WHERE id=? AND secret_hash=?",
+                    (agent["id"], agent["secret_hash"]),
+                ).fetchone()
+                previous_binding = _protected_flight_id(prior) if prior else None
+                if previous_binding:
+                    stamped_inventory[_LAST_BOUND_SHEET] = previous_binding
+                    inventory_json = json.dumps(stamped_inventory, separators=(",", ":"), ensure_ascii=False)
             if _review_runtime_report(db, agent["id"], body.capabilities, stamped_inventory):
                 inventory_json = json.dumps(stamped_inventory, separators=(",", ":"), ensure_ascii=False)
             if _review_runtime_report(db, agent["id"], body.capabilities, normalized_metrics):
@@ -11631,6 +11695,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         ).fetchone()
                         if resume_sheet_id
                         and replacement_agent is not None
+                        and not db.execute(
+                            """SELECT 1 FROM commands WHERE agent_id=?
+                               AND action IN ('apply_flight_sheet','stop_mining','remove_flight_sheet')
+                               AND status IN ('queued','dispatched','running') AND expires_at>=? LIMIT 1""",
+                            (agent["id"], now),
+                        ).fetchone()
                         and bool(
                             _optional_row_value(
                                 replacement_agent,
@@ -11851,6 +11921,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         and marker.get("configuration_fingerprint")
                         == _flight_sheet_configuration_fingerprint(current_sheet)
                     )
+                restoring = str(marker.get("trigger_id") or "").startswith("desired:replacement:")
+                if restoring and (fresh_agent is None or not fresh_agent["mining_autostart_enabled"]):
+                    db.execute(
+                        "UPDATE commands SET status='cancelled',finished_at=? WHERE id=? AND status='queued'",
+                        (now, automatic_command["id"]),
+                    )
+                    db.execute(
+                        """UPDATE configuration_refreshes SET status='cancelled',updated_at=?,completed_at=?,
+                           last_error='replacement resume disabled' WHERE command_id=?""",
+                        (now, now, automatic_command["id"]),
+                    )
+                    continue
                 safe_to_keep = fingerprint_matches and (
                     desired_apply or active_sheet_id == expected_sheet_id
                 )
@@ -12814,6 +12896,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "desired_state_restored": False,
                     },
                 )
+            if (stored_status == "succeeded" and command["action"] == "remove_flight_sheet"
+                    and _successful_mining_result_is_bound(command["action"], command_payload, body.result)):
+                removed_id = command_payload.get(CONTROLLER_MINING_RESULT_BINDING_MARKER)
+                current = db.execute(
+                    "SELECT inventory_json, metrics_json FROM agents WHERE id=?", (agent["id"],)
+                ).fetchone()
+                if removed_id and current and _protected_flight_id(current) == removed_id:
+                    # Do not erase a newer assignment, or revive the old one on
+                    # an identity-only heartbeat. The next real report replaces this hint.
+                    db.execute(
+                        "UPDATE agents SET inventory_json=json_set(inventory_json, ?, NULL) WHERE id=?",
+                        ("$." + _LAST_BOUND_SHEET, agent["id"]),
+                    )
+
             desired_gpu_oc_commands: list[dict[str, Any]] = []
             if stored_status == "succeeded" and command["action"] in {
                 "apply_flight_sheet", "restart_mining", "stop_mining",
@@ -12883,11 +12979,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
         return {"status": stored_status}
 
+    def resource_edit_revision(kind: str, row: sqlite3.Row | dict[str, Any]) -> str:
+        # Include all editable fields, even on two changes in the same second.
+        # A pool password must never be exposed through a plain content hash.
+        fields = {
+            "wallet": ("name", "coin", "address", "note"),
+            "pool": ("name", "coin", "pool_url", "pool_password", "note"),
+        }[kind]
+        material = json.dumps(
+            ["edit-v1", kind, row["id"], *[row[key] for key in fields]],
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")
+        return hmac.new(settings.secret_key.encode("utf-8"), material, hashlib.sha256).hexdigest()
+
+    def check_edit_revision(request: Request, actual: str, label: str) -> None:
+        revisions = request.headers.getlist("x-rigpilot-edit-revision")
+        if not revisions:
+            # Existing direct API integrations predate the editor protocol.
+            # Old open browser tabs must reload before overwriting a record.
+            if not any(key in request.headers for key in ("origin", "referer", "sec-fetch-mode", "sec-fetch-site")):
+                return
+            raise HTTPException(409, f"{label}缺少编辑版本，请保留草稿并刷新页面后重新核对。")
+        if (len(revisions) != 1 or not re.fullmatch(r"[0-9a-f]{64}", revisions[0])
+                or not hmac.compare_digest(revisions[0], actual)):
+            raise HTTPException(409, f"{label}已被修改，未保存本次更改。请保留草稿并重新打开核对。")
+
     @app.get("/api/wallets")
     def list_wallets(
         user: dict[str, Any] = Depends(current_user),
     ) -> list[dict[str, Any]]:
-        del user
+        editable = ROLE_LEVEL[user["role"]] >= ROLE_LEVEL["operator"]
         with database.connection() as db:
             rows = db.execute(
                 """SELECT w.*, u.username AS created_by_name
@@ -12900,6 +13021,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "name": row["name"],
                 "coin": row["coin"],
                 "address": row["address"],
+                "edit_revision": resource_edit_revision("wallet", row) if editable else None,
                 "note": row["note"],
                 "created_by": row["created_by_name"],
                 "created_at": row["created_at"],
@@ -12939,7 +13061,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 target_id=wallet_id,
                 details={"name": body.name, "coin": body.coin},
             )
-        return {
+        result = {
             "id": wallet_id,
             "name": body.name,
             "coin": body.coin,
@@ -12949,11 +13071,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "created_at": now,
             "updated_at": now,
         }
+        return {**result, "edit_revision": resource_edit_revision("wallet", result)}
 
     @app.put("/api/wallets/{wallet_id}")
     def update_wallet(
         wallet_id: str,
         body: WalletUpdate,
+        request: Request,
         user: dict[str, Any] = Depends(require_role("operator")),
     ) -> dict[str, Any]:
         now = utcnow()
@@ -12969,6 +13093,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ).fetchone()
             if not wallet:
                 raise HTTPException(404, "Wallet not found")
+            check_edit_revision(request, resource_edit_revision("wallet", wallet), "钱包")
             sheet_rows = db.execute(
                 """SELECT id FROM flight_sheets
                    WHERE wallet_id=? OR secondary_wallet_id=?""",
@@ -13029,7 +13154,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if effective_change
             else configuration_reapply_result(triggered=False)
         )
-        return {
+        result = {
             "id": wallet_id,
             "name": body.name,
             "coin": body.coin,
@@ -13041,6 +13166,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "changed_fields": changed_fields,
             "reapply": reapply,
         }
+        return {**result, "edit_revision": resource_edit_revision("wallet", result)}
 
     @app.delete("/api/wallets/{wallet_id}")
     def delete_wallet(
@@ -13048,6 +13174,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         user: dict[str, Any] = Depends(require_role("admin")),
     ) -> dict[str, str]:
         with database.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
             wallet = db.execute("SELECT * FROM wallets WHERE id=?", (wallet_id,)).fetchone()
             if not wallet:
                 raise HTTPException(404, "Wallet not found")
@@ -13079,6 +13206,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "pool_url": row["pool_url"], "protocol": protocol,
             "tls": protocol in {"stratum+ssl", "stratum+tls"},
             "pool_password": row["pool_password"] if ROLE_LEVEL[user["role"]] >= ROLE_LEVEL["operator"] else None,
+            "edit_revision": (resource_edit_revision("pool", row)
+                              if ROLE_LEVEL[user["role"]] >= ROLE_LEVEL["operator"] else None),
             "pool_password_configured": bool(row["pool_password"]),
             "note": row["note"], "created_by": row["created_by_name"],
             "created_at": row["created_at"], "updated_at": row["updated_at"],
@@ -13125,11 +13254,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def update_pool(
         pool_id: str,
         body: PoolUpdate,
+        request: Request,
         user: dict[str, Any] = Depends(require_role("operator")),
     ) -> dict[str, Any]:
         pool_url = _validate_saved_pool_url(body.pool_url)
         now = utcnow()
         with database.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 """SELECT p.*, u.username AS created_by_name
                    FROM pools p JOIN users u ON p.created_by=u.id WHERE p.id=?""",
@@ -13137,18 +13268,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ).fetchone()
             if row is None:
                 raise HTTPException(404, "Pool not found")
+            check_edit_revision(request, resource_edit_revision("pool", row), "矿池")
             changed = [field for field, value in (
                 ("name", body.name), ("coin", body.coin),
                 ("pool_url", pool_url), ("pool_password", body.pool_password),
                 ("note", body.note),
             ) if value != row[field]]
             if changed:
-                db.execute(
+                saved = db.execute(
                     """UPDATE pools SET name=?,coin=?,pool_url=?,pool_password=?,note=?,updated_at=?
                        WHERE id=?""",
                     (body.name, body.coin, pool_url, body.pool_password,
                      body.note, now, pool_id),
                 )
+                if saved.rowcount != 1:
+                    raise HTTPException(409, "矿池记录已变化，请重新载入")
                 Database.audit(
                     db, actor=user["username"], action="pool_updated",
                     target_type="pool", target_id=pool_id,
@@ -13168,6 +13302,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         user: dict[str, Any] = Depends(require_role("admin")),
     ) -> dict[str, str]:
         with database.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT name,coin FROM pools WHERE id=?", (pool_id,)).fetchone()
             if row is None:
                 raise HTTPException(404, "Pool not found")
@@ -13271,6 +13406,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/agent-updates")
     def list_agent_updates(
         limit: int = Query(default=100, ge=1, le=500),
+        include_all_active: bool = Query(default=False),
         user: dict[str, Any] = Depends(require_role("admin")),
     ) -> list[dict[str, Any]]:
         del user
@@ -13342,10 +13478,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                    JOIN agent_releases ar ON ar.id=j.release_id
                    JOIN users u ON u.id=j.created_by
                    LEFT JOIN commands pc ON pc.id=j.post_update_command_id
-                   ORDER BY j.created_at DESC LIMIT ?""",
-                (limit,),
+                   WHERE j.command_id IN (
+                       SELECT command_id FROM agent_update_jobs
+                       ORDER BY created_at DESC, command_id DESC LIMIT ?
+                   ) OR (? AND j.status IN ('queued','dispatched','activating'))
+                   ORDER BY j.created_at DESC, j.command_id DESC""",
+                (limit, int(include_all_active)),
             ).fetchall()
         return [serialize_agent_update(row) for row in rows]
+
+    def retire_unclaimed_update_oc(db: sqlite3.Connection, command_id: str | None = None) -> None:
+        """A never-dispatched cancellation has no remote recovery to await."""
+        db.execute(
+            """UPDATE agent_update_jobs
+               SET oc_recovery_json=json_set(oc_recovery_json,'$.state','cancelled')
+               WHERE status='cancelled' AND (? IS NULL OR command_id=?)
+                 AND json_extract(oc_recovery_json,'$.state')='armed'
+                 AND json_type(oc_recovery_json,'$.command_ids')='array'
+                 AND json_array_length(oc_recovery_json,'$.command_ids')=0
+                 AND post_update_command_id IS NULL
+                 AND EXISTS (
+                     SELECT 1 FROM commands c WHERE c.id=agent_update_jobs.command_id
+                       AND c.action=? AND c.status='cancelled' AND c.dispatched_at IS NULL
+                 )""",
+            (command_id, command_id, AGENT_UPDATE_CAPABILITY),
+        )
 
     @app.delete("/api/agent-updates/history")
     def clear_agent_update_history(
@@ -13357,6 +13514,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         placeholders = ",".join("?" for _ in terminal)
         with database.connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            # Also reconcile cancellations recorded by older controllers.
+            retire_unclaimed_update_oc(db)
             deletable = db.execute(
                 f"""SELECT COUNT(*) AS count
                     FROM agent_update_jobs j
@@ -15230,14 +15389,66 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return {"status": "cleanup_pending",
                     "detail": "矿工包已从列表移除，磁盘文件尚未清理，系统将自动重试。"}
         return {"status": "deleted"}
-    def prepare_script_release(body, algorithm, options, pool_url, user):
+    def prepare_script_releases(body, user):
         # This resolver receives only controller-generated assets. Never trust
         # client URLs, filenames, digests, redirects or launch arguments.
         def fetch(asset, entry):
             return ensure_managed_miner_package(asset.miner_type,asset.os_family,asset.version,user,
                                                 variant=asset.variant,script_asset=asset,script_entry=entry)
-        return imports.prepare_github(body,algorithm,options,pool_url,database,settings,_imported_miner_target,
-                                      _plain_entry,_require_live_package,managed_miner_catalog,fetch)
+        plans = {}
+        for leg in (body, body.secondary):
+            if leg is None or leg.script_origin != "github":
+                continue
+            # The verified bundle already compiles every algorithm for this asset.
+            identity = (leg.script_key, leg.script_sha256, leg.miner_version)
+            if identity not in plans:
+                plans[identity] = imports.prepare_github(
+                    leg, leg.algorithm, leg.extra_config, leg.pool_url, database, settings,
+                    _imported_miner_target, _plain_entry, _require_live_package, managed_miner_catalog, fetch)
+        return list(plans.values())
+
+    def commit_script_flight(db, body, user, now, plans, wallet, secondary_wallet,
+                             secondary_algorithm, secondary_options):
+        if body.miner_type != "imported":
+            return {}
+        for plan in plans:
+            imports.commit_github(db, settings, _imported_miner_target, plan, user, now)
+        groups = {}
+        for role, leg, account in (("primary", body, wallet), ("secondary", body.secondary, secondary_wallet)):
+            if leg is None or leg.miner_type != "imported":
+                continue
+            _, assets = imports.check_reference(db, leg.miner_profile, leg.miner_version,
+                                                leg.algorithm, leg.pool_password)
+            imports.check_selection(leg, assets)
+            imports.check_options_for_save(leg.extra_config, assets)
+            for _, spec in assets.values():
+                imports.values(account["address"], "worker", leg.pool_password, spec, leg.pool_url, leg.coin)
+            groups[role] = assets
+        if body.secondary:
+            imports.check_pair_assets(
+                body.secondary_mode, groups["primary"], groups.get("secondary"),
+                body.extra_config, secondary_options, kind=body.secondary.miner_type,
+                algorithm=secondary_algorithm, indices=body.device_indices,
+                other_indices=body.secondary.device_indices)
+        return imports.script_labels(db)
+
+    def flight_dispatch_revision(row: sqlite3.Row) -> str:
+        # The internal fingerprint includes pool passwords. Bind it to this
+        # controller without exposing a reusable password-derived digest.
+        material = json.dumps(
+            ["flight-confirm-v1", row["id"], row["name"], _flight_sheet_configuration_fingerprint(row)],
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")
+        return hmac.new(settings.secret_key.encode("utf-8"), material, hashlib.sha256).hexdigest()
+
+    def check_flight_revision(row: sqlite3.Row, expected: str | None) -> None:
+        # Existing integrations and automatic reapplication don't use the
+        # browser's confirmation dialog. A supplied revision must always match.
+        if expected is not None and (
+            not re.fullmatch(r"[0-9a-f]{64}", expected)
+            or not hmac.compare_digest(flight_dispatch_revision(row), expected)
+        ):
+            raise HTTPException(409, "飞行表或关联钱包已变更，请重新选择并确认。")
 
     @app.get("/api/flight-sheets")
     def list_flight_sheets(
@@ -15274,20 +15485,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     native_labels[key]={"origin":"github","prerelease":preview,"version_label":"测试" if preview else "官方"}
         device_counts: defaultdict[str, int] = defaultdict(int)
         configured_device_counts: defaultdict[str, int] = defaultdict(int)
+        unconfirmed_counts: defaultdict[str, int] = defaultdict(int)
         for agent_row in agent_rows:
             active_sheet_id = _active_agent_flight_sheet_id(agent_row, settings)
             if active_sheet_id:
                 device_counts[active_sheet_id] += 1
-            configured_sheet_id = _reported_agent_flight_sheet_id(agent_row)
+            configured_sheet_id = _protected_flight_id(agent_row)
             if configured_sheet_id:
                 configured_device_counts[configured_sheet_id] += 1
+                if not _reported_agent_flight_sheet_id(agent_row):
+                    unconfirmed_counts[configured_sheet_id] += 1
         result: list[dict[str, Any]] = []
         for row in rows:
             secondary = None
             if row["secondary_coin"]:
                 secondary = {
                     "miner_type": row["secondary_miner_type"] or "generic",
-                    **native_labels.get((row["secondary_miner_type"],row["secondary_miner_version"]),{}),
+                    **(active_scripts.get(row["secondary_miner_profile"], {"script_retired": True})
+                       if row["secondary_miner_type"] == "imported" else
+                       native_labels.get((row["secondary_miner_type"],row["secondary_miner_version"]),{})),
                     "miner_version": row["secondary_miner_version"],
                     "coin": row["secondary_coin"],
                     "wallet_id": row["secondary_wallet_id"],
@@ -15316,6 +15532,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             result.append({
                 "id": row["id"],
                 "name": row["name"],
+                "dispatch_revision": flight_dispatch_revision(row) if can_view_pool_password else None,
                 "secondary_mode": row["secondary_mode"] or "integrated",
                 "miner_type": row["miner_type"] or "generic",
                 **(active_scripts.get(row["miner_profile"],{"script_retired":True}) if row["miner_type"]=="imported"
@@ -15347,6 +15564,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 # older dashboards and expose the actual configured count.
                 "device_count": device_counts[row["id"]],
                 "configured_device_count": configured_device_counts[row["id"]],
+                "unconfirmed_device_count": unconfirmed_counts[row["id"]],
                 "secondary": secondary,
                 "created_by": row["created_by_name"],
                 "created_at": row["created_at"],
@@ -15381,9 +15599,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
          secondary_algorithm, secondary_extra_config, gpu_oc) = _normalize_flight_input(
             body, miner_version, secondary_miner_version
         )
-        script_plan = prepare_script_release(body, algorithm, extra_config, pool_url, user)
+        script_plans = prepare_script_releases(body, user)
         sheet_id = str(uuid.uuid4())
-        created_source = {}
         now = utcnow()
         with database.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -15395,14 +15612,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(404, "Wallet not found")
             if wallet["coin"].upper() != body.coin.upper():
                 raise HTTPException(422, "Flight sheet coin must match the wallet coin")
-            if body.miner_type == "imported":
-                imports.commit_github(db,settings,_imported_miner_target,script_plan,user,now)
-                _, assets = imports.check_reference(db, body.miner_profile, miner_version, algorithm, body.pool_password)
-                imports.check_selection(body, assets)
-                created_source=imports.script_labels(db).get(body.miner_profile,{})
-                imports.check_options_for_save(extra_config, assets)
-                for _, spec in assets.values():
-                    imports.values(wallet["address"], "worker", body.pool_password, spec, pool_url, body.coin)
             package = None
             if body.miner_package_id:
                 package = db.execute(
@@ -15436,6 +15645,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         raise HTTPException(404, "Secondary miner package not found")
                     _require_live_package(secondary_package)
                     imports.direct_package_allowed(db, secondary_package)
+            created_sources = commit_script_flight(
+                db, body, user, now, script_plans, wallet, secondary_wallet,
+                secondary_algorithm, secondary_extra_config)
             db.execute(
                 """INSERT INTO flight_sheets
                    (id, name, miner_type, miner_version, coin, wallet_id, pool_url, miner_profile,
@@ -15543,7 +15755,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         return {
             "id": sheet_id,
-            **created_source,
+            **created_sources.get(body.miner_profile, {}),
             "name": body.name,
             "secondary_mode": body.secondary_mode,
             "miner_type": body.miner_type,
@@ -15566,6 +15778,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "secondary": (
                 {
                     "miner_type": body.secondary.miner_type,
+                    **created_sources.get(body.secondary.miner_profile, {}),
                     "miner_version": secondary_miner_version,
                     "coin": body.secondary.coin,
                     "wallet_id": body.secondary.wallet_id,
@@ -15593,6 +15806,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def update_flight_sheet(
         sheet_id: str,
         body: FlightSheetCreate,
+        request: Request,
         user: dict[str, Any] = Depends(require_role("operator")),
     ) -> dict[str, Any]:
         # Read the pinned versions first, then close SQLite before a possible
@@ -15608,9 +15822,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                    WHERE fs.id=?""",
                 (sheet_id,),
             ).fetchone()
-            if (existing_versions and existing_versions["miner_type"] == "imported"
-                    and existing_versions["miner_profile"] not in imports.active_profiles(db)):
-                raise HTTPException(409, "旧适配已停用，原飞行表仅可查看或删除")
+            if existing_versions:
+                check_edit_revision(request, flight_dispatch_revision(existing_versions), "飞行表或关联钱包")
+            if existing_versions and existing_versions["miner_type"] == "imported":
+                profiles = imports.active_profiles(db)
+                if any(existing_versions[prefix+"miner_type"] == "imported"
+                       and existing_versions[prefix+"miner_profile"] not in profiles
+                       for prefix in ("", "secondary_")):
+                    raise HTTPException(409, "旧适配已停用，原飞行表仅可查看或删除")
         if not existing_versions:
             raise HTTPException(404, "Flight sheet not found")
         _validate_managed_flight_shape(body)
@@ -15639,7 +15858,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
          secondary_algorithm, secondary_extra_config, gpu_oc) = _normalize_flight_input(
             body, miner_version, secondary_miner_version
         )
-        script_plan = prepare_script_release(body, algorithm, extra_config, pool_url, user)
+        script_plans = prepare_script_releases(body, user)
 
         now = utcnow()
         encoded_device_indices = json.dumps(body.device_indices, separators=(",", ":"))
@@ -15677,9 +15896,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ).fetchone()
             if not existing:
                 raise HTTPException(404, "Flight sheet not found")
-            if _flight_sheet_configuration_fingerprint(
-                existing
-            ) != _flight_sheet_configuration_fingerprint(existing_versions):
+            check_edit_revision(request, flight_dispatch_revision(existing), "飞行表或关联钱包")
+            if flight_dispatch_revision(existing) != flight_dispatch_revision(existing_versions):
                 raise HTTPException(409, "Flight sheet changed while it was being edited")
             wallet = db.execute(
                 "SELECT id, coin, address FROM wallets WHERE id=?", (body.wallet_id,)
@@ -15688,13 +15906,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(404, "Wallet not found")
             if wallet["coin"].upper() != body.coin.upper():
                 raise HTTPException(422, "Flight sheet coin must match the wallet coin")
-            if body.miner_type == "imported":
-                imports.commit_github(db,settings,_imported_miner_target,script_plan,user,now)
-                _, assets = imports.check_reference(db, body.miner_profile, miner_version, algorithm, body.pool_password)
-                imports.check_selection(body, assets)
-                imports.check_options_for_save(extra_config, assets)
-                for _, spec in assets.values():
-                    imports.values(wallet["address"], "worker", body.pool_password, spec, pool_url, body.coin)
+            secondary_wallet = None
             if body.miner_package_id:
                 package = db.execute(
                     "SELECT * FROM miner_packages WHERE id=?", (body.miner_package_id,),
@@ -15705,7 +15917,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 imports.direct_package_allowed(db, package)
             if body.secondary:
                 secondary_wallet = db.execute(
-                    "SELECT id, coin FROM wallets WHERE id=?",
+                    "SELECT id, coin, address FROM wallets WHERE id=?",
                     (body.secondary.wallet_id,),
                 ).fetchone()
                 if not secondary_wallet:
@@ -15723,6 +15935,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     _require_live_package(secondary_package)
                     imports.direct_package_allowed(db, secondary_package)
 
+            commit_script_flight(db, body, user, now, script_plans, wallet, secondary_wallet,
+                                 secondary_algorithm, secondary_extra_config)
             current_config = {
                 "name": existing["name"],
                 "secondary_mode": existing["secondary_mode"] or "integrated",
@@ -15936,7 +16150,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             configured_agents = [
                 row
                 for row in agent_rows
-                if _reported_agent_flight_sheet_id(row) == sheet_id
+                if _protected_flight_id(row) == sheet_id
             ]
             apply_rows = db.execute(
                 """SELECT id, agent_id, status, payload_json FROM commands
@@ -16119,6 +16333,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         agent_id: str,
         sheet_id: str,
         user: dict[str, Any] = Depends(require_role("operator")),
+        expected_revision: Annotated[str | None, Header(alias="X-RigPilot-Flight-Revision")] = None,
     ) -> dict[str, Any]:
         # Read controller state first and close the SQLite connection before a
         # first-use GitHub download.  The download may cache package metadata
@@ -16127,6 +16342,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             sheet = _load_flight_sheet_for_dispatch(db, sheet_id)
             if not sheet:
                 raise HTTPException(404, "Flight sheet not found")
+            check_flight_revision(sheet, expected_revision)
             agent = db.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
             if not agent:
                 raise HTTPException(404, "Agent not found")
@@ -16164,6 +16380,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             _validate_flight_miner_pair(
                 primary_type, secondary_type, secondary_mode
             )
+            if primary_type == "imported" and secondary_type is not None:
+                imports.require_dual_target(agent)
             _validate_wsl_flight_modes(
                 primary_type=primary_type,
                 primary_algorithm=sheet["algorithm"],
@@ -16559,6 +16777,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             current_sheet = _load_flight_sheet_for_dispatch(db, sheet_id)
             if not current_sheet:
                 raise HTTPException(404, "Flight sheet not found")
+            check_flight_revision(current_sheet, expected_revision)
             current_fingerprint = _flight_sheet_configuration_fingerprint(current_sheet)
             if current_fingerprint != prepared_fingerprint:
                 raise HTTPException(
@@ -16591,26 +16810,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 current_sheet["worker_name_template"], latest_agent
             )
             if primary_type == "imported":
-                if (payload["secondary"] is not None or gpu_oc is not None or has_wsl_leg
-                        or current_sheet["miner_package_id"]
-                        or payload["primary"]["device_indices"] or secondary_mode != "integrated"):
-                    raise HTTPException(409, "导入矿工仅支持原生单主矿工，请重新核实配置")
-                _validate_pool_url(payload["primary"]["pool_url"], miner_type="imported")
-                package, description, item = imports.bind(
-                    db, latest_agent, current_sheet["miner_profile"], current_sheet["miner_version"],
-                    current_sheet["algorithm"], payload["primary"]["pool_password"],
-                    imports.stored_options(current_sheet),
-                )
-                _require_import_file(item)
-                imports.values(payload["primary"]["wallet_address"], payload["worker_name"],
-                               payload["primary"]["pool_password"], description["adapter"],
-                               payload["primary"]["pool_url"], payload["primary"]["coin"])
-                payload["primary"].update(miner_package=package, extra_config=description)
-                needs_v2 = import_contract.requires_v2(description["adapter"])
-                payload[CONTROLLER_FLIGHT_DISPATCH_MARKER]["minimum_agent_version"] = "0.9.7" if needs_v2 else "0.9.6"
-                required_capabilities.extend([MANAGED_MINING_CAPABILITY, import_contract.CAPABILITY])
+                for leg in (payload["primary"], payload["secondary"]):
+                    if leg and leg["miner_type"] == "imported":
+                        _validate_pool_url(leg["pool_url"], miner_type="imported")
+                for item in imports.check_flight(db, latest_agent, payload, sheet=current_sheet, prepare=True):
+                    _require_import_file(item)
+                dual = payload["secondary"] is not None
+                needs_v2 = dual or import_contract.requires_v2(payload["primary"]["extra_config"]["adapter"])
+                payload[CONTROLLER_FLIGHT_DISPATCH_MARKER]["minimum_agent_version"] = (
+                    "0.9.8" if dual else "0.9.7" if needs_v2 else "0.9.6")
+                if MANAGED_MINING_CAPABILITY not in required_capabilities:
+                    required_capabilities.append(MANAGED_MINING_CAPABILITY)
+                required_capabilities.append(import_contract.CAPABILITY)
                 if needs_v2:
                     required_capabilities.append(import_contract.CAPABILITY_V2)
+                if dual:
+                    required_capabilities.append(import_contract.CAPABILITY_SRB_DUAL)
             options = oc.config(latest_agent)
             if options["enabled"]:
                 latest_agent = reconcile_gpu_oc_replay_blocks(db, agent_id=agent_id)
@@ -16666,6 +16881,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             now = utcnow()
             if isinstance(automatic_reapply, dict):
                 desired_apply = automatic_reapply.get("desired_apply") is True
+                if (str(automatic_reapply.get("trigger_id", "")).startswith("desired:replacement:")
+                        and not latest_agent["mining_autostart_enabled"]):
+                    raise HTTPException(409, "已关闭开机自启，继承后不自动恢复飞行表")
                 active_claim = db.execute(
                     """SELECT 1 FROM configuration_refreshes
                        WHERE agent_id=? AND generation_id=? AND claim_token=?
@@ -16820,15 +17038,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sheet_id: str,
         body: FlightSheetBatchApplyRequest,
         user: dict[str, Any] = Depends(require_role("operator")),
+        expected_revision: Annotated[str | None, Header(alias="X-RigPilot-Flight-Revision")] = None,
     ) -> dict[str, Any]:
         """Apply one flight sheet to only the explicitly selected devices."""
 
         with database.connection() as db:
-            sheet = db.execute(
+            sheet = _load_flight_sheet_for_dispatch(db, sheet_id) if expected_revision is not None else db.execute(
                 "SELECT id, name FROM flight_sheets WHERE id=?", (sheet_id,)
             ).fetchone()
         if sheet is None:
             raise HTTPException(404, "Flight sheet not found")
+        check_flight_revision(sheet, expected_revision)
 
         accepted: list[dict[str, Any]] = []
         rejected: list[dict[str, Any]] = []
@@ -16837,7 +17057,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 # This deliberately invokes the authoritative single-device
                 # path. Platform, Agent capability, package, WSL, dual-miner,
                 # OC and command-conflict checks must never diverge here.
-                queued = apply_flight_sheet(agent_id, sheet_id, user)
+                queued = apply_flight_sheet(agent_id, sheet_id, user, expected_revision)
             except HTTPException as exc:
                 rejected.append(
                     {
@@ -17247,59 +17467,69 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/oc-templates")
     def list_oc_templates(user: dict[str, Any] = Depends(current_user)) -> list[dict]:
         with database.connection() as db:
-            return oc.templates(db)
+            return [_editable_oc_template(t) for t in oc.templates(db)]
 
-    def save_oc_template(body: OcTemplate, user: dict, template_id: str | None = None) -> dict:
+    def check_oc_template_revision(db: sqlite3.Connection, request: Request, template_id: str) -> None:
+        template = next((t for t in oc.templates(db) if t["id"] == template_id), None)
+        if template is None:
+            raise HTTPException(404, "OC 模板不存在")
+        check_edit_revision(request, _oc_edit_revision("oc-template", template_id, template), "OC 模板")
+
+    def save_oc_template(
+        body: OcTemplate | OcGroupedTemplate, user: dict, request: Request, template_id: str | None = None,
+    ) -> dict:
         creating = template_id is None
         template_id = template_id or uuid.uuid4().hex
         with database.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             if creating and db.execute("SELECT count(*) FROM oc_templates").fetchone()[0] >= oc.MAX_TEMPLATES:
                 raise HTTPException(409, "OC 模板数量已达上限")
-            values = (
-                body.name, body.algorithm, body.model, body.brand,
-                json.dumps(body.setting.model_dump(exclude_none=True), separators=(",", ":")),
-                body.policy.model_dump_json(), utcnow(), template_id,
-            )
+            if not creating:
+                check_oc_template_revision(db, request, template_id)
+            values = (*oc.template_values(db, body, template_id), utcnow(), template_id)
             try:
                 if creating:
                     db.execute(
                         """INSERT INTO oc_templates
-                           (name,algorithm,model,brand,setting_json,policy_json,updated_at,id)
-                           VALUES(?,?,?,?,?,?,?,?)""", values,
+                           (name,algorithm,model,brand,setting_json,policy_json,profiles_json,updated_at,id)
+                           VALUES(?,?,?,?,?,?,?,?,?)""", values,
                     )
                 elif not db.execute(
                     """UPDATE oc_templates SET name=?,algorithm=?,model=?,brand=?,
-                       setting_json=?,policy_json=?,updated_at=? WHERE id=?""", values,
+                       setting_json=?,policy_json=?,profiles_json=?,updated_at=? WHERE id=?""", values,
                 ).rowcount:
                     raise HTTPException(404, "OC 模板不存在")
             except sqlite3.IntegrityError as exc:
                 raise HTTPException(409, "已有名称或匹配条件相同的 OC 模板") from exc
+            scopes = ([scope for profile in body.profiles for scope in (profile, *profile.brands)]
+                      if isinstance(body, OcGroupedTemplate) else [body])
             Database.audit(
                 db, actor=user["username"], action="oc_template_created" if creating else "oc_template_updated",
                 target_type="oc_template", target_id=template_id,
-                details={"name": body.name, "fields": sorted(body.setting.model_fields_set)},
+                details={"name": body.name, "fields": sorted({k for scope in scopes for k in scope.parameters()}),
+                         "profiles": len(body.profiles) if isinstance(body, OcGroupedTemplate) else 1},
             )
-            return next(t for t in oc.templates(db) if t["id"] == template_id)
+            return _editable_oc_template(next(t for t in oc.templates(db) if t["id"] == template_id))
 
     @app.post("/api/oc-templates", status_code=201)
     def create_oc_template(
-        body: OcTemplate, user: dict[str, Any] = Depends(require_role("operator")),
+        body: OcTemplate | OcGroupedTemplate, request: Request, user: dict[str, Any] = Depends(require_role("operator")),
     ) -> dict:
-        return save_oc_template(body, user)
+        return save_oc_template(body, user, request)
 
     @app.put("/api/oc-templates/{template_id}")
     def update_oc_template(
-        template_id: str, body: OcTemplate, user: dict[str, Any] = Depends(require_role("operator")),
+        template_id: str, body: OcTemplate | OcGroupedTemplate, request: Request, user: dict[str, Any] = Depends(require_role("operator")),
     ) -> dict:
-        return save_oc_template(body, user, template_id)
+        return save_oc_template(body, user, request, template_id)
 
     @app.delete("/api/oc-templates/{template_id}")
     def delete_oc_template(
-        template_id: str, user: dict[str, Any] = Depends(require_role("admin")),
+        template_id: str, request: Request, user: dict[str, Any] = Depends(require_role("admin")),
     ) -> dict:
         with database.connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            check_oc_template_revision(db, request, template_id)
             for agent in db.execute("SELECT oc_manager_config_json FROM agents"):
                 if template_id in oc.config(agent)["bindings"].values():
                     raise HTTPException(409, "该 OC 模板已被设备绑定，请先解除飞行表绑定")
@@ -17311,13 +17541,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.put("/api/agents/{agent_id}/gpu-oc/manager")
     def save_oc_config(
-        agent_id: str, body: OcManagerConfig, user: dict[str, Any] = Depends(require_role("operator")),
+        agent_id: str, body: OcManagerConfig, request: Request, user: dict[str, Any] = Depends(require_role("operator")),
     ) -> dict:
         with database.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             agent = db.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
             if not agent:
                 raise HTTPException(404, "Agent not found")
+            check_edit_revision(request, _oc_edit_revision("oc-manager", agent_id, oc.config(agent)), "设备 OC 规则")
             if body.enabled:
                 oc.require_manager(agent)
                 require_oc_handoff(agent)
@@ -17327,7 +17558,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        (body.model_dump_json(), agent_id))
             Database.audit(db, actor=user["username"], action="oc_manager_saved",
                            target_type="agent", target_id=agent_id, details=body.model_dump())
-            return {"status": "saved", **body.model_dump()}
+            values = body.model_dump()
+            return {"status": "saved", **values, "edit_revision": _oc_edit_revision("oc-manager", agent_id, values)}
 
     def require_oc_handoff(agent) -> None:
         scope = _current_flight_oc_scope(agent)
@@ -17336,17 +17568,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 409, "设备仍有 SRBMiner OC，请先在普通模式下重新下发一份不含矿工 OC 的飞行表，再启用模板",
             )
 
-    def resolve_oc_plan(db, agent, sheet, options: dict) -> list[dict]:
+    def resolve_oc_plan(db, agent, sheet, options: dict, *, skipped: list | None = None) -> list[dict]:
         if options["enabled"]:
             require_oc_handoff(agent)
             if sheet["miner_type"] == "imported":
-                version = imports.record(db, sheet["miner_profile"])
-                if version["resource"] == "cpu":
-                    return []
-                sheet = {**dict(sheet), "_imported_resource": version["resource"]}
+                sheet = dict(sheet)
+                for prefix in ("", "secondary_"):
+                    if sheet[prefix+"miner_type"] == "imported":
+                        version = imports.record(db, sheet[prefix+"miner_profile"])
+                        sheet[prefix+"script_resource"] = version["resource"]
         desired = _desired_gpu_oc_entries(agent["desired_gpu_oc_json"])
         blocked = {item["gpu_uuid"] for item in desired if _gpu_oc_replay_is_blocked(item)}
-        return oc.resolve(db, agent, sheet, desired, options, _validate_agent_gpu_oc_setting, blocked)
+        return oc.resolve(db, agent, sheet, desired, options, _validate_agent_gpu_oc_setting, blocked,
+                          skipped=skipped)
 
     def restart_oc_plan(agent, scope: dict) -> list[dict]:
         """Rebind the last acknowledged launch, never a later unsent template edit."""
@@ -17382,7 +17616,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not sheet:
                 raise HTTPException(404, "Flight sheet not found")
             oc.check_bindings(db, body.bindings)
-            return {"rows": resolve_oc_plan(db, agent, sheet, body.model_dump())}
+            skipped = []
+            rows = resolve_oc_plan(db, agent, sheet, body.model_dump(), skipped=skipped)
+            return {"rows": rows, **({"skipped": skipped} if skipped else {})}
 
     @app.post("/api/agents/{agent_id}/gpu-oc/restore", status_code=201)
     def restore_oc_state(
@@ -18563,6 +18799,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                        WHERE command_id=?""",
                     (cancelled_at, cancelled_at, command_id),
                 )
+                retire_unclaimed_update_oc(db, command_id)
                 Database.audit(
                     db,
                     actor=user["username"],
@@ -18745,6 +18982,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ("wallets", "created_by"),
         ("pools", "created_by"),
         ("miner_packages", "created_by"),
+        ("miner_scripts", "created_by"),
+        ("miner_script_bindings", "created_by"),
         ("agent_releases", "created_by"),
         ("flight_sheets", "created_by"),
         ("configuration_refreshes", "requested_by"),

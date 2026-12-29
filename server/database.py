@@ -133,6 +133,7 @@ CREATE TABLE IF NOT EXISTS oc_templates (
     setting_json TEXT NOT NULL,
     policy_json TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    profiles_json TEXT,
     UNIQUE(algorithm, model, brand)
 );
 
@@ -512,6 +513,8 @@ class Database:
             # deliberately and restored safely around the rebuild.
             self._migrate_agent_releases_table(db)
             self._migrate_agents_table(db)
+            if "profiles_json" not in {r["name"] for r in db.execute("PRAGMA table_info(oc_templates)")}:
+                db.execute("ALTER TABLE oc_templates ADD COLUMN profiles_json TEXT")
             self._migrate_miner_packages_table(db)
             self._migrate_script_origins(db)
             self._retire_dead_tables(db)
