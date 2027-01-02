@@ -4595,20 +4595,18 @@ async function savePool() {
   }
 }
 
-function poolSelectorOptions(coin, selected = "") {
-  const pools = (Array.isArray(state.pools) ? state.pools : []).filter((pool) => !coin || pool.coin === coin.toUpperCase());
-  return { pools, html: '<option value="">手工填写矿池地址</option>' + pools.map((pool) => `<option value="${escapeHtml(pool.id)}">${escapeHtml(pool.coin)} · ${escapeHtml(pool.name)} · ${escapeHtml(poolProtocolLabel(pool.protocol))}</option>`).join(""), selected };
-}
-
-function populateSavedPoolSelectors() {
-  const options = [
-    ["#flightSavedPool", state.wallets.find((item) => item.id === $("#flightWallet")?.value)?.coin || ""],
-    ["#flightSecondarySavedPool", state.wallets.find((item) => item.id === $("#flightSecondaryWallet")?.value)?.coin || ""],
-  ];
-  for (const [selector, coin] of options) {
-    const select = $(selector);
+function populateSavedPoolSelectors(leg) {
+  for (const prefix of leg ? [leg] : ["flight", "flightSecondary"]) {
+    const select = $(`#${prefix}SavedPool`);
     if (!select) continue;
-    const { pools, html } = poolSelectorOptions(coin, select.value);
+    const walletId = $(`#${prefix}Wallet`)?.value;
+    const coin = state.wallets.find(wallet => wallet.id === walletId)?.coin?.toUpperCase();
+    const pools = coin && Array.isArray(state.pools) ? state.pools.filter(pool => pool.coin === coin) : [];
+    const manual = prefix === "flight" ? "手工填写矿池地址" : "手工填写第二矿池地址";
+    const html = `<option value="">${manual}</option>` + pools.map(pool =>
+      `<option value="${escapeHtml(pool.id)}">${escapeHtml(pool.coin)} · ${escapeHtml(pool.name)} · ${escapeHtml(pool.pool_url)}</option>`
+    ).join("");
+    if (select.innerHTML === html) continue;
     const selected = select.value;
     select.innerHTML = html;
     select.value = pools.some((pool) => pool.id === selected) ? selected : "";
@@ -6129,7 +6127,8 @@ function gpuActiveOcMarkup(agent, gpu) {
   const replayBlock = desired?.replay_block;
   const replayBlocked = replayBlock && typeof replayBlock === "object"
     && typeof desired?.intent_id === "string" && replayBlock.intent_id === desired.intent_id
-    && ["hardware_reset_required", "hardware_fault", "recovery_failed", "state_persistence_failed", "legacy_reset_required"].includes(replayBlock.reason);
+    && ["hardware_reset_required", "hardware_fault", "recovery_failed", "state_persistence_failed",
+      "legacy_reset_required", "agent_protection", "retry_exhausted"].includes(replayBlock.reason);
   if (desired) addRecord(desired.setting, replayBlocked ? "控制端已保存 · 自动重试已暂停" : "控制端已保存");
   const miningState = String(miningStatusForAgent(agent)?.state || "").toLowerCase();
   gpuOcProfiles(agent).forEach((profile) => {
@@ -6148,11 +6147,15 @@ function gpuActiveOcMarkup(agent, gpu) {
   if (replayBlocked) {
     const recoveryLabels = { rolled_back: "上次尝试：参数已回滚", defaults_restored: "上次尝试：参数恢复默认",
       partial: "上次尝试：参数部分恢复", failed: "上次尝试：参数恢复未完成" };
-    const facts = [replayBlock.reason === "legacy_reset_required" ? "旧 Agent 未上报恢复结果"
-      : Object.hasOwn(recoveryLabels, replayBlock.recovery_status) ? recoveryLabels[replayBlock.recovery_status] : "恢复结果未确认"];
+    const pause = {
+      agent_protection: "Agent 已保护这张卡，请排查显卡状态后重新保存",
+      retry_exhausted: "连续应用失败，请核对参数后重新保存",
+    }[replayBlock.reason];
+    const facts = [pause || (replayBlock.reason === "legacy_reset_required" ? "旧 Agent 未上报恢复结果"
+      : Object.hasOwn(recoveryLabels, replayBlock.recovery_status) ? recoveryLabels[replayBlock.recovery_status] : "恢复结果未确认")];
     if (replayBlock.hardware_reset_required === true) facts.push("上次尝试报告需要设备重置");
     if (replayBlock.hardware_identity_confirmed === false) facts.push("故障回执未确认硬件身份");
-    if (replayBlock.state_reconciled === false) facts.push("Agent 记录同步未确认");
+    if (!pause && replayBlock.state_reconciled === false) facts.push("Agent 记录同步未确认");
     const resetFields = new Set((Array.isArray(replayBlock.confirmed_reset) ? replayBlock.confirmed_reset : [])
       .filter((row) => row?.gpu_uuid === desired.gpu_uuid && Array.isArray(row.reset))
       .flatMap((row) => row.reset.filter((field) => gpuOcFields.includes(field))));
@@ -7172,6 +7175,7 @@ function ocEventText(code) {
     recovery_failed: "恢复失败", drift: "参数偏离", nvidia_tdr: "NVIDIA 驱动超时复位",
     unattributed_reset: "检测到复位，暂无法定位显卡", xid_79: "GPU 总线连接中断（Xid 79）",
     gpu_lost: "无法访问显卡", reset_required: "显卡需要复位", identity_changed: "显卡身份变化",
+    index_remapped: "已按显卡 UUID 更新编号",
     fan_released: "风扇控制已交还驱动", fan_failed: "风扇控制失败", sensor_missing: "缺少传感器读数",
   };
   return Object.hasOwn(labels, code) ? labels[code] : String(code || "未知事件");
@@ -11359,6 +11363,7 @@ function importedPlatforms(adapter) {
 }
 
 function presetMatchesPlatform(adapter, platform, options) {
+  if (adapter?.script_key === "onezerominer") return !!adapter.platforms?.[platform];
   if (!adapter?.presetPlatforms?.[platform]) return false;
   if (adapter.launch.preset !== "pearlminer") return true;
   const entry = adapter.programs?.[platform];
@@ -11372,6 +11377,13 @@ function presetMatchesPlatform(adapter, platform, options) {
 function importedDeviceIssue(agent, adapter, options, secondary = null) {
   if (!adapter) return "适配版本或对应平台包不可用";
   const caps = Array.isArray(agent?.capabilities) ? agent.capabilities : [];
+  if (adapter.script_key === "onezerominer" && !caps.includes("managed_mining.flight_scripts.onezerominer.v1")) {
+    return "当前 Agent 不支持 OneZeroMiner 脚本，请先更新 Agent";
+  }
+  if (adapter.script_key === "onezerominer" && Object.keys(options || {}).length
+      && !caps.includes("managed_mining.flight_scripts.onezerominer.options.v1")) {
+    return "当前 Agent 不支持 OneZeroMiner 自定义参数，请升级或清空参数";
+  }
   if (secondary && (!agentVersionAtLeast(agent.agent_version, [0,9,8])
       || !caps.includes("managed_mining.flight_scripts.srb_dual.v1")
       || !caps.includes("managed_mining.flight_scripts.v2"))) return "脚本双挖需要 Agent 0.9.8+ 及双挖能力";
@@ -11489,30 +11501,384 @@ function importedFlightLabel(sheet) {
   return [adapter?.name || sheet.script_key, sheet.miner_version, channel, sheet.algorithm, sheet.script_retired ? "旧适配已停用" : "适配脚本"].filter(Boolean).join(" · ");
 }
 
-// The rule file only identifies a trusted preset. Job settings stay on the flight.
-function readPresetOptions(elements, kind) {
-  const options = {};
-  const saved = new Set((elements.type.dataset?.storedOptions || "").split(","));
-  const set = (name, value, fallback) => {
-    if (value !== fallback || saved.has(name)) options[name] = value;
+// Local flight controls for the verified OneZeroMiner argv script. The
+// descriptor and the four files in the registration ZIP remain unchanged.
+function oneZeroFields(algorithm) {
+  const fields = [];
+  if (["pearlhash", "qhash"].includes(algorithm)) {
+    fields.push({key:"kernel", title:"计算内核", vector:true, max:algorithm === "qhash" ? 2 : 3});
+  }
+  fields.push({key:"power_save", title:"节能档位", vector:true, max:3});
+  if (["quantus", "poseidon2b"].includes(algorithm)) {
+    fields.push({key:"intensity", title:"计算强度", vector:true, max:12});
+  }
+  fields.push(
+    {key:"max_memory", title:"显存分配上限", unit:"%", min:1, max:100},
+    {key:"stats_interval", title:"日志间隔", unit:"秒", min:5, max:86400, hint:"默认 30"},
+    {key:"hashrate_avg", title:"算力平均窗口", unit:"秒", min:1, max:86400, hint:"默认 10"},
+    {key:"max_no_acc", title:"无有效份额超时", unit:"分钟", min:1, max:1440, hint:"默认 15"},
+    {key:"cpu_check", title:"提交前用 CPU 校验份额", toggle:true},
+  );
+  if (algorithm === "pearlhash") fields.push({key:"disable_pearlhash_telemetry", title:"不向矿池发送显卡型号", toggle:true});
+  if (algorithm === "xelishashv3") fields.push({key:"xelis_solo", title:"Xelis 单独挖矿（Solo）", toggle:true});
+  return fields;
+}
+
+function oneZeroFlag(key) {
+  return "--" + key.replaceAll("_", "-");
+}
+
+function checkOneZeroOptions(algorithm, options, parsed = {}) {
+  const fields = oneZeroFields(algorithm);
+  const seen = new Set();
+  const fail = message => { throw new Error(message); };
+  function check(field, value) {
+    const key = field.key;
+    const flag = oneZeroFlag(key);
+    if (seen.has(key)) fail(`${flag} 重复了。请只填写一次。`);
+    seen.add(key);
+    if (field.toggle) {
+      if (value !== true) fail(`${flag} 是开关，不需要填写值。`);
+    } else if (field.vector) {
+      const parts = String(value).split(",");
+      if (String(value).length > 256 || parts.length > 64 ||
+          parts.some(v => v !== "*" && (!/^[1-9][0-9]?$/.test(v) || Number(v) > field.max))) {
+        fail(`${field.title}（${flag}）只接受 1–${field.max} 或 *，多卡用英文逗号分隔。`);
+      }
+    } else if (!/^[0-9]{1,5}$/.test(String(value)) || Number(value) < field.min || Number(value) > field.max) {
+      fail(`${field.title}（${flag}）请输入 ${field.min}–${field.max} 的整数。`);
+    }
+  }
+  for (const field of fields) {
+    if (Object.hasOwn(options,field.key)) check(field,options[field.key]);
+  }
+  const raw = options.extra_args || "";
+  if (!raw) return;
+  if (raw.length > 4096 || /[^a-zA-Z0-9=,* \t\r\n-]/.test(raw)) fail("仅支持当前算法列出的选项和数值。");
+  const tokens = raw.trim().split(/\s+/);
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i], pos = token.indexOf("=");
+    let flag = pos < 0 ? token : token.slice(0, pos);
+    if (flag === "-i") flag = "--intensity";
+    const field = fields.find(f => oneZeroFlag(f.key) === flag);
+    if (!field) fail("当前算法不支持此参数。请核对下方允许列表，勿覆盖连接、API 或 OC。");
+    const value = pos >= 0 ? token.slice(pos+1) : field.toggle ? true : tokens[++i];
+    if (!field.toggle && (!value || value.startsWith("-"))) fail(`${flag} 缺少参数值。`);
+    check(field, value);
+    parsed[field.key] = field.vector || field.toggle ? value : Number(value);
+  }
+}
+
+// Each textarea owns its own draft. Structured options go back through the
+// existing typed validators. Only literal, unconsumed arguments go to extra_args.
+const flightCliDrafts = new WeakMap();
+
+function flightCliSchema(kind, algorithm, cpu, script) {
+  if (kind === "onezerominer") {
+    const fields = oneZeroFields(algorithm).map(f => ({
+      name:f.key, flag:oneZeroFlag(f.key), title:f.title,
+      type:f.toggle ? "boolean" : f.vector ? "vector" : "integer",
+      minimum:f.min, maximum:f.max, unit:f.unit, hint:f.hint,
+    }));
+    return {kind, algorithm, script, fields};
+  }
+  const excluded = new Set(["tls","extra_args","gpu_backend","cuda_variant","resource_kind","quic_wallet_mode","tls_cert_sha256"]);
+  const cpuOnly = new Set(["cpu_threads","cpu_threads_reduce","cpu_threads_intensity","cpu_max_threads_hint",
+    "huge_pages","randomx_1gb_pages","pause_on_battery"]);
+  const flags = {
+    cpu_threads: kind === "xmrig" ? "--threads" : "--cpu-threads",
+    huge_pages: kind === "xmrig" ? "--no-huge-pages" : "--disable-huge-pages",
+    randomx_1gb_pages: kind === "xmrig" ? "--randomx-1gb-pages" : "--randomx-use-1gb-pages",
   };
-  for (const input of $$("[data-adapter-option]", adapterOptionContainer(elements.prefix || "flight"))) {
-    if (input.disabled) continue;
-    const key=input.dataset.adapterOption;
-    if (input.type === "checkbox") set(key, input.checked, false);
-    else if (input.value !== "" && ["cpu_threads_reduce","cpu_threads_intensity"].includes(key)) options[key]=Number(input.value);
+  const labels = {
+    keepalive:"矿池保活", extended_log:"扩展日志", cpu_threads:"CPU 线程数", cpu_threads_reduce:"减少线程数",
+    cpu_threads_intensity:"CPU 线程强度", cpu_max_threads_hint:"自动线程占比", huge_pages:"禁用大页",
+    randomx_1gb_pages:"启用 1 GB 大页", pause_on_battery:"电池供电时暂停",
+  };
+  const fields = [];
+  for (const spec of minerAdapterDefinition(kind)?.options || []) {
+    const name = spec.name;
+    if ((spec.scope || "job") !== "job" || excluded.has(name) || (!cpu && cpuOnly.has(name))) continue;
+    if (script && kind === "srbminer" && name === "randomx_1gb_pages" && !["randomx","randomarq"].includes(algorithm)) continue;
+    const field = {...spec,flag:flags[name] || "--"+name.replaceAll("_","-"),title:labels[name] || spec.label || spec.description || name};
+    if (name === "cpu_threads" && !["xmrig","srbminer"].includes(kind) && spec.description) field.title += " · "+spec.description;
+    if (name === "cpu_threads" && kind === "xmrig" && !script) field.maximum = Math.min(256, spec.maximum ?? 256);
+    fields.push(field);
   }
-  if (kind === "xmrig" || (kind==="srbminer" && (elements.type.dataset?.scriptResource==="cpu" || elements.algorithm.value==="randomx"))) {
-    if (elements.cpuThreads.value) options.cpu_threads = Number(elements.cpuThreads.value);
-    if (kind==="xmrig" && elements.cpuHint.value) options.cpu_max_threads_hint = Number(elements.cpuHint.value);
-    set("huge_pages", elements.hugePages.checked, true);
+  return {kind, algorithm, script, fields};
+}
+
+// Keep the original token slices. Quotes and backslashes follow the controller's
+// _split_extra_args rules, with no interpolation or shell evaluation.
+function flightCliTokens(text) {
+  const tokens = [];
+  let quote = "", value = "", start = -1;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (!quote && /\s/.test(c)) {
+      if (start >= 0) tokens.push({value, start, end:i});
+      start = -1;
+      value = "";
+      continue;
+    }
+    if (start < 0) start = i;
+    if (c === "\\" && quote !== "'") {
+      let end = i + 1;
+      while (text[end] === "\\") end++;
+      const count = end - i;
+      if (text[end] === '"') {
+        value += "\\".repeat(Math.floor(count/2));
+        if (count % 2) value += '"';
+        else quote = quote ? "" : '"';
+        i = end;
+      } else {
+        value += text.slice(i,end);
+        i = end - 1;
+      }
+    } else if (c === quote) quote = "";
+    else if (!quote && (c === "'" || c === '"')) quote = c;
+    else value += c;
   }
+  if (quote) throw new Error("引号尚未闭合，请检查参数值。");
+  if (start >= 0) tokens.push({value, start, end:text.length});
+  return tokens;
+}
+
+// The guide, click targets and value conversion must agree about which
+// switches the selected miner and algorithm support.
+function flightCliGuideFields(schema) {
+  const {kind, algorithm} = schema;
+  const fields = [...schema.fields];
+  if (kind === "srbminer") {
+    if (algorithm === "pearlhash") fields.push({flag:"--pearl-k1",type:"boolean",title:"启用 K1，也可指定设备编号列表"});
+    fields.push({flag:"--hashrate-report-interval",type:"integer",title:"算力报告间隔（秒），建议 30"});
+  }
+  if (kind === "pearlminer" && algorithm === "pearlhash") {
+    fields.push({flag:"--startup-bench",type:"boolean",title:"启动时运行基准测试"});
+  }
+  if (kind === "xmrig") fields.push({flag:"--print-time",type:"integer",title:"日志间隔（秒）"});
+  return fields;
+}
+
+function flightCliMatches(schema, text) {
+  const tokens = flightCliTokens(text);
+  const fields = new Map(flightCliGuideFields(schema).map(field => [field.flag,field]));
+  const matches = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i], next = tokens[i+1];
+    const eq = token.value.indexOf("=");
+    let flag = eq < 0 ? token.value : token.value.slice(0,eq);
+    const compact = schema.kind === "xmrig" && /^-t\d+$/.test(token.value);
+    if (schema.kind === "xmrig" && (compact || flag === "-t")) flag = "--threads";
+    if (schema.kind === "xmrig" && flag === "-k") flag = "--keepalive";
+    if (schema.kind === "onezerominer" && flag === "-i") flag = "--intensity";
+    const field = fields.get(flag);
+    if (!field) continue;
+    let value = null, start = token.end, end = token.end;
+    if (compact || eq >= 0) {
+      value = token.value.slice(compact ? 2 : eq+1);
+      start = compact ? text.indexOf("-t",token.start)+2 : text.indexOf("=",token.start)+1;
+    } else if (next && (!next.value.startsWith("-") || /^-\d/.test(next.value))) {
+      ({value,start,end} = next);
+      i++;
+    }
+    // Quotes around a whole token, such as "--threads=4", also wrap
+    // the value. Keep the closing quote outside the edit range.
+    if ((compact || eq >= 0) && (text[token.start] === '"' || text[token.start] === "'")
+        && text[end-1] === text[token.start]) end--;
+    matches.push({field, token, value, start, end});
+  }
+  return matches;
+}
+
+function flightCliEdit(schema, text, flag) {
+  const field = flightCliGuideFields(schema).find(row => row.flag === flag);
+  if (!field) throw new Error("当前算法不支持该参数。");
+  const found = flightCliMatches(schema,text).find(row => row.field.flag === flag);
+  if (found && found.value !== null && found.value !== "") {
+    let {start,end} = found;
+    const raw = text.slice(start,end);
+    if (raw.length >= 2 && ["'",'"'].includes(raw[0]) && raw.at(-1) === raw[0]) {
+      start++;
+      end--;
+    }
+    return {start,end,insert:""};
+  }
+  const sample = field.type === "boolean" ? "true" : "x";
+  // Append on a fresh line, even if part of the current draft is selected.
+  // Complete a bare switch or a flag ending in "=" in place.
+  const offset = found ? found.start : text.length;
+  const lead = found ? (found.value === null ? " " : "") : (text && !text.endsWith("\n") ? "\n" : "")+flag+" ";
+  const start = offset+lead.length;
+  return {offset,replaceEnd:found?.end ?? offset,insert:lead+sample,start,end:start+sample.length};
+}
+
+// true/false are editor conveniences. Keepalive has a real boolean argument.
+// Presence-only switches must never forward a literal "true" or "false".
+function normalizeFlightCliExamples(schema, text) {
+  const seen = new Set(), edits = [];
+  for (const {field,token,value,end} of flightCliMatches(schema,text)) {
+    const flag = field.flag;
+    if (value?.toLowerCase() === "x") throw new Error(`请把 ${flag} 后的 x 替换为实际值。`);
+    if (field.type !== "boolean") {
+      if (!field.name && !/^\d+$/.test(value || "")) throw new Error(`${flag} 需要填写整数秒数。`);
+      continue;
+    }
+    if (seen.has(flag)) throw new Error(`${flag} 重复，请仅填写一次。`);
+    seen.add(flag);
+    if (value === null || field.name === "keepalive") continue;
+    if (flag === "--pearl-k1" && !/^(true|false)$/i.test(value)) continue;
+    if (!/^(true|false)$/i.test(value)) throw new Error(`${flag} 只接受 true 或 false，也可以只写开关名。`);
+    edits.push({start:token.start,end,replacement:value.toLowerCase()==="true" ? flag : ""});
+  }
+  for (const {start,end,replacement} of edits.reverse()) {
+    text = text.slice(0,start)+replacement+text.slice(end);
+  }
+  return edits.length ? text.trim() : text;
+}
+
+function formatFlightCli(schema, seed, editing) {
+  const lines = [], original = {};
+  for (const field of schema.fields) {
+    const {name, type, flag} = field;
+    let value = seed[name];
+    if (type === "integer" && !Number.isSafeInteger(value)) value = null;
+    if (value == null && !schema.script && !editing) value = field.default;
+    if (value == null || value === "") continue;
+    original[name] = value;
+    if (type === "boolean") {
+      if (name === "keepalive" && value === false && schema.kind === "srbminer") {
+        lines.push("--keepalive false");
+      } else if (name === "huge_pages" ? !value : value) {
+        lines.push(name === "keepalive" && schema.kind === "srbminer" ? "--keepalive true" : flag);
+      }
+    } else if (!(name === "cpu_max_threads_hint" && value === 100 && !schema.script)) {
+      lines.push(flag + " " + value);
+    }
+  }
+  if (schema.script && schema.kind === "srbminer" && schema.algorithm === "pearlhash" && seed.pearl_k1 != null) {
+    original.pearl_k1 = seed.pearl_k1;
+    if (seed.pearl_k1) lines.push("--pearl-k1");
+  }
+  if (typeof seed.extra_args === "string") {
+    original.extra_args = seed.extra_args;
+    if (seed.extra_args) lines.push(seed.extra_args);
+  } else if (!schema.script && !editing) original.extra_args = "";
+  return {original, rendered:lines.join("\n").replace(/\r\n?/g,"\n")};
+}
+
+function parseFlightCli(schema, text) {
+  const {kind, algorithm, fields, script} = schema;
+  if (text.length > 8192 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text)) throw new Error("参数过长或包含控制字符。");
+  text = normalizeFlightCliExamples(schema, text);
+  if (kind === "onezerominer") {
+    const result = {};
+    checkOneZeroOptions(algorithm, {extra_args:text.trim()}, result);
+    return result;
+  }
+  const tokens = flightCliTokens(text);
+  const options = {}, seen = new Set();
+  const names = new Map(fields.map(f => [f.flag, f]));
+  if (kind === "xmrig") {
+    names.set("-t", names.get("--threads"));
+    names.set("-k", names.get("--keepalive"));
+  }
+  // A value omitted by the operator means the miner's default. The built-in
+  // editor initially shows enabled keepalive explicitly, so it can be removed.
+  if (!script) for (const field of fields) {
+    if (field.type === "boolean") options[field.name] = field.name === "huge_pages";
+    if (field.name === "cpu_max_threads_hint") options[field.name] = 100;
+  }
+  const removed = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i], part = token.value;
+    const pos = part.indexOf("=");
+    const compact = kind === "xmrig" && /^-t\d+$/.test(part);
+    const flag = compact ? "-t" : pos < 0 ? part : part.slice(0,pos);
+    let value = compact ? part.slice(2) : pos < 0 ? null : part.slice(pos+1);
+    const field = names.get(flag);
+    if (!field) {
+      if (/^[–—−]/.test(flag)) throw new Error("参数名请使用英文半角短横线。");
+      if (flag === "--pearl-k1" && kind === "srbminer") {
+        if (algorithm !== "pearlhash") throw new Error("Pearl K1 仅适用于 PearlHash 算法。");
+        if (seen.has(flag)) throw new Error("--pearl-k1 重复，请仅填写一次。");
+        seen.add(flag);
+        const next = tokens[i+1]?.value;
+        const list = value ?? (next != null && !next.startsWith("-") ? next : null);
+        if (list != null && !/^[0-9]{1,2}(?:,[0-9]{1,2}){0,63}$/.test(list)) throw new Error("--pearl-k1 可单独启用，或指定英文逗号分隔的设备编号。");
+      }
+      if (/^--(?:cpu-threads(?:-reduce|-intensity)?|threads|cpu-max-threads-hint|no-huge-pages|disable-huge-pages|randomx-(?:use-)?1gb-pages|pause-on-battery|keepalive|extended-log)$/i.test(flag)) {
+        throw new Error("当前矿工或算法不支持 "+flag+"，请核对参数。");
+      }
+      if (/^--(?:pool|pool-url|proxy|wallet|address|worker|user|userpass|password|pass|url|algo|algorithm(?:-cpu|-gpu)?|coin|rig-id|tls|tls-cert-sha256|config|config-file|gpu-id|devices?|gpu|gpu-(?:cclock|mclock|coffset|moffset|plimit|fan|reset-oc)\d*|api(?:-.*)?|http(?:-.*)?|log-file|startup-script|background|disable-cpu|disable-gpu|gpu-backend|cuda-variant|resource-kind|quic-wallet-mode)$/i.test(flag)
+          || /^-(?:o|u|p|a|c|w|gpu)$/.test(flag) || (kind==="xmrig" && /^-[ouOpactlBk]/.test(flag))) {
+        throw new Error("请勿在命令行中覆盖连接、身份、算法、选卡、接口或 OC 设置。");
+      }
+      continue;
+    }
+    const {name, title} = field;
+    if (seen.has(name)) throw new Error(field.flag+" 重复，请仅填写一次。");
+    seen.add(name);
+    if (field.type === "boolean") {
+      if (name === "keepalive") {
+        if (value == null && /^(true|false)$/i.test(tokens[i+1]?.value || "")) value = tokens[++i].value;
+        if (value != null && !/^(true|false)$/i.test(value)) throw new Error("--keepalive 只接受 true 或 false。");
+        options[name] = value == null || value.toLowerCase() === "true";
+      } else {
+        if (value != null) throw new Error(flag+" 是开关，无需填写值。");
+        options[name] = name !== "huge_pages";
+      }
+      if (tokens[i+1] && !tokens[i+1].value.startsWith("-")) throw new Error(flag+" 后面多出了参数值。");
+    } else {
+      if (value == null && tokens[i+1] && !tokens[i+1].value.startsWith("--")) value = tokens[++i].value;
+      if (!value) throw new Error(flag+" 缺少参数值。");
+      if (field.type === "integer") {
+        const min = field.minimum ?? 1, max = field.maximum;
+        if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value)<min || (max!=null && Number(value)>max)) {
+          throw new Error(title+"（"+field.flag+"）请输入"+(max==null?"正整数":" "+min+"–"+max+" 的整数")+"。");
+        }
+        options[name] = Number(value);
+      } else if (field.type === "choice") {
+        const chosen = field.choices.find(v => String(v) === value);
+        if (chosen === undefined) throw new Error(title+" 可选 "+field.choices.join("、")+"。");
+        options[name] = chosen;
+      } else options[name] = value;
+    }
+    if (field.type !== "boolean" && tokens[i+1] && !tokens[i+1].value.startsWith("-")) {
+      throw new Error(flag+" 后面多出了参数值。");
+    }
+    removed.push([token.start,tokens[i].end]);
+  }
+  if (options.cpu_threads != null && options.cpu_threads_reduce != null) {
+    throw new Error("不能同时设置 CPU 线程数和减少线程数。");
+  }
+  let rest = text;
+  for (const [start,end] of removed.reverse()) rest = rest.slice(0,start)+rest.slice(end);
+  if (removed.length || script) rest = rest.trim();
+  if (rest.length > 4096) throw new Error("其余命令行参数最多 4096 个字符。");
+  if (rest && !rest.trimStart().startsWith("-") && !/^["']-/.test(rest.trimStart())) throw new Error("请只填写参数，从 - 或 -- 开始，无需程序名。");
+  if (rest || !script) options.extra_args = rest;
+  return options;
+}
+
+function readFlightCli(elements) {
+  const field = elements.extraArgs;
+  const draft = flightCliDrafts.get(field);
+  if (!draft?.schema) throw new Error("请重新选择矿工，再核对命令行参数。");
+  // Preserve the exact representation of an old sheet (including omitted
+  // defaults, explicit false, raw flags and whitespace) when only renaming it.
+  if (field.value === draft.rendered) return {...draft.original};
+  return parseFlightCli(draft.schema, field.value);
+}
+
+function readPresetOptions(elements, kind) {
+  const options = readFlightCli(elements);
   if (kind === "pearlminer") {
-    set("gpu_backend", elements.gpuBackend.value, "auto");
-    set("cuda_variant", elements.cudaVariant.value, "auto");
+    const stored = new Set((elements.type.dataset?.storedOptions || "").split(","));
+    for (const [key,value] of [["gpu_backend",elements.gpuBackend.value],["cuda_variant",elements.cudaVariant.value]]) {
+      if (value !== "auto" || stored.has(key)) options[key] = value;
+    }
   }
-  const text = elements.extraArgs.value.trim();
-  if (text) options.extra_args = text;
   return options;
 }
 
@@ -11529,6 +11895,9 @@ function validatePresetOptions(adapter, options) {
       && /(?:^|\s)["']?--(?:power-save|stratum-dialect|proxy|pearl[^=\s]*)(?:[\s="' ]|$)/i.test(args)) {
     throw new Error("当前算法不支持 PearlHash 专用参数，请移除后重试。");
   }
+  if (adapter.launch.preset==="pearlminer" && /(?:^|\s)["']?--power-save(?:[\s="' ]|$)/i.test(args)) {
+    throw new Error("Pearl Miner 脚本不允许用 --power-save 修改驱动设置。");
+  }
   if (options.randomx_1gb_pages && adapter.launch.preset==="srbminer" && !["randomx","randomarq"].includes(adapter.algorithm)) {
     throw new Error("此算法不支持 RandomX 1 GB 大页。");
   }
@@ -11536,7 +11905,7 @@ function validatePresetOptions(adapter, options) {
     throw new Error("Pearl K1 仅适用于 SRBMiner 的 PearlHash。");
   }
   if (options.pearl_k1 && /(?:^|\s)["']?--pearl-k1(?:[\s="' ]|$)/i.test(args)) {
-    throw new Error("Pearl K1 已勾选，请移除额外参数里的 --pearl-k1。");
+    throw new Error("--pearl-k1 重复，请仅填写一次。");
   }
   if (/[\\/;$`|&<>@!^%]/.test(args) || /(?:^|\s)["']?--?(?:o|u|p|c|a|algo|algorithm|pool|url|wallet|proxy|address|worker|password|keepalive|api(?:-[a-z-]+)?|log-file|config|startup-script|gpu-(?:id|cclock|mclock|fan|plimit|reset-oc)|tls)(?:[\s="']|$)/i.test(args)) {
     throw new Error("请勿在额外参数中覆盖连接、身份、日志或受管启动设置。");
@@ -11554,17 +11923,16 @@ function validatePresetOptions(adapter, options) {
 
 function syncPresetFields(elements, adapter) {
   const prefix = elements.prefix;
-  const preset = adapter?.launch.format === "preset" ? adapter.launch.preset : "";
+  const oneZero = adapter?.script_key === "onezerominer";
+  const preset = oneZero ? "onezerominer" : adapter?.launch.format === "preset" ? adapter.launch.preset : "";
   const info = $(`#${prefix}ScriptInfo`);
-  if (elements.extraArgs.dataset.placeholder == null) elements.extraArgs.dataset.placeholder = elements.extraArgs.placeholder;
-  elements.extraArgs.placeholder = elements.extraArgs.dataset.placeholder;
   info.classList.toggle("hidden", !adapter);
   if (preset) info.dataset.preset = preset;
   else delete info.dataset.preset;
   if (adapter) {
     info.innerHTML = `<strong>${escapeHtml(adapter.name)} ${escapeHtml(adapter.release)}</strong>
-      <span>${escapeHtml(scriptVersionText(adapter))} · ${escapeHtml(adapter.algorithm)}</span>
-      <small>${preset ? "使用本机原生程序，TLS 由矿池协议决定。" : "脚本负责启动和统计，不支持自定义参数。"}</small>`;
+      <span>${escapeHtml(scriptVersionText(adapter))} · ${escapeHtml(adapter.resource.toUpperCase())}</span>
+      ${preset ? "" : "<small>此脚本不支持自定义参数。</small>"}`;
   }
   const pearl = preset === "pearlminer";
   const pearlHints = $$(`#${prefix}PearlGpuFields .field-hint`);
@@ -11594,22 +11962,8 @@ function syncPresetFields(elements, adapter) {
   info.dataset.script=adapter.script_key;
   elements.extraArgs.disabled = !preset;
   $(`#${prefix}ExtraArgsField`).classList.toggle("hidden", !preset);
-  if (preset) {
-    const example = {srbminer:"--hashrate-report-interval 30", xmrig:"--print-time=30", pearlminer:adapter.algorithm==="pearlhash"?"--startup-bench":""}[preset];
-    elements.extraArgs.placeholder = example ? "例如 " + example : "留空使用此算法的默认设置";
-    $(`#${prefix}ExtraArgsField`).querySelectorAll(".field-hint")[1].textContent =
-      "按当前软件校验。连接、身份、配置路径、API 和超频由系统管理，不可在此覆盖。";
-  }
-  syncCpuRandomxFields(prefix, preset);
-  if (preset === "srbminer" && adapter.resource==="cpu") {
-    $(`#${prefix}CpuRandomxHeading`).textContent="CPU / "+adapter.algorithm;
-    $(`#${prefix}CpuThreadsHint`).textContent = "留空自动分配。手动指定线程时，请清空“减少 CPU 线程数”。";
-    $(`#${prefix}CpuRandomxHint`).textContent = "使用 SRBMiner 的 CPU 模式。参数仅适用于当前算法。";
-  }
-  if (preset === "xmrig") {
-    $(`#${prefix}CpuRandomxHint`).textContent = "按当前 XMRig 脚本的线程与内存设置运行";
-    elements.cpuHint.placeholder = "自动";
-  }
+  if (preset) syncFlightCli(prefix, preset);
+  else elements.extraArgs.setCustomValidity("");
 }
 
 function selectScriptProfile(elements, selectedVersion, resetVersion, preserveAlgorithm) {
@@ -11633,7 +11987,19 @@ function selectScriptProfile(elements, selectedVersion, resetVersion, preserveAl
   const previous = elements.type.dataset;
   if (!resetVersion && previous.scriptKey===adapter.script_key && previous.scriptSha!==adapter.script_sha256) return null;
   if (previous.scriptKey===adapter.script_key && previous.currentAlgorithm && previous.currentAlgorithm!==adapter.algorithm) {
-    setManagedExtra(prefix,{});
+    const carried = {};
+    if (adapter.script_key === "onezerominer") {
+      // Keep common settings. A kernel or intensity selected for another
+      // algorithm must not be silently applied to a new workload.
+      let prior;
+      try { prior = parseFlightCli(flightCliDrafts.get(elements.extraArgs).schema, elements.extraArgs.value); }
+      catch { prior = {extra_args:elements.extraArgs.value}; }
+      for (const {key} of oneZeroFields(adapter.algorithm)) {
+        if (key !== "kernel" && key !== "intensity" && Object.hasOwn(prior,key)) carried[key] = prior[key];
+      }
+      if (prior.extra_args) carried.extra_args = prior.extra_args;
+    }
+    setManagedExtra(prefix,carried);
   }
   previous.scriptKey=adapter.script_key;
   previous.scriptSha=adapter.script_sha256;
@@ -11704,6 +12070,7 @@ function syncImportedLeg(elements, selectedVersion, resetVersion, preserveAlgori
     $(`#${prefix}MinerVersionHint`).textContent=waiting ? scriptVersionText(waiting) : "适配脚本不可用或已更新，请重新打开。";
     hint.textContent=waiting ? catalogStatus(waiting) || "请刷新目录或先绑定适用原包。" : "请核对软件库。";
     elements.wallet.setCustomValidity("请重新核对适配脚本");
+    syncFlightCoin(prefix);
     renderManagedVersionCompatibility(prefix);
     return true;
   }
@@ -11718,7 +12085,7 @@ function syncImportedLeg(elements, selectedVersion, resetVersion, preserveAlgori
     elements.wallet.value=option?.value || "";
   }
   elements.wallet.setCustomValidity(coins.includes(walletCoin()) ? "" : "请选择 "+coins.join(" / ")+" 钱包");
-  syncFlightCoin(`#${prefix}Wallet`,`#${prefix}Coin`);
+  syncFlightCoin(prefix);
   if (!selectedVersion && oldAlgorithm && oldAlgorithm!==adapter.algorithm
       && (oldCoin!==elements.coin.value || scriptPoolReason(adapter,$(`#${prefix}Pool`).value))) {
     $(`#${prefix}SavedPool`).value="";
@@ -11750,6 +12117,7 @@ function scriptPoolReason(adapter, pool) {
   const scheme = String(pool || "").trim().match(/^([a-z][a-z0-9+.-]*):\/\//i)?.[1]?.toLowerCase();
   const preset = adapter?.launch?.preset;
   let allowed=["stratum+tcp","stratum+ssl","stratum","tcp","ssl","pearl"];
+  if (adapter?.script_key === "onezerominer") allowed=["stratum+tcp","stratum+ssl","stratum+tls","tcp","ssl"];
   if (preset==="srbminer") allowed=["stratum+tcp","stratum+ssl","stratum+tls"];
   if (preset==="xmrig") allowed=["stratum+tcp","stratum+ssl","stratum+tls"];
   if (preset==="pearlminer") {
@@ -11760,6 +12128,9 @@ function scriptPoolReason(adapter, pool) {
 }
 
 function scriptPoolHint(adapter) {
+  if (adapter.script_key === "onezerominer") {
+    return "OneZeroMiner 单挖使用 Stratum 矿池。PEARL 请选 Stratum 地址，不支持 pearl:// 原生协议。";
+  }
   switch (adapter.launch.preset) {
     case "pearlminer": {
       const native="PF 原生地址请填 pearl://pool.example.test:3333，由程序自动协商协议。";
@@ -11795,8 +12166,10 @@ function buildImportedLeg(elements) {
       && !/^0x[0-9a-fA-F]{64}$/.test(state.wallets?.find(w=>w.id===elements.wallet.value)?.address || "")) {
     throw new Error("Proxima 需要以 0x 开头、后接 64 位十六进制字符的钱包。");
   }
-  const options = adapter.launch.format === "preset" ? readPresetOptions(elements, adapter.launch.preset) : {};
-  if (adapter.launch.format === "preset") validatePresetOptions(adapter, options);
+  const options = adapter.script_key === "onezerominer" ? readFlightCli(elements)
+    : adapter.launch.format === "preset" ? readPresetOptions(elements, adapter.launch.preset) : {};
+  if (adapter.script_key === "onezerominer") checkOneZeroOptions(adapter.algorithm, options);
+  else if (adapter.launch.format === "preset") validatePresetOptions(adapter, options);
   return {
     miner_type:"imported", miner_version:adapter.release, miner_profile:adapter.miner_profile,
     ...(adapter.catalogued ? {script_origin:adapter.origin,script_key:adapter.script_key,script_sha256:adapter.script_sha256} : {}),
@@ -12407,6 +12780,7 @@ function flightMinerConfigIsOpen() {
 function closeFlightMinerConfig({ restoreFocus = true } = {}) {
   const form = $("#flightForm");
   const prefix = state.flightMinerConfigPrefix;
+  if (prefix === "flightSecondary") $("#flightPrimaryFields .flight-editor-job-header")?.after($("#flightWorkerField"));
   form?.classList.remove("flight-miner-config-open");
   $$(".flight-editor-job.is-config-target", form).forEach((field) => field.classList.remove("is-config-target"));
   if (form) form.scrollTop = prefix ? state.flightEditorReturnTop : 0;
@@ -12425,11 +12799,16 @@ function openFlightMinerConfig(prefix) {
   if (state.flightMinerConfigPrefix) closeFlightMinerConfig({ restoreFocus: false });
   state.flightEditorReturnTop = form.scrollTop;
   state.flightMinerConfigPrefix = prefix;
+  // Both jobs use one template. Move that input, not a second copy of its value.
+  if (prefix === "flightSecondary") $("#flightSecondaryFields .flight-editor-job-header")?.after($("#flightWorkerField"));
   fieldset.classList.add("is-config-target");
   form.classList.add("flight-miner-config-open");
   const details = $(prefix === "flightSecondary" ? "#flightSecondaryAdvanced" : "#flightAdvanced");
   if (details) details.open = true;
   form.scrollTop = 0;
+  const input = $(`#${prefix}ExtraArgs`);
+  const reset = fieldset.querySelector("[data-flight-config-reset]");
+  if (reset) reset.hidden = Boolean(input?.disabled);
   const firstControl = fieldset.querySelector(
     ".flight-miner-config-only:not(.hidden) :is(input, select, textarea, button):not(:disabled)",
   );
@@ -12451,7 +12830,7 @@ function reportFlightInvalidControl(control) {
 
 function validateFlightFormForSave(form) {
   if (form.checkValidity()) return true;
-  reportFlightInvalidControl(form.querySelector(":invalid"));
+  reportFlightInvalidControl(form.querySelector("input:invalid,select:invalid,textarea:invalid"));
   return false;
 }
 
@@ -12469,22 +12848,13 @@ function resetActiveFlightMinerConfig() {
   const prefix = state.flightMinerConfigPrefix;
   if (!prefix) return;
   const elements = managedLegElements(prefix);
-  setManagedExtra(prefix);
-  if (elements.executionMode) elements.executionMode.value = "native";
-  if (elements.devices) elements.devices.value = "";
-  const password = $(`#${prefix}PoolPassword`);
-  if (password) password.value = "x";
-  syncManagedLeg(prefix, { resetVersion: true });
-  if (prefix === "flight") {
-    $("#flightGpuOcRows").replaceChildren();
-    syncSecondaryMinerVersion();
-  } else if (usesIntegratedSrbDual()) {
-    syncSecondaryMinerVersion();
-  }
-  syncFlightGpuOcVisibility();
-  const details = $(prefix === "flightSecondary" ? "#flightSecondaryAdvanced" : "#flightAdvanced");
-  if (details) details.open = true;
-  toast("已恢复当前挖矿软件的默认参数");
+  if (elements.extraArgs.disabled) return;
+  const preset = $(`#${prefix}ScriptInfo`).dataset.preset || "";
+  flightCliDrafts.delete(elements.extraArgs);
+  syncFlightCli(prefix, preset);
+  renderManagedVersionCompatibility(prefix);
+  elements.extraArgs.focus();
+  toast("已恢复默认命令行参数，其他设置保持不变");
 }
 
 // Keep the audited built-in miner experience available before authentication,
@@ -12658,11 +13028,6 @@ function minerAdapterOptionNames(minerType) {
   return new Set(Array.isArray(options) ? options.map((option) => String(option?.name || "")).filter(Boolean) : []);
 }
 
-function minerAdapterOptionSpec(minerType, name) {
-  const options = minerAdapterDefinition(minerType)?.options;
-  return Array.isArray(options) ? options.find((option) => option?.name === name) || null : null;
-}
-
 function minerAdapterAlgorithmSpec(minerType, algorithm) {
   const name = String(algorithm || "").trim().toLowerCase();
   return minerAdapterAlgorithms(minerType).find((item) => item.name === name || (item.aliases || []).includes(name)) || null;
@@ -12727,9 +13092,13 @@ function syncManagedProtocolUI(prefix) {
   const reason = managedLegProtocolReason(prefix);
   if (pool) pool.setCustomValidity(reason);
   const pin = $('[data-adapter-option="tls_cert_sha256"]', adapterOptionContainer(prefix));
-  if (pin) pin.required = quic;
+  if (pin) {
+    pin.required = quic;
+    pin.closest("label")?.classList.toggle("hidden", !quic && !pin.value);
+  }
   const mode = '[data-adapter-option="quic_wallet_mode"]';
   const modeSelect = $(mode, adapterOptionContainer(prefix));
+  modeSelect?.closest("label")?.classList.toggle("hidden", !quic && !modeSelect.value);
   if (modeSelect?.options[0]) modeSelect.options[0].textContent = "公共矿池：付款钱包（默认）";
   const resource = $('[data-adapter-option="resource_kind"]', adapterOptionContainer(prefix));
   if (resource) {
@@ -12771,27 +13140,6 @@ function populateManagedAlgorithmSelect(prefix, selectedAlgorithm = "") {
   elements.algorithm.value = current;
 }
 
-// These options already have richer, compatibility-tested controls elsewhere
-// in the form.  All remaining job-scoped options are rendered from the
-// adapter schema so adding a bounded typed option no longer needs bespoke UI.
-const specializedAdapterOptions = new Set([
-  "cpu_threads", "cpu_max_threads_hint", "huge_pages", "gpu_backend",
-  "cuda_variant", "tls", "extra_args",
-]);
-
-const cpuRandomxAdapterOptions = new Set([
-  "randomx_1gb_pages", "pause_on_battery", "cpu_threads_reduce", "cpu_threads_intensity",
-]);
-
-const adapterOptionPresentations = Object.freeze({
-  randomx_1gb_pages: ["启用 RandomX 1GB Pages", "默认关闭；仅在受支持的 Linux 原生、CPU、内存与权限环境中生效，Agent 不会代替系统配置大页。"],
-  pause_on_battery: ["使用电池时暂停（XMRig）", "笔记本切换到电池供电时暂停 CPU 挖矿。"],
-  cpu_threads_reduce: ["减少 CPU 线程数（SRBMiner）", "在自动线程数基础上减少指定数量；与显式 CPU 线程数不要同时填写。"],
-  cpu_threads_intensity: ["CPU 线程强度（SRBMiner）", "可选 1、2 或 4；保持自动通常最稳妥。"],
-  keepalive: ["保持矿池连接", "保持 Stratum 连接，减少空闲断开。"],
-  extended_log: ["扩展日志（SRBMiner）", "输出更多矿工诊断信息；仅排障时开启。"],
-});
-
 function adapterOptionContainer(prefix) {
   return $(`#${prefix}AdapterOptions`);
 }
@@ -12807,126 +13155,192 @@ function adapterSchemaOptionValue(prefix, name, fallback = undefined) {
   }
 }
 
-function setAdapterSchemaExtraValues(prefix, extra = {}) {
-  const container = adapterOptionContainer(prefix);
-  if (!container) return;
-  container.dataset.optionValues = JSON.stringify(extra && typeof extra === "object" ? extra : {});
-}
-
 function resetAdapterSchemaOptionValues(prefix, extra = {}) {
   const container = adapterOptionContainer(prefix);
   if (!container) return;
   container.innerHTML = "";
   container.classList.add("hidden");
-  setAdapterSchemaExtraValues(prefix, extra);
-}
-
-function adapterOptionDefault(option) {
-  if (option.name === "keepalive") return true; // Preserve the current managed-flight default.
-  if (option.default !== undefined && option.default !== null) return option.default;
-  return option.type === "boolean" ? false : "";
+  const {resource_kind, quic_wallet_mode, tls_cert_sha256} = extra;
+  container.dataset.optionValues = JSON.stringify({resource_kind, quic_wallet_mode, tls_cert_sha256});
 }
 
 function preserveRenderedAdapterOptionValues(prefix) {
   const container = adapterOptionContainer(prefix);
   if (!container?.children.length) return;
-  let values = {};
-  try {
-    values = JSON.parse(container.dataset.optionValues || "{}");
-  } catch (_error) {
-    values = {};
-  }
-  $$('[data-adapter-option]', container).forEach((input) => {
-    const name = input.dataset.adapterOption;
-    if (input.dataset.optionType === "boolean") values[name] = input.checked;
-    else if (input.value === "") delete values[name];
-    else if (input.dataset.optionType === "integer") values[name] = Number(input.value);
-    else values[name] = input.value;
-  });
-  container.dataset.optionValues = JSON.stringify(values);
+  container.dataset.optionValues = JSON.stringify(collectAdapterSchemaOptions(prefix));
 }
 
-function renderAdapterOptionControls(prefix, preset = "") {
+function syncManagedExtraArgsHint(prefix) {
+  const hint = $(`#${prefix}CliHint`);
+  hint.textContent = usesIntegratedSrbDual()
+    ? "同进程双挖。两路的保活可分别设置，进程级参数只填一次。"
+    : "只填参数，用空格或换行分隔。";
+}
+
+function renderFlightCliHelp(prefix, schema) {
+  const {kind, algorithm, fields} = schema;
+  const examples = {
+    onezerominer: "--stats-interval 30 --hashrate-avg 10",
+    xmrig: "--threads 4 --print-time=30",
+    srbminer: fields.some(f=>f.name==="cpu_threads") ? "--cpu-threads 4 --extended-log" : "--hashrate-report-interval 30",
+    pearlminer: algorithm === "pearlhash" ? "--startup-bench" : "",
+  };
+  const entries = flightCliGuideFields(schema).map(field => {
+    let note = field.title;
+    if (field.type === "vector") note += ` · 1–${field.maximum}，星号保留默认，多卡用逗号分隔`;
+    else if (field.type === "choice") note += " · " + field.choices.join(" / ");
+    else if (field.type === "integer" && field.maximum != null) note += ` · ${field.minimum}–${field.maximum}${field.unit||""}`;
+    if (field.name === "huge_pages") note += " · Windows 启用大页可能需要管理员权限和重启";
+    if (field.name === "randomx_1gb_pages") note += " · 需 Linux 原生环境已配置大页";
+    if (field.name === "cpu_max_threads_hint") note += "%";
+    if (field.hint) note += " · "+field.hint;
+    return [field.flag,note,field.type === "boolean" ? "true" : "x"];
+  });
+  const example = examples[kind];
+  $(`#${prefix}ExtraArgs`).placeholder = example ? "例如 "+example : "留空使用矿工默认参数";
+  const name = minerAdapterDefinition(kind)?.display_name || kind;
+  $(`#${prefix}CliMiner`).textContent = schema.script ? algorithm : [name,algorithm].filter(Boolean).join(" · ");
+  $(`#${prefix}CliGuide`).innerHTML = entries.map(([flag,note,sample]) =>
+    `<button type="button" data-cli-flag="${escapeHtml(flag)}" data-sample="${sample}" aria-controls="${prefix}ExtraArgs">
+      <code>${escapeHtml(flag)} <b>${sample}</b></code><span>${escapeHtml(note)}</span>
+    </button>`).join("");
+  $(`#${prefix}CliHelp`).hidden = !entries.length;
+  $(`#${prefix}CliSummary`).textContent = kind === "onezerominer" ? "当前算法支持的参数" : "常用参数";
+  syncManagedExtraArgsHint(prefix);
+}
+
+function updateFlightCliGuide(prefix, input) {
+  const schema = flightCliDrafts.get(input)?.schema;
+  if (!schema) return;
+  const present = new Map();
+  try {
+    for (const {field,value} of flightCliMatches(schema,input.value)) {
+      if (!present.has(field.flag)) present.set(field.flag,value);
+    }
+  } catch {
+    // An unfinished quote is reported by the regular form validator.
+  }
+  for (const button of $$("[data-cli-flag]", $(`#${prefix}CliGuide`))) {
+    const flag = button.dataset.cliFlag;
+    const exists = present.has(flag);
+    const value = present.get(flag) || button.dataset.sample;
+    const preview = $("b",button);
+    if (preview.textContent !== value) preview.textContent = value;
+    button.classList.toggle("is-present", exists);
+    button.classList.toggle("needs-value", exists && value.toLowerCase()==="x");
+    button.title = exists ? "定位并选中已有值" : "添加到命令行";
+    button.setAttribute("aria-label", (exists ? "编辑 " : "添加 ")+flag+" "+value+"，"+$("span", button).textContent);
+  }
+}
+
+function selectFlightCliExample(prefix, flag) {
+  const input = $(`#${prefix}ExtraArgs`);
+  const schema = flightCliDrafts.get(input)?.schema;
+  if (!schema || input.disabled || input.readOnly || state.flightHistoricalReadOnly || state.flightMinerConfigPrefix !== prefix) return;
+  try {
+    const edit = flightCliEdit(schema,input.value,flag);
+    if (edit.insert) {
+      if (input.value.length+edit.insert.length-(edit.replaceEnd-edit.offset) > input.maxLength) {
+        throw new Error("命令行已达长度上限，请先精简参数。");
+      }
+      input.setRangeText(edit.insert,edit.offset,edit.replaceEnd,"end");
+      onFlightCliInput(prefix);
+    }
+    input.focus({preventScroll:true});
+    input.setSelectionRange(edit.start,edit.end);
+    if (edit.end === input.value.length) input.scrollTop = input.scrollHeight;
+  } catch (error) {
+    input.focus({preventScroll:true});
+    toast(error.message);
+  }
+  input.scrollIntoView({block:"nearest"});
+}
+
+function onFlightCliInput(prefix) {
+  validateFlightCli(prefix);
+  if ($("#flightMinerType").value.startsWith("imported-")) {
+    renderManagedVersionCompatibility("flight");
+    if ($("#flightSecondaryEnabled").checked) renderManagedVersionCompatibility("flightSecondary");
+  }
+}
+
+function validateFlightCli(prefix) {
+  const elements = managedLegElements(prefix);
+  const input = elements.extraArgs;
+  const feedback = $(`#${prefix}CliFeedback`);
+  let message = "";
+  try {
+    if (!input.disabled && flightCliDrafts.get(input)?.schema) {
+      const script = elements.type.value.startsWith("imported-") ? importedByProfile(elements.type.value) : null;
+      const options = readPresetOptions(elements, script?.launch?.preset);
+      if (script?.script_key === "onezerominer") checkOneZeroOptions(script.algorithm, options);
+      else if (script?.launch?.format === "preset") validatePresetOptions(script, options);
+    }
+  } catch (error) {
+    message = error.message;
+  }
+  input.setCustomValidity(message);
+  input.setAttribute("aria-invalid",String(Boolean(message)));
+  updateFlightCliGuide(prefix,input);
+  feedback.textContent = message;
+  feedback.hidden = !message;
+  return !message;
+}
+
+function syncFlightCli(prefix, preset = "") {
+  const elements = managedLegElements(prefix);
+  const input = elements.extraArgs;
+  const kind = preset || elements.type.value;
+  const cpu = preset ? kind === "xmrig" || (kind === "srbminer" && elements.type.dataset.scriptResource === "cpu")
+    : managedLegUsesCpuRandomX(prefix);
+  const algorithm = preset ? elements.algorithm.value : effectiveFlightAlgorithm(prefix);
+  const schema = flightCliSchema(kind, algorithm, cpu, Boolean(preset));
+  const draft = flightCliDrafts.get(input);
+  const key = JSON.stringify(schema);
+  if (draft?.key !== key) {
+    const sameMiner = draft?.schema?.kind === kind && draft.schema.script === Boolean(preset);
+    let seed = draft?.seed || {};
+    let invalid = false;
+    if (sameMiner) {
+      try { seed = readFlightCli(elements); }
+      catch { invalid = true; } // Never erase an unfinished edit during a refresh.
+    }
+    const next = formatFlightCli(schema, seed, Boolean(draft?.editing || sameMiner));
+    flightCliDrafts.set(input,{...next, key, schema});
+    if (!invalid) input.value = next.rendered;
+    $(`#${prefix}CliHelp`).open = false;
+  }
+  renderFlightCliHelp(prefix,schema);
+  validateFlightCli(prefix);
+}
+
+// Runtime selection and QUIC authentication remain separate. Secrets and
+// resource choices are never emitted into the command-line text.
+function renderAdapterOptionControls(prefix) {
   const container = adapterOptionContainer(prefix);
-  if (!container) return;
   preserveRenderedAdapterOptionValues(prefix);
-  const srbCpu = preset === "srbminer" && managedLegElements(prefix).type.dataset?.scriptResource === "cpu";
-  const usesCpuRandomx = preset ? preset === "xmrig" || srbCpu : managedLegUsesCpuRandomX(prefix);
-  const adapter = minerAdapterDefinition(preset || managedLegElements(prefix).type.value);
-  const whitelist = preset === "xmrig" ? ["keepalive","randomx_1gb_pages","pause_on_battery"]
-    : srbCpu ? ["keepalive","extended_log","cpu_threads_reduce","cpu_threads_intensity",
-        ...(["randomx","randomarq"].includes(managedLegElements(prefix).algorithm.value) ? ["randomx_1gb_pages"] : [])]
-    : preset === "srbminer" ? ["keepalive","extended_log"] : [];
-  const options = Array.isArray(adapter?.options)
-    ? adapter.options.filter((option) => (
-      option && typeof option === "object"
-      && (option.scope || "job") === "job"
-      && (!preset || whitelist.includes(option.name))
-      && !specializedAdapterOptions.has(String(option.name || ""))
-      && (usesCpuRandomx || !cpuRandomxAdapterOptions.has(String(option.name || "")))
-    ))
-    : [];
-  if (preset === "srbminer" && !srbCpu && managedLegElements(prefix).algorithm.value === "pearlhash") options.unshift({name:"pearl_k1",type:"boolean",label:"Pearl K1",description:"启用 --pearl-k1，已在额外参数中填写时请勿重复勾选。"});
-  options.sort((left, right) => Number(cpuRandomxAdapterOptions.has(String(right.name || ""))) - Number(cpuRandomxAdapterOptions.has(String(left.name || ""))));
-  let cpuHeadingRendered = false;
-  container.innerHTML = options.map((option) => {
-    const name = String(option.name || "");
-    const value = adapterSchemaOptionValue(prefix, name, preset ? false : adapterOptionDefault(option));
-    const presentation = adapterOptionPresentations[name];
-    const label = String(presentation?.[0] || option.label || name);
-    const description = String(presentation?.[1] || option.description || "由矿工适配器定义");
-    const heading = cpuRandomxAdapterOptions.has(name) && !cpuHeadingRendered ? (cpuHeadingRendered = true, '<div class="adapter-option-group-heading"><strong>CPU 扩展参数</strong><small>Huge Pages 与 1GB Pages 是独立选项，可分别启用</small></div>') : "";
-    if (option.type === "boolean") {
-      return `${heading}<label class="toggle-field compact"><input type="checkbox" data-adapter-option="${escapeHtml(name)}" data-option-type="boolean"${value === true ? " checked" : ""}><span><strong>${escapeHtml(label)}</strong><small class="field-hint">${escapeHtml(description)}</small></span></label>`;
+  const adapter = minerAdapterDefinition(managedLegElements(prefix).type.value);
+  const connection = new Set(["resource_kind","quic_wallet_mode","tls_cert_sha256"]);
+  const options = (adapter?.options || []).filter(option => (option.scope || "job") === "job" && connection.has(option.name));
+  container.innerHTML = options.map(option => {
+    const name = option.name, value = adapterSchemaOptionValue(prefix,name,"");
+    const label = {resource_kind:"运行资源", quic_wallet_mode:"QUIC 身份", tls_cert_sha256:"QUIC 证书指纹（SHA-256）"}[name];
+    if (option.type === "choice") {
+      const choices = option.choices.map(choice =>
+        `<option value="${escapeHtml(choice)}"${choice===value?" selected":""}>${escapeHtml(({token:"私有节点认证",wallet:"付款钱包"})[choice] || choice.toUpperCase())}</option>`
+      ).join("");
+      return `<label>${label}<select data-adapter-option="${name}" data-option-type="choice"><option value="">自动</option>${choices}</select></label>`;
     }
-    if (option.type === "choice" && Array.isArray(option.choices)) {
-      const choices = option.choices.map((choice) => (
-        `<option value="${escapeHtml(choice)}"${String(choice) === String(value) ? " selected" : ""}>${escapeHtml(name === "quic_wallet_mode" ? (choice === "token" ? "私有节点：认证 token" : "公共矿池：付款钱包") : choice)}</option>`
-      )).join("");
-      return `${heading}<label>${escapeHtml(label)}<select data-adapter-option="${escapeHtml(name)}" data-option-type="choice"><option value="">自动</option>${choices}</select><small class="field-hint">${escapeHtml(description)}</small></label>`;
-    }
-    if (option.type === "string") {
-      const rendered = value === undefined || value === null ? "" : value;
-      const maximum = Number.isInteger(option.max_length) ? ` maxlength="${option.max_length}"` : "";
-      return `${heading}<label>${escapeHtml(label)}<input type="text"${maximum} spellcheck="false" value="${escapeHtml(rendered)}" data-adapter-option="${escapeHtml(name)}" data-option-type="string"><small class="field-hint">${escapeHtml(description)}</small></label>`;
-    }
-    if (option.type === "integer") {
-      const minimum = Number.isInteger(option.minimum) ? ` min="${option.minimum}"` : "";
-      const maximum = Number.isInteger(option.maximum) ? ` max="${option.maximum}"` : "";
-      const rendered = value === undefined || value === null ? "" : value;
-      return `${heading}<label>${escapeHtml(label)}<input type="number" step="1"${minimum}${maximum} value="${escapeHtml(rendered)}" data-adapter-option="${escapeHtml(name)}" data-option-type="integer" placeholder="自动"><small class="field-hint">${escapeHtml(description)}</small></label>`;
-    }
-    return "";
+    return `<label>${label}<input type="text" maxlength="${option.max_length}" spellcheck="false" value="${escapeHtml(value)}" data-adapter-option="${name}" data-option-type="string"></label>`;
   }).join("");
   container.classList.toggle("hidden", !container.children.length);
 }
 
 function collectAdapterSchemaOptions(prefix) {
-  const adapter = minerAdapterDefinition(managedLegElements(prefix).type.value);
-  const usesCpuRandomx = managedLegUsesCpuRandomX(prefix);
-  const specifications = new Map(
-    (Array.isArray(adapter?.options) ? adapter.options : []).map((option) => [String(option.name || ""), option]),
-  );
   const result = {};
-  $$('[data-adapter-option]', adapterOptionContainer(prefix)).forEach((input) => {
-    const name = input.dataset.adapterOption;
-    if (!usesCpuRandomx && cpuRandomxAdapterOptions.has(name)) return;
-    const specification = specifications.get(name) || {};
-    if (input.dataset.optionType === "boolean") {
-      result[name] = input.checked;
-      return;
-    }
-    if (input.value === "") return;
-    if (input.dataset.optionType === "integer") {
-      result[name] = Number(input.value);
-      return;
-    }
-    if (input.dataset.optionType === "string") { result[name] = input.value; return; }
-    const numericChoice = Array.isArray(specification.choices)
-      && specification.choices.find((choice) => typeof choice === "number" && String(choice) === input.value);
-    result[name] = numericChoice === undefined ? input.value : numericChoice;
-  });
-  setAdapterSchemaExtraValues(prefix, result);
+  for (const input of $$("[data-adapter-option]", adapterOptionContainer(prefix))) {
+    if (input.value) result[input.dataset.adapterOption] = input.value;
+  }
   return result;
 }
 
@@ -12938,9 +13352,11 @@ function usesIntegratedSrbDual() {
   return $("#flightSecondaryEnabled").checked && flightSecondaryMode() === "integrated";
 }
 
-function syncFlightCoin(walletSelector, coinSelector) {
-  const selected = $(walletSelector).selectedOptions[0];
-  if (selected?.dataset.coin) $(coinSelector).value = selected.dataset.coin;
+function syncFlightCoin(prefix) {
+  // A miner or script may select a compatible wallet without a DOM change event.
+  const selected = $(`#${prefix}Wallet`).selectedOptions[0];
+  $(`#${prefix}Coin`).value = selected?.dataset.coin || "";
+  populateSavedPoolSelectors(prefix);
 }
 
 function managedLegElements(prefix) {
@@ -12952,9 +13368,6 @@ function managedLegElements(prefix) {
     coin: $(`#${prefix}Coin`),
     algorithm: $(`#${prefix}Algorithm`),
     devices: $(`#${prefix}DeviceIndices`),
-    cpuHint: $(`#${prefix}CpuHint`),
-    cpuThreads: $(`#${prefix}CpuThreads`),
-    hugePages: $(`#${prefix}HugePages`),
     executionMode: $(`#${prefix}ExecutionMode`),
     gpuBackend: prefix === "flight" ? $("#flightGpuBackend") : $("#flightSecondaryGpuBackend"),
     cudaVariant: prefix === "flight" ? $("#flightCudaVariant") : $("#flightSecondaryCudaVariant"),
@@ -12978,39 +13391,9 @@ function managedLegUsesCpuRandomX(prefix) {
   return !type.startsWith("imported-") && (type === "xmrig" || managedLegResource(prefix) === "cpu");
 }
 
-function syncCpuRandomxFields(prefix, preset = "") {
-  const elements = managedLegElements(prefix);
-  const minerType = preset || elements.type.value;
-  const adapterOptions = minerAdapterOptionNames(minerType);
-  const usesCpuRandomx = preset ? preset === "xmrig" || (preset === "srbminer" && elements.type.dataset?.scriptResource === "cpu") : managedLegUsesCpuRandomX(prefix);
-  const suffix = prefix === "flight" ? "" : "Secondary";
-  $(`#flight${suffix}CpuRandomxSection`)?.classList.toggle("hidden", !usesCpuRandomx);
-  $(`#flight${suffix}CpuHintField`)?.classList.toggle("hidden", !usesCpuRandomx || !adapterOptions.has("cpu_max_threads_hint"));
-  $(`#flight${suffix}CpuThreadsField`)?.classList.toggle("hidden", !usesCpuRandomx || !adapterOptions.has("cpu_threads"));
-  $(`#flight${suffix}HugePagesField`)?.classList.toggle("hidden", !usesCpuRandomx || !adapterOptions.has("huge_pages"));
-  elements.hugePages.disabled = !usesCpuRandomx || !adapterOptions.has("huge_pages");
-  elements.cpuHint.disabled = !usesCpuRandomx || !adapterOptions.has("cpu_max_threads_hint");
-  elements.cpuThreads.disabled = !usesCpuRandomx || !adapterOptions.has("cpu_threads");
-  const threadSpec = minerAdapterOptionSpec(minerType, "cpu_threads");
-  const schemaMaximum = Number.isInteger(threadSpec?.maximum) && threadSpec.maximum >= 1 ? threadSpec.maximum : null;
-  const maximum = minerType === "xmrig" ? Math.min(schemaMaximum ?? 256, 256) : schemaMaximum;
-  elements.cpuThreads.max = preset === "xmrig" ? "1024" : maximum === null ? "" : String(maximum);
-  const legacyCpu = minerType === "xmrig" || minerType === "srbminer";
-  const heading = $(`#flight${suffix}CpuRandomxHeading`);
-  const hint = $(`#flight${suffix}CpuRandomxHint`);
-  const threadsHint = $(`#flight${suffix}CpuThreadsHint`);
-  if (heading) heading.textContent = legacyCpu ? "CPU / RandomX" : "CPU 挖矿参数";
-  if (hint) hint.textContent = legacyCpu
-    ? (prefix === "flight" ? "仅在 XMRig 或 SRBMiner RandomX 挖矿时使用" : "第二矿工使用 XMRig 或 SRBMiner RandomX 时生效")
-    : "仅在所选算法使用 CPU 时生效；各字段按当前矿工适配器说明设置。";
-  if (threadsHint) threadsHint.textContent = legacyCpu
-    ? (prefix === "flight" ? "留空为自动；XMRig 界面上限 256，SRBMiner 上限 1024，通常不要超过逻辑核心数。" : "留空为自动；XMRig 界面上限 256，SRBMiner 上限 1024。")
-    : (String(threadSpec?.description || "").trim() || "留空由矿工自动选择线程数；按实际 CPU 和内存资源设置。");
-  if (preset === "xmrig" && threadsHint) threadsHint.textContent = "留空自动选择，手动范围 1–1024，建议不超过逻辑核心数。";
-  if (!usesCpuRandomx || !adapterOptions.has("cpu_threads")) elements.cpuThreads.value = "";
-  if (!usesCpuRandomx || !adapterOptions.has("cpu_max_threads_hint")) elements.cpuHint.value = "100";
-  renderAdapterOptionControls(prefix, preset);
-  return usesCpuRandomx;
+function syncNativeMinerFields(prefix) {
+  renderAdapterOptionControls(prefix);
+  syncFlightCli(prefix);
 }
 
 function managedLegSupportsWsl(prefix) {
@@ -13265,6 +13648,7 @@ function syncSecondaryMode({ preserveAlgorithm = false, selectedVersion = "", re
       $("#flightSecondaryModeHint").textContent = "第二矿工已退休或当前不可用；创建副本时请明确选择当前矿工，并核对独立 / 内置双挖模式。";
       return;
     }
+    if ($("#flightSecondaryMinerType").value !== primaryType) setManagedExtra("flightSecondary");
     $("#flightSecondaryMinerType").value = primaryType;
     selectedVersion = $("#flightMinerVersion").value || selectedVersion;
     resetVersion = false;
@@ -13278,25 +13662,14 @@ function syncSecondaryMode({ preserveAlgorithm = false, selectedVersion = "", re
   syncFlightGpuOcVisibility();
 }
 
-function syncManagedExtraArgsHint(prefix) {
-  const field = $(`#${prefix}ExtraArgsField`);
-  const hint = field?.querySelectorAll?.(".field-hint")?.[1];
-  if (!hint) return;
-  const integrated = usesIntegratedSrbDual();
-  const primaryType = $("#flightMinerType").value;
-  if (primaryType.startsWith("imported-")) {
-    hint.textContent = integrated
-      ? "两路共享一个进程。程序级选项只需填写一次，避免重复。"
-      : "仅传入当前进程。连接、身份、API 和超频由系统管理。";
-    return;
+function previewPresetOptions(elements, adapter) {
+  try {
+    return readPresetOptions(elements, adapter.launch.preset);
+  } catch {
+    // Incomplete input is reported at the textarea. Do not interrupt typing
+    // or a second leg that is still being populated.
+    return {};
   }
-  const primaryName = minerAdapterDefinition(primaryType)?.display_name || primaryType;
-  const modeHint = integrated
-    ? (primaryType === "srbminer"
-      ? "SRBMiner 内置双挖共用一个进程，按主挖、第二矿工的配置顺序各追加一次额外参数。"
-      : `${primaryName} 内置双挖共用一个进程；额外参数按该适配器支持的方式处理。`)
-    : "主挖和第二矿工分别保存各自的额外参数。";
-  hint.textContent = `非空额外参数需要目标设备运行 Agent 0.8.31 或更新版本，并已上报能力 managed_mining.extra_args.v1。${modeHint}`;
 }
 
 function renderManagedVersionCompatibility(prefix) {
@@ -13327,7 +13700,7 @@ function renderManagedVersionCompatibility(prefix) {
       output.textContent = "适配脚本已更新，请重新打开飞行表核对参数。";
       return;
     }
-    const options = preset ? readPresetOptions(elements, adapter.launch.preset) : {};
+    const options = preset || adapter?.script_key === "onezerominer" ? previewPresetOptions(elements, adapter) : {};
     const custom = Object.keys(options).length > 0;
     const compatible = custom ? Object.keys(adapter.platforms).filter(os => presetMatchesPlatform(adapter, os, options)) : [];
     const platforms = custom ? compatible.map(os => os === "windows" ? "Windows" : "Linux").join(" / ") : importedPlatforms(adapter);
@@ -13343,16 +13716,19 @@ function renderManagedVersionCompatibility(prefix) {
     const secondary = peer ? {
       miner_type: otherAdapter ? "imported" : other.type.value, miner_profile: other.type.value,
       miner_version: otherAdapter?.release || other.version.value,
-      extra_config: otherAdapter ? readPresetOptions(other, otherAdapter.launch.preset) : {gpu_backend:other.gpuBackend.value}
+      extra_config: otherAdapter ? previewPresetOptions(other, otherAdapter) : {gpu_backend:other.gpuBackend.value}
     } : null;
     const mode = dual ? (usesIntegratedSrbDual() ? "同进程双挖" : "独立双挖") : "原生单挖";
     const peers = secondary ? scriptSecondaryPlatforms(secondary) : null;
     const common = peers && adapter ? importedPlatforms({platforms:Object.fromEntries(
       peers.filter(os=>adapter.platforms[os] && (!custom || compatible.includes(os))).map(os=>[os,true]))}) : platforms;
     const required = dual ? "0.9.8" : adapter?.requires_v2 ? "0.9.7" : "0.9.6";
+    const requirement = adapter?.script_key === "onezerominer"
+      ? custom ? "需 Agent 支持 OneZeroMiner 自定义参数" : "需 Agent 上报 OneZeroMiner 脚本能力"
+      : `Agent ${required}+${dual ? "" : " · 需适配脚本能力"}`;
     output.classList.toggle("warning", !adapter || !platforms || common === "平台包缺失");
     output.innerHTML = adapter ? `<strong>${escapeHtml(common || "无匹配平台")}</strong>
-      <span>${mode} · Agent ${required}+${dual ? "" : " · 需适配脚本能力"}</span>
+      <span>${mode} · ${requirement}</span>
       <span>${escapeHtml(importedAvailability(adapter, options, secondary))}</span>`
       : "<strong>当前没有可用的适配版本。请刷新 GitHub 目录，或在软件库中核对原包绑定。</strong>";
     return;
@@ -13409,7 +13785,6 @@ function syncManagedLeg(prefix, { preserveAlgorithm = false, selectedVersion = "
   const hasAdapter = Boolean(minerAdapterDefinition(minerType));
   $(`#${prefix}ExtraArgsField`)?.classList.toggle("hidden", !hasAdapter);
   if (elements.extraArgs) elements.extraArgs.disabled = !hasAdapter;
-  const adapterOptions = minerAdapterOptionNames(minerType);
   const adapterAlgorithms = minerAdapterAlgorithms(minerType);
   if (prefix === "flightSecondary" && hasAdapter && usesIntegratedSrbDual()) {
     selectedVersion = $("#flightMinerVersion").value || selectedVersion;
@@ -13422,7 +13797,7 @@ function syncManagedLeg(prefix, { preserveAlgorithm = false, selectedVersion = "
     const matchingOption = [...elements.wallet.options].find((option) => requiredCoins.includes(option.dataset.coin?.toUpperCase()));
     if (matchingOption) elements.wallet.value = matchingOption.value;
   }
-  syncFlightCoin(`#${prefix}Wallet`, `#${prefix}Coin`);
+  syncFlightCoin(prefix);
   const coin = elements.coin.value.toUpperCase();
   populateManagedAlgorithmSelect(prefix, preserveAlgorithm ? elements.algorithm.value : "");
   const walletError = isXmrig && coin !== "XMR"
@@ -13445,8 +13820,7 @@ function syncManagedLeg(prefix, { preserveAlgorithm = false, selectedVersion = "
     elements.algorithm.value = minerAdapterDefaultAlgorithm(minerType, coin) || "";
   }
   syncManagedExecutionMode(prefix);
-  syncCpuRandomxFields(prefix);
-  syncManagedExtraArgsHint(prefix);
+  syncNativeMinerFields(prefix);
 
   if (prefix === "flight") {
     const definition = managedMinerDefinition(minerType);
@@ -13502,18 +13876,13 @@ function syncManagedLeg(prefix, { preserveAlgorithm = false, selectedVersion = "
   if (prefix === "flightSecondary" && $("#flightMinerType").value.startsWith("imported-")) syncScriptGpuSplit();
 }
 
-function setManagedExtra(prefix, extra = {}) {
+function setManagedExtra(prefix, extra = {}, editing = false) {
   const elements = managedLegElements(prefix);
   if (elements.type.dataset) elements.type.dataset.storedOptions = Object.keys(extra).join(",");
-  if (elements.extraArgs) elements.extraArgs.value = typeof extra.extra_args === "string" ? extra.extra_args : "";
-  // Controls are generated per adapter.  Remove controls from the previously
-  // rendered adapter before seeding values, otherwise their live DOM values
-  // can overwrite the flight sheet that is being opened next.
+  flightCliDrafts.set(elements.extraArgs,{seed:extra, editing});
+  elements.extraArgs.value = "";
+  elements.extraArgs.setCustomValidity("");
   resetAdapterSchemaOptionValues(prefix, extra);
-  elements.cpuThreads.value = Number.isInteger(extra.cpu_threads) ? String(extra.cpu_threads) : "";
-  elements.cpuHint.value = Number.isInteger(extra.cpu_max_threads_hint) ? String(extra.cpu_max_threads_hint)
-    : elements.type.value.startsWith("imported-") ? "" : "100";
-  elements.hugePages.checked = extra.huge_pages !== false;
   if (elements.gpuBackend) elements.gpuBackend.value = ["auto", "nvidia", "amd"].includes(extra.gpu_backend) ? extra.gpu_backend : "auto";
   if (elements.cudaVariant) elements.cudaVariant.value = ["auto", "cuda12", "cuda13"].includes(extra.cuda_variant) ? extra.cuda_variant : "auto";
 }
@@ -13723,7 +14092,7 @@ function openFlightDialog(sheetId = null) {
     $("#flightPoolPassword").dataset.dirty = "true";
     $("#flightDeviceIndices").value = (sheet.device_indices || []).join(",");
     $("#flightWorker").value = normalizeWorkerNameTemplate(sheet.worker_name_template || "%WORKER_NAME%");
-    setManagedExtra("flight", sheet.extra_config || {});
+    setManagedExtra("flight", sheet.extra_config || {}, true);
     const gpuOc = sheet.gpu_oc && typeof sheet.gpu_oc === "object" ? sheet.gpu_oc : null;
     if (gpuOc?.vendor === "nvidia" && Array.isArray(gpuOc.settings)) {
       gpuOc.settings.forEach((setting) => addFlightGpuOcRow(setting));
@@ -13745,7 +14114,7 @@ function openFlightDialog(sheetId = null) {
       $("#flightSecondaryPoolPassword").value = sheet.secondary.pool_password ?? "x";
       $("#flightSecondaryPoolPassword").dataset.dirty = "true";
       $("#flightSecondaryDeviceIndices").value = (sheet.secondary.device_indices || []).join(",");
-      setManagedExtra("flightSecondary", sheet.secondary.extra_config || {});
+      setManagedExtra("flightSecondary", sheet.secondary.extra_config || {}, true);
       setSecondaryEnabled(true);
     }
   }
@@ -13857,7 +14226,6 @@ function buildManagedLeg(prefix, label) {
   if (minerType.startsWith("imported-")) return buildImportedLeg(elements);
   if (!minerAdapterDefinition(minerType)) throw new Error(`${label}矿工 ${RETIRED_MINER_LABELS[minerType] || minerType || "未知"} 已退休或不受支持；请明确选择当前支持的矿工。`);
   const adapterOptions = minerAdapterOptionNames(minerType);
-  const usesCpuRandomx = managedLegUsesCpuRandomX(prefix);
   const minerVersion = elements.version.value;
   const poolUrl = $(`#${prefix}Pool`).value.trim();
   const coin = elements.wallet.selectedOptions[0]?.dataset.coin?.toUpperCase() || "";
@@ -13888,32 +14256,7 @@ function buildManagedLeg(prefix, label) {
   if (adapterOptions.has("cuda_variant")) {
     extraConfig.cuda_variant = adapterOptions.has("gpu_backend") && elements.gpuBackend.value === "amd" ? "auto" : elements.cudaVariant.value;
   }
-  if (usesCpuRandomx && adapterOptions.has("huge_pages")) extraConfig.huge_pages = elements.hugePages.checked;
-  if (usesCpuRandomx && adapterOptions.has("randomx_1gb_pages")) extraConfig.randomx_1gb_pages = false;
-  if (adapterOptions.has("keepalive")) extraConfig.keepalive = true;
-  const threads = usesCpuRandomx && adapterOptions.has("cpu_threads") ? elements.cpuThreads.value.trim() : "";
-  if (threads) {
-    const threadCount = Number(threads);
-    const threadSpec = minerAdapterOptionSpec(minerType, "cpu_threads");
-    const schemaMaximum = Number.isInteger(threadSpec?.maximum) && threadSpec.maximum >= 1 ? threadSpec.maximum : null;
-    const maximum = minerType === "xmrig" ? Math.min(schemaMaximum ?? 256, 256) : schemaMaximum;
-    if (!Number.isSafeInteger(threadCount) || threadCount < 1 || (maximum !== null && threadCount > maximum)) throw new Error(`${label} CPU 线程数必须是${maximum === null ? "正整数" : ` 1–${maximum} 的整数`}。`);
-    extraConfig.cpu_threads = threadCount;
-  }
-  if (usesCpuRandomx && adapterOptions.has("cpu_max_threads_hint")) {
-    extraConfig.cpu_max_threads_hint = Number(elements.cpuHint.value || 100);
-  }
-  if (usesCpuRandomx && adapterOptions.has("pause_on_battery")) {
-    extraConfig.pause_on_battery = false;
-  }
-  if (adapterOptions.has("extended_log")) {
-    extraConfig.extended_log = false;
-  }
-  Object.assign(extraConfig, collectAdapterSchemaOptions(prefix));
-  if (elements.extraArgs) extraConfig.extra_args = elements.extraArgs.value;
-  if (usesCpuRandomx && extraConfig.cpu_threads != null && extraConfig.cpu_threads_reduce != null) {
-    throw new Error(`${label}不能同时设置“CPU 挖矿线程 / 核心数”和“减少 CPU 线程数”。`);
-  }
+  Object.assign(extraConfig, collectAdapterSchemaOptions(prefix), readFlightCli(elements));
   return {
     miner_type: minerType,
     miner_version: minerVersion,
@@ -14331,7 +14674,11 @@ function bindEvents() {
     if (validateFlightFormForSave(event.currentTarget)) saveFlightSheet();
   });
   $$('[data-flight-configure]').forEach((button) => button.addEventListener("click", () => openFlightMinerConfig(button.dataset.flightConfigure)));
-  $$('[data-flight-config-close]').forEach((button) => button.addEventListener("click", closeFlightMinerConfig));
+  $$('[data-flight-config-close]').forEach((button) => button.addEventListener("click", () => {
+    if (button.closest(".flight-miner-config-actions")
+        && !validateActiveFlightMinerConfig($("#flightForm"))) return;
+    closeFlightMinerConfig();
+  }));
   $$('[data-flight-config-reset]').forEach((button) => button.addEventListener("click", resetActiveFlightMinerConfig));
   $("#flightForm").addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || !flightMinerConfigIsOpen()) return;
@@ -14389,20 +14736,29 @@ function bindEvents() {
     const presetFor = profile => profile.startsWith("imported-") ? importedByProfile(profile)?.launch.preset : profile;
     const kind = presetFor(select.value);
     if (previous.startsWith("imported-") || select.value.startsWith("imported-")) {
+      const fields = managedLegElements("flight");
+      let carried = {};
+      if (kind && kind === presetFor(previous)) {
+        try { carried = readPresetOptions(fields, kind); }
+        catch (error) {
+          select.value = previous;
+          openFlightMinerConfig("flight");
+          toast(error.message);
+          return;
+        }
+      }
       // Changing the primary must not carry a hidden second miner or GPU split.
       setSecondaryEnabled(false);
       resetScriptSecondary();
-      const fields = managedLegElements("flight");
-      const carried = kind && kind === presetFor(previous) ? readPresetOptions(fields, kind) : {};
       if (["srbminer","xmrig"].includes(kind) && kind === presetFor(previous) && !select.value.startsWith("imported-") && !("keepalive" in carried)) carried.keepalive = false;
       if (!select.value.startsWith("imported-") && carried.pearl_k1) {
         carried.extra_args = [carried.extra_args, "--pearl-k1"].filter(Boolean).join(" ");
         delete carried.pearl_k1;
       }
-      setManagedExtra("flight", carried);
+      setManagedExtra("flight", carried, kind && kind === presetFor(previous));
       if ($("#flightPoolPassword").disabled && kind !== "pearlminer") $("#flightPoolPassword").value = "x";
     } else {
-      resetAdapterSchemaOptionValues("flight");
+      setManagedExtra("flight");
     }
     const pool = $("#flightPool");
     if (kind === "pearlminer" && !select.value.startsWith("imported-")) {
@@ -14426,18 +14782,22 @@ function bindEvents() {
         if (password && password.dataset.dirty !== "true" && password.value === "x") password.value = "";
       }
       if (event.target.dataset.adapterOption === "resource_kind") {
-        syncManagedExecutionMode(prefix); syncCpuRandomxFields(prefix); syncFlightGpuOcVisibility();
+        syncManagedExecutionMode(prefix); syncNativeMinerFields(prefix); syncFlightGpuOcVisibility();
         if ($("#flightMinerType").value.startsWith("imported-")) syncScriptGpuSplit();
       }
       syncManagedProtocolUI(prefix);
     });
   }
   for (const prefix of ["flight","flightSecondary"]) {
-    $(`#${prefix}Advanced`).addEventListener("input", () => {
-      if ($("#flightMinerType").value.startsWith("imported-")) {
-        renderManagedVersionCompatibility("flight");
-        if ($("#flightSecondaryEnabled").checked) renderManagedVersionCompatibility("flightSecondary");
-      }
+    $(`#${prefix}ExtraArgs`).addEventListener("input", () => onFlightCliInput(prefix));
+    $(`#${prefix}CliGuide`).addEventListener("click", event => {
+      const button = event.target.closest("button[data-cli-flag]");
+      if (button) selectFlightCliExample(prefix, button.dataset.cliFlag);
+    });
+    $(`#${prefix}CudaVariant`).addEventListener("change", () => {
+      validateFlightCli(prefix);
+      renderManagedVersionCompatibility(prefix);
+      if ($("#flightSecondaryEnabled").checked) renderManagedVersionCompatibility(prefix === "flight" ? "flightSecondary" : "flight");
     });
   }
   $("#flightMinerVersion").addEventListener("change", () => {
@@ -14445,14 +14805,12 @@ function bindEvents() {
     renderManagedVersionCompatibility("flight");
     if ($("#flightMinerType").value.startsWith("imported-") && $("#flightSecondaryEnabled").checked) {
       syncSecondaryMode({ preserveAlgorithm:true });
-      populateSavedPoolSelectors();
     } else syncSecondaryMinerVersion();
   });
   $("#flightSecondaryMinerVersion").addEventListener("change", () => {
     syncManagedLeg("flightSecondary", { preserveAlgorithm: true });
     renderManagedVersionCompatibility("flightSecondary");
     if ($("#flightMinerType").value.startsWith("imported-")) renderManagedVersionCompatibility("flight");
-    populateSavedPoolSelectors();
   });
   $("#flightExecutionMode").addEventListener("change", () => syncManagedLeg("flight", { preserveAlgorithm: true }));
   $("#flightSecondaryExecutionMode").addEventListener("change", () => syncManagedLeg("flightSecondary", { preserveAlgorithm: true }));
@@ -14464,7 +14822,7 @@ function bindEvents() {
       $("#flightSecondaryPoolPassword").value = "x";
       $("#flightSecondarySavedPool").value = "";
       delete $("#flightSecondaryPoolPassword").dataset.dirty;
-    } else resetAdapterSchemaOptionValues("flightSecondary");
+    } else setManagedExtra("flightSecondary");
     const pool = $("#flightSecondaryPool");
     if (event.currentTarget.value === "pearlminer") {
       if (!pearlMinerPoolUrlSupported(pool.value)) pool.value = "";
@@ -14473,10 +14831,9 @@ function bindEvents() {
     }
     syncManagedLeg("flightSecondary", { resetVersion: true });
     if ($("#flightMinerType").value.startsWith("imported-")) renderManagedVersionCompatibility("flight");
-    populateSavedPoolSelectors();
   });
-  $("#flightWallet").addEventListener("change", () => { syncManagedLeg("flight"); populateSavedPoolSelectors(); });
-  $("#flightSecondaryWallet").addEventListener("change", () => { syncManagedLeg("flightSecondary"); populateSavedPoolSelectors(); });
+  $("#flightWallet").addEventListener("change", () => syncManagedLeg("flight"));
+  $("#flightSecondaryWallet").addEventListener("change", () => syncManagedLeg("flightSecondary"));
   $("#flightSavedPool").addEventListener("change", () => applySavedPoolToFlight("flight"));
   $("#flightSecondarySavedPool").addEventListener("change", () => applySavedPoolToFlight("flightSecondary"));
   for (const selector of ["#flightPool", "#flightPoolPassword"]) {
@@ -14491,11 +14848,10 @@ function bindEvents() {
     if ($("#flightMinerType").value.startsWith("imported-")) {
       syncManagedLeg("flight", {preserveAlgorithm:true});
       if ($("#flightSecondaryEnabled").checked) syncSecondaryMode({preserveAlgorithm:true});
-      populateSavedPoolSelectors();
       return;
     }
     syncManagedExecutionMode("flight");
-    syncCpuRandomxFields("flight");
+    syncNativeMinerFields("flight");
     renderManagedVersionCompatibility("flight");
     syncFlightGpuOcVisibility();
     syncManagedProtocolUI("flight");
@@ -14504,11 +14860,10 @@ function bindEvents() {
     if ($("#flightSecondaryMinerType").value.startsWith("imported-")) {
       syncManagedLeg("flightSecondary", { preserveAlgorithm:true });
       renderManagedVersionCompatibility("flight");
-      populateSavedPoolSelectors();
       return;
     }
     syncManagedExecutionMode("flightSecondary");
-    syncCpuRandomxFields("flightSecondary");
+    syncNativeMinerFields("flightSecondary");
     renderManagedVersionCompatibility("flightSecondary");
     syncFlightGpuOcVisibility();
     syncManagedProtocolUI("flightSecondary");

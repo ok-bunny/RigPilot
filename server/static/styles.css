@@ -1010,12 +1010,6 @@ input[type="file"]::file-selector-button { margin-right: 8px; border: 1px solid 
 .platform-asset.unavailable::before { content: "○"; color: var(--muted-2); font-size: 7px; }
 .miner-specific-panel { margin: 17px 0 3px; padding: 0 14px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-subtle); }
 .miner-specific-panel > .field-hint { margin: -4px 0 12px; }
-.cpu-randomx-panel { margin-top: 14px; border-color: var(--accent-border); background: var(--surface-subtle); }
-.cpu-randomx-panel > .subsection-head { margin: 0 -14px 13px; padding: 13px 14px; border-bottom: 1px solid var(--line-soft); }
-.cpu-randomx-panel > .inline-grid { margin-bottom: 12px; }
-.cpu-randomx-panel > .toggle-field { margin: 0; }
-.adapter-option-group-heading { display: grid; grid-column: 1 / -1; gap: 3px; margin-top: 12px; padding: 12px 14px; border: 1px solid var(--accent-border); border-radius: 11px; background: var(--accent-surface); }
-.adapter-option-group-heading small { color: var(--muted-2); font-size: 9px; }
 .warning-text { color: var(--red) !important; }
 .toggle-field { grid-template-columns: auto 1fr; align-items: start; gap: 11px; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-subtle); cursor: pointer; }
 .toggle-field input { width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--lime); }
@@ -1457,7 +1451,7 @@ input::placeholder, textarea::placeholder { color: var(--muted-2); opacity: 1; }
 #flightForm.flight-miner-config-open > .flight-editor-job.is-config-target > .flight-editor-job-header .flight-miner-config-close-top { display: grid; place-items: center; }
 #flightForm.flight-miner-config-open > .flight-editor-job.is-config-target > .flight-job-core-only { display: none !important; }
 #flightForm.flight-miner-config-open > .flight-editor-job.is-config-target > :is(#flightExecutionModeField, #flightSecondaryExecutionModeField) { order: 1; }
-#flightForm.flight-miner-config-open > .flight-editor-job.is-config-target > .flight-worker-config { order: 2; }
+#flightForm.flight-miner-config-open > .flight-editor-job.is-config-target > .flight-worker-config { order: 0; }
 #flightForm.flight-miner-config-open > .flight-editor-job.is-config-target > :is(#flightExecutionModeField, #flightSecondaryExecutionModeField, .flight-worker-config) { display: flex; min-width: 0; min-height: 0; margin: 0 18px 18px; padding: 14px; grid-column: 1 / -1; flex-direction: column; border: 1px solid var(--line-soft); border-radius: 12px; background: var(--surface-subtle); }
 #flightForm.flight-miner-config-open > .flight-editor-job.is-config-target > :is(#flightExecutionModeField, #flightSecondaryExecutionModeField, .flight-worker-config) > :is(select, input) { width: 100%; margin-top: 8px; }
 #flightForm.flight-miner-config-open .gpu-settings { max-height: none; overflow: visible; padding-right: 0; }
@@ -4669,8 +4663,8 @@ label { gap: 6px; margin: 14px 0; font-size: 12px; }
   & > .flight-editor-job.is-config-target > :is(#flightExecutionModeField, #flightSecondaryExecutionModeField, .flight-worker-config, .flight-help) {
     background: var(--panel-2); border: 1px solid var(--separator); border-radius: 10px; margin-bottom: 12px;
   }
-  & .flight-help summary { padding: 13px 15px; font-size: 14px; color: var(--leg); }
-  & .flight-help[open] summary { border-bottom: 1px solid var(--separator); }
+  & .flight-help > summary { padding: 13px 15px; font-size: 14px; color: var(--leg); }
+  & .flight-help[open] > summary { border-bottom: 1px solid var(--separator); }
   & .flight-help :is(.subsection-head, .miner-specific-panel) { min-width: 0; }
   & .flight-help .subsection-head small { color: var(--muted-2); font-size: 12px; }
   & .flight-help .subsection-head strong { font-size: 14px; }
@@ -5282,16 +5276,7 @@ label { gap: 6px; margin: 14px 0; font-size: 12px; }
   & > :is(#flightExecutionModeField,#flightSecondaryExecutionModeField), & :is(#flightAdvanced,#flightSecondaryAdvanced) > div > .inline-grid:first-child { display: none; }
   & > .flight-worker-config { grid-column: 1/-1; }
   & :is(#flightAdvanced,#flightSecondaryAdvanced) > div { display: flex; flex-direction: column; padding-top: 12px; }
-  & :is(#flightAdapterOptions,#flightSecondaryAdapterOptions) { order: 1; }
-  & :is(#flightExtraArgsField,#flightSecondaryExtraArgsField) { order: 2; }
   & :is(#flightPoolPasswordField,#flightSecondaryPoolPasswordField) { order: 3; }
-  & :is(#flightAdapterOptions,#flightSecondaryAdapterOptions) .toggle-field { margin: 0; }
-  & :is(#flightAdapterOptions,#flightSecondaryAdapterOptions):not(.hidden) { margin-bottom: 14px; row-gap: 10px; }
-}
-@media (min-width: 900px) {
-  #flightForm :is(#flightPrimaryFields,#flightSecondaryFields):has(> :is(#flightScriptInfo,#flightSecondaryScriptInfo)[data-preset="srbminer"]) :is(#flightAdapterOptions,#flightSecondaryAdapterOptions) {
-    grid-template-columns: repeat(3,minmax(0,1fr));
-  }
 }
 
 /* Display release provenance independently of the selected script version. */
@@ -5332,8 +5317,6 @@ label { gap: 6px; margin: 14px 0; font-size: 12px; }
 :is(#flightMinerVersionCompatibility,#flightSecondaryMinerVersionCompatibility).script-compat:not(.warning) > span:last-child {
   margin-left:auto; color:var(--text); font-variant-numeric:tabular-nums;
 }
-#flightForm :is(#flightPrimaryFields,#flightSecondaryFields):has(> :is(#flightScriptInfo,#flightSecondaryScriptInfo)[data-script]) :is(#flightExtraArgsField,#flightSecondaryExtraArgsField) .field-hint:first-of-type { display:none; }
-#flightForm :is(#flightPrimaryFields,#flightSecondaryFields):has(> :is(#flightScriptInfo,#flightSecondaryScriptInfo)[data-script]) :is(#flightXmrigCpuFields,#flightSecondaryCpuFields):has(> :is(#flightCpuHintField,#flightSecondaryCpuHintField).hidden) { grid-template-columns: 1fr; }
 @media(max-width:680px) {
   #flightForm:not(.flight-miner-config-open) :is(#flightMinerVersionCompatibility,#flightSecondaryMinerVersionCompatibility).script-compat:not(.warning) { column-gap:6px; }
   :is(#flightMinerVersionCompatibility,#flightSecondaryMinerVersionCompatibility).script-compat:not(.warning) > span:last-child { order:1; }
@@ -5418,3 +5401,95 @@ label { gap: 6px; margin: 14px 0; font-size: 12px; }
   #ocAnyModel { grid-column: 1 / -1; }
 }
 @media (max-height: 500px) { #ocEditorError:not(:empty) { position: static; } }
+
+/* Shared by the two legs, including native and script-driven flights. */
+#flightForm.flight-miner-config-open > .is-config-target > .flight-cli:not(.hidden) {
+  display: block; min-width: 0; grid-column: 1 / -1; order: 0;
+  margin: 0 18px 12px; padding: 14px;
+  border: 1px solid var(--separator); border-radius: 10px;
+  background: var(--panel-2); color: var(--text); font-size: 13px;
+}
+#flightForm .flight-cli-guide summary { color: var(--leg); font-weight: 650; }
+#flightForm .flight-cli .field-hint { display: block; }
+#flightForm .flight-cli-head label::before {
+  content: ">_"; margin-right: 8px; color: var(--leg);
+  font: 700 14px/1.2 ui-monospace, Consolas, monospace;
+}
+#flightForm .flight-cli[hidden], #flightForm .flight-cli [hidden] { display: none; }
+#flightForm .flight-cli-head span { font-variant-numeric: tabular-nums; }
+@media (max-width: 640px) {
+  #flightForm.flight-miner-config-open > .flight-editor-job.is-config-target > :is(.flight-cli:not(.hidden),.flight-worker-config,.flight-help,#flightExecutionModeField,#flightSecondaryExecutionModeField) {
+    margin-inline: 12px;
+  }
+}
+#flightForm .flight-cli-head {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 5px 10px; margin-bottom: 8px;
+}
+#flightForm .flight-cli-head label {
+  display: inline-flex; align-items: center; flex-direction: row; gap: 0; margin: 0;
+  font-size: 14px; font-weight: 700;
+}
+#flightForm .flight-cli-head span {
+  font-size: 12px; line-height: 1.5; color: var(--leg); overflow-wrap: anywhere;
+}
+#flightForm .flight-cli textarea {
+  box-sizing: border-box; display: block; width: 100%; min-height: 116px;
+  margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px;
+  color: var(--text); background: var(--input-bg); resize: vertical;
+  font: 500 14px/1.65 ui-monospace, "SFMono-Regular", Consolas, monospace;
+  overflow-wrap: anywhere; tab-size: 2; scroll-margin-block: 90px; field-sizing: content; max-height: 260px;
+}
+#flightForm .flight-cli textarea:focus {
+  border-color: var(--leg); outline: 3px solid color-mix(in srgb, var(--leg) 15%, transparent);
+}
+#flightForm .flight-cli textarea[aria-invalid="true"] {
+  border-color: var(--red); outline-color: color-mix(in srgb, var(--red) 14%, transparent);
+}
+#flightForm .flight-cli .field-hint, #flightForm .flight-cli-error {
+  margin-top: 8px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere;
+}
+#flightForm .flight-cli-error { color: var(--red); }
+#flightForm .flight-cli-guide { margin-top: 8px; }
+#flightForm .flight-cli-guide summary {
+  padding: 6px 0; border: 0; font-size: 12px; cursor: pointer; width: fit-content;
+}
+#flightForm .flight-cli-guide-tip {
+  display: block; margin: 0 0 9px; color: var(--muted); font-size: 12px; line-height: 1.65;
+}
+#flightForm .flight-cli-guide > div {
+  display: grid; gap: 6px; grid-template-columns: repeat(auto-fit,minmax(min(100%,360px),1fr));
+}
+#flightForm .flight-cli-guide [data-cli-flag] {
+  display: grid; align-content: center; align-items: center;
+  grid-template-columns: minmax(0,1fr) 24px; gap: 3px 10px;
+  width: 100%; min-width: 0; min-height: 56px; padding: 9px 12px;
+  text-align: left; line-height: 1.5; overflow-wrap: anywhere; cursor: pointer;
+  background: var(--surface-subtle); color: var(--text);
+  border: 1px solid var(--separator); border-radius: 9px;
+  transition: border-color .14s ease, background-color .14s ease;
+}
+#flightForm .flight-cli-guide [data-cli-flag] span { grid-column: 1; color: var(--muted); font-size: 12px; }
+#flightForm .flight-cli-guide [data-cli-flag]::after {
+  content: "+"; grid-column: 2; grid-row: 1 / 3; justify-self: center; text-align: center;
+  width: 24px; border-radius: 7px; font: 600 17px/24px system-ui;
+  color: var(--leg); background: color-mix(in srgb,var(--leg) 10%,transparent);
+}
+#flightForm .flight-cli-guide [data-cli-flag].is-present::after { content: "✓"; font-size: 14px; }
+#flightForm .flight-cli-guide [data-cli-flag].needs-value::after { content: "…"; }
+#flightForm .flight-cli:has(.needs-value) textarea[aria-invalid="true"] {
+  border-color: var(--leg); outline-color: color-mix(in srgb,var(--leg) 15%,transparent);
+}
+#flightForm .flight-cli:has(.needs-value) .flight-cli-error { color: var(--leg); }
+#flightForm .flight-cli-guide [data-cli-flag]:is(.is-present,:hover,:focus-visible) {
+  border-color: color-mix(in srgb,var(--leg) 45%,transparent);
+  background: color-mix(in srgb,var(--leg) 6%,var(--surface-subtle));
+}
+#flightForm .flight-cli-guide [data-cli-flag]:focus-visible { outline: 2px solid var(--leg); outline-offset: 2px; }
+#flightForm .flight-cli-guide [data-cli-flag] code { min-width: 0; color: var(--text); white-space: normal; }
+#flightForm .flight-cli-guide code b { color: var(--leg); font-weight: 700; }
+#flightForm .flight-cli-guide code { font: 600 13px/1.5 ui-monospace, Consolas, monospace; }
+@media (max-width: 640px) {
+  #flightForm .flight-cli textarea { font-size: 16px; padding: 10px; }
+  #flightForm .flight-cli-guide summary { padding-block: 10px; }
+}
