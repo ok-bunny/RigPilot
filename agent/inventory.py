@@ -35,6 +35,8 @@ from server.miner_adapters import MINER_ADAPTERS, execution
 from server.miner_adapters.imported import CAPABILITY as FLIGHT_SCRIPTS_CAPABILITY
 from server.miner_adapters.imported import CAPABILITY_V2 as FLIGHT_SCRIPTS_CAPABILITY_V2
 from server.miner_adapters.imported import CAPABILITY_SRB_DUAL as FLIGHT_SCRIPTS_SRB_DUAL
+from server.miner_adapters.imported import CAPABILITY_ONEZERO as FLIGHT_SCRIPTS_ONEZERO
+from server.miner_adapters.imported import CAPABILITY_ONEZERO_OPTIONS as FLIGHT_SCRIPTS_ONEZERO_OPTIONS
 from server.miner_adapters.validation import SUPPORTED_VERSION, parse_pool_endpoint
 from server.miner_adapters.retired import retired_miner_type
 from .external_process import external_process_environment
@@ -3972,7 +3974,8 @@ def collect_host_data(
                 heartbeat_capabilities.append(execution.CAPABILITY)
                 if mining_config.allow_miner_downloads:
                     heartbeat_capabilities.extend((FLIGHT_SCRIPTS_CAPABILITY, FLIGHT_SCRIPTS_CAPABILITY_V2,
-                                                   FLIGHT_SCRIPTS_SRB_DUAL))
+                                                   FLIGHT_SCRIPTS_SRB_DUAL, FLIGHT_SCRIPTS_ONEZERO,
+                                                   FLIGHT_SCRIPTS_ONEZERO_OPTIONS))
             heartbeat_capabilities.extend(
                 (
                     "managed_mining.dual_process.v1",

@@ -76,13 +76,15 @@ def _extended(meta):
     # Old Agents revalidate the whole ZIP, including unselected algorithms.
     # A script with one new branch therefore needs the new reader everywhere.
     handler = meta["handler"]
-    return any(e["name"] in _SCRIPT_VARIANTS.get(handler, {}) or
+    return meta["key"] == "onezerominer" or any(e["name"] in _SCRIPT_VARIANTS.get(handler, {}) or
                (handler == "srbminer" and e["name"] == "quantus" and "QTC" in e["coins"])
                for e in meta["algorithms"])
 
 
 def _supported(meta, platform, release, entry):
     handler, algo = meta["handler"], entry["name"]
+    if meta["key"] == "onezerominer":
+        return bool(THREE_PART_VERSION.fullmatch(release) and tuple(map(int, release.split("."))) >= (1, 8, 9))
     if handler == "generic":
         return True
     from .builtin import MINER_ADAPTERS
@@ -188,9 +190,15 @@ def _manifest(text):
     _need(re.fullmatch("[a-z][a-z0-9_-]{0,47}", key) and THREE_PART_VERSION.fullmatch(values["script_version"]),
           "脚本标识或脚本版本格式无效")
     _need(0 < len(name) <= 80 and name.isprintable() and not is_retired_miner(key)
-          and not is_retired_miner(name) and not is_retired_miner(re.split(r"[\s._-]", name, 1)[0])
-          and not any(v.casefold().startswith("onezero") for v in (key, name)), "软件名称无效或已停用")
+          and not is_retired_miner(name) and not is_retired_miner(re.split(r"[\s._-]", name, 1)[0]),
+          "软件名称无效或已停用")
     entrypoints = {s: values[s] for s in _SYSTEMS if s in values}
+    # Only admit the new script identity. Never restore the legacy built-in
+    # aliases or accept an unrelated generic script pointing at this binary.
+    if any(v.casefold().startswith("onezero") for v in (key, name, *entrypoints.values())):
+        _need(key == "onezerominer" and name == "OneZeroMiner" and handler == "generic"
+              and all(v == ("onezerominer.exe" if s == "windows" else "onezerominer")
+                      for s, v in entrypoints.items()), "OneZeroMiner 脚本标识或入口不匹配")
     _need(entrypoints and handler in _RESERVED | {"generic"}, "未指定平台或启动方式")
     from .builtin import MINER_ADAPTERS
     from .imported import validate_executable
@@ -354,6 +362,14 @@ def _plan(meta, bundle, entry, platform, release):
     launch = _phase(bundle, "h-run.py", **kwargs)
     telemetry = validate_telemetry(_phase(bundle, "h-stats.py", **kwargs))
     validate_launch(launch, telemetry["kind"])
+    bus_rates = telemetry["profile"].get("devices", {}).get("kind") == "bus_rates"
+    _need(bus_rates == (meta["key"] == "onezerominer"), "统计格式与程序入口不匹配")
+    if meta["key"] == "onezerominer":
+        _need(entry["resource"] == "gpu" and telemetry["path"] == "/"
+              and launch == {"format": "argv", "flags": {
+                  "algorithm": "--algo", "pool": "--pool", "user": "--wallet",
+                  "password": "--pass", "worker": "--worker", "api": "--api-port"}},
+              "OneZeroMiner 需要独立的 GPU 单挖参数和本机统计接口")
     handler = meta["handler"]
     if handler == "generic":
         _need(launch["format"] in ("argv", "json") and telemetry["kind"] != "pearl_log",

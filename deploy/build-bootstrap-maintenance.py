@@ -15,7 +15,7 @@ import tarfile
 import zipfile
 
 HERE = Path(__file__).resolve().parent
-VERSION = "0.9.12"
+VERSION = "0.9.15"
 
 
 def digest(content: bytes) -> str:

@@ -2,7 +2,7 @@
 
 [English](MINER-ADAPTERS.en.md) · [项目入门](../docs/getting-started.zh-CN.md) · [矿工参数](MINER-PRESET-OPTIONS.md)
 
-控制端 0.8.99 支持从飞行表直接选择三款软件的 GitHub 发行版本。适配脚本为 1.1.0，使用新版选项的目标设备需要 Agent 0.9.7 或更高版本。同一套脚本可复用多个软件版本和算法，主挖与副挖分别选择算法。
+控制端 0.9.5 支持从飞行表直接选择三款软件的 GitHub 发行版本。适配脚本为 1.1.0，使用新版选项的目标设备需要 Agent 0.9.7 或更高版本。同一套脚本可复用多个软件版本和算法，主挖与副挖分别选择算法。
 
 ## 使用 GitHub 发行版
 
@@ -45,6 +45,7 @@ GitHub 目录由控制端后台获取，三款软件各查最近 50 条发行记
 | [srbminer](miner-scripts/srbminer/) | 复用已验证的 SRBMiner 原生启动，兼容多种 GPU 与 CPU 算法 | 本机 HTTP 按算法匹配，支持份额、总量和可核验的显卡映射 |
 | [xmrig](miner-scripts/xmrig/) | XMR、WOW、ARQ 三种 CPU 算法 | 本机 `/2/summary` |
 | [pearlminer](miner-scripts/pearlminer/) | Pearl、Quantus、Proxima、Tenrai，Windows miner.exe，Linux miner-cuda12 | 当前进程的日志，按原生单位归一化 |
+| [onezerominer](miner-scripts/onezerominer/) | 脚本 1.0.0，原包 1.8.9，Windows 与 Linux 使用本地绑定，可选择 6 种算法之一 | 本机统计接口，按矿工设备顺序匹配；[参数示例](../docs/flight-sheets.zh-CN.md) |
 
 在已安装控制端 Python 依赖的环境中，从项目根目录执行。Windows 上可将 `python3` 换为 `python.exe`。输出为可单独登记的 ZIP，不含原包。输入目录只能有上述四个文件。已有同名输出会被拒绝，避免误覆盖。
 
@@ -52,6 +53,7 @@ GitHub 目录由控制端后台获取，三款软件各查最近 50 条发行记
 python3 -m scripts.pack_miner_script scripts/miner-scripts/srbminer --output srbminer-scripts-1.1.0.zip
 python3 -m scripts.pack_miner_script scripts/miner-scripts/pearlminer --output pearlminer-scripts-1.1.0.zip
 python3 -m scripts.pack_miner_script scripts/miner-scripts/xmrig --output xmrig-scripts-1.1.0.zip
+python3 -m scripts.pack_miner_script scripts/miner-scripts/onezerominer --output onezerominer-scripts-1.0.0.zip
 ```
 
 打包后可以把本地准备的脱敏样本交给 `--sample` 校验，同时指定 `--release`、`--platform` 和 `--algorithm`。新版本仍需核对入口文件、命令行、统计路径、单位和程序来源。脚本版本和原包版本独立，绑定新版本不会自动升级旧表选定的版本。[参数速查](MINER-PRESET-OPTIONS.md)

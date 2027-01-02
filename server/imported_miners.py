@@ -148,6 +148,12 @@ def inspect_package(path: Path, archive_type: str, system: str, executable: str,
 
     def visit(raw, directory, size, stream):
         nonlocal total, program, cuda_folder
+        # The vendor's Windows ZIP uses a single backslash between the release
+        # directory and the leaf. Normalize only that grammar, before all path,
+        # collision and duplicate checks. Mixed separators are never accepted.
+        if (system == "windows" and archive_type == "zip" and executable == "onezerominer.exe"
+                and re.fullmatch(r"onezerominer-win64-\d+\.\d+\.\d+\\[^/\\]+", raw)):
+            raw = raw.replace("\\", "/")
         check(0 <= size <= limit - total and (not directory or not size), "包解压后过大或成员尺寸异常", 413)
         parts = _parts(raw, finder_metadata=(not directory and archive_type == "zip"
                                             and system == "windows" and preset == "pearlminer"))
@@ -207,7 +213,7 @@ def package_id(adapter_id: str, platform: str) -> str:
     return f"imported-{adapter_id}-{platform}-x64"
 
 
-def require_target(agent, spec=None):
+def require_target(agent, spec=None, options=None):
     try:
         caps = json.loads(agent["capabilities_json"])
         ver = re.fullmatch(r"(\d{1,4})\.(\d{1,4})\.(\d{1,4})", agent["agent_version"] or "")
@@ -219,6 +225,11 @@ def require_target(agent, spec=None):
         if spec is not None and contract.requires_v2(spec):
             check(tuple(map(int,ver.groups())) >= (0,9,7) and contract.CAPABILITY_V2 in caps,
                   "该脚本或 GitHub 来源需要 Agent 0.9.7 及以上的多算法脚本能力",409)
+        if spec is not None and spec.get("script_key") == "onezerominer":
+            check(contract.CAPABILITY_ONEZERO in caps, "此设备尚未支持 OneZeroMiner 脚本，请先更新 Agent", 409)
+            if options:
+                check(contract.CAPABILITY_ONEZERO_OPTIONS in caps,
+                      "此设备的 Agent 不支持 OneZeroMiner 自定义参数，请升级或清空参数", 409)
         return system
     except INVALID:
         raise HTTPException(409, "无法确认设备平台或能力") from None
@@ -256,6 +267,10 @@ def check_options_for_save(options, assets):
         try:
             if contract.normalize_preset_options(options, spec) == options:
                 return
+        except ValueError as exc:
+            if spec.get("script_key") == "onezerominer":
+                raise HTTPException(422, str(exc)) from None
+            continue
         except INVALID:
             continue
     raise HTTPException(422, "参数与已绑定的矿工或平台入口不兼容，请核对额外参数和平台选项")
@@ -325,7 +340,7 @@ def _wire_options(agent, leg):
     except INVALID:
         raise HTTPException(409, "适配脚本程序或参数绑定无效") from None
     options = extra.get("preset_options", {})
-    system = require_target(agent,spec)
+    system = require_target(agent, spec, options)
     check(spec["platform"] == system, "适配脚本程序与设备平台不一致", 409)
     return options
 
@@ -1176,7 +1191,7 @@ def bind(db, agent, profile, release, algorithm, password, options):
     _, group = check_reference(db, profile, release, algorithm, password, code=409)
     check(platform in group, "该脚本尚未绑定此设备的原生平台包", 409)
     row, spec = group[platform]
-    require_target(agent,spec)
+    require_target(agent, spec, options)
     try:
         normalized = contract.normalize_preset_options(options, spec)
     except INVALID:

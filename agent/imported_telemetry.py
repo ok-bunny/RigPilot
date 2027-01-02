@@ -120,6 +120,31 @@ def _http_sample(process, port: int, path: str, limit: int) -> bytes:
     return _read_local_http(process, port, path, limit, lambda: _listener(process, port))
 
 
+def _onezero_owner(parent, record):
+    from .onezero_process import Invocation
+
+    invocation = Invocation(parent, record)
+    port = record["api_port"]
+    owner = invocation.worker or parent
+
+    def owns():
+        invocation.verify()
+        return (_listener(owner, port)
+                and (owner is parent or not _listening_addresses(parent, port)))
+
+    if not owns():
+        raise ValueError("no private OneZeroMiner listener")
+    return owner, owns
+
+
+def onezero_ready(parent, record):
+    try:
+        _onezero_owner(parent, record)
+        return True
+    except (psutil.Error, OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def _read_local_http(process, port: int, path: str, limit: int, owns: Callable[[], bool],
                      *, direct_owner=None) -> bytes:
     if (not _valid_port(port) or not isinstance(path, str)
@@ -474,7 +499,10 @@ def collect(
         if process.pid != record["pid"] or process.create_time() != record["create_time"]:
             raise ValueError("imported process changed")
         sampled = time.time()
-        if uses_srb_listener(spec):
+        if spec.get("script_key") == "onezerominer":
+            owner, owns = _onezero_owner(process, record)
+            raw = _read_local_http(owner, record["api_port"], "/", SAMPLE_LIMITS[kind], owns)
+        elif uses_srb_listener(spec):
             raw = sample_srb(process, record["api_port"], executable=record["executable"],
                                  create_time=record["create_time"], argv_sha256=record["argv_sha256"],
                                  recorded_pid=record["pid"])

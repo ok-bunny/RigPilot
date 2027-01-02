@@ -174,6 +174,7 @@ CONTROLLER_MINING_RESULT_BINDING_MARKER = (
 CONTROLLER_FLIGHT_DISPATCH_MARKER = "_controller_flight_dispatch_v1"
 CONTROLLER_FLIGHT_RUNTIME_MARKER = "_controller_flight_runtime_v1"
 CONTROLLER_GPU_OC_INTENT_MARKER = "_controller_gpu_oc_intent"
+GPU_OC_RETRY_DELAYS = (0, 30, 60, 120, 240, 480, 900)
 FLIGHT_RUNTIME_FINGERPRINT_FIELD = "runtime_fingerprint"
 MINING_AUTOSTART_REBOOTED_PROCESS_ERROR = (
     "host rebooted; managed miner was not restarted"
@@ -299,8 +300,6 @@ def _manual_managed_classification(
     return normalized_type, normalized_os, normalized_variant, "test"
 LINUX_SSH_MANAGE_CAPABILITY = "remote_access.ssh_manage.v1"
 LINUX_SSH_CONFIGURE_ACTION = "configure_linux_ssh.v1"
-# Keep old workspace commands out of the dispatch queue and redact their contents.
-_RETIRED_WORKSPACE_ACTIONS = ("remote_exec.v1", "remote_file.v1")
 DEVICE_STATE_TRANSITION_ACTIONS = frozenset(
     {
         "apply_flight_sheet",
@@ -320,6 +319,12 @@ DEVICE_STATE_TRANSITION_ACTIONS = frozenset(
         LINUX_SSH_CONFIGURE_ACTION,
     }
 )
+
+
+# Only expose actions implemented by this distribution.
+_AGENT_ACTIONS = tuple(sorted(DEVICE_STATE_TRANSITION_ACTIONS | {
+    "collect_diagnostics", "collect_miner_logs", AGENT_UPDATE_FORENSICS_ACTION,
+}))
 
 
 class _RequestBodyTooLarge(Exception):
@@ -1056,7 +1061,7 @@ def _desired_gpu_oc_entries(value: str | None) -> list[dict[str, Any]]:
             if (
                 not isinstance(block, dict)
                 or not isinstance(block.get("reason"), str)
-                or block["reason"] not in {"hardware_reset_required", "hardware_fault", "recovery_failed", "state_persistence_failed", "legacy_reset_required"}
+                or block["reason"] not in {"hardware_reset_required", "hardware_fault", "recovery_failed", "state_persistence_failed", "legacy_reset_required", "agent_protection", "retry_exhausted"}
                 or not all(isinstance(block.get(key), str) for key in ("intent_id", "desired_fingerprint", "command_id", "error", "recovery_status"))
                 or not all(type(block.get(key)) is bool for key in ("recovered", "state_reconciled", "hardware_reset_required"))
                 or not isinstance(block.get("confirmed_reset"), list)
@@ -1182,7 +1187,7 @@ def _gpu_oc_retries(
         if (
             isinstance(retry, dict)
             and retry.get("intent") == _gpu_oc_intent_marker(entry)
-            and type(retry.get("failures")) is int and 0 < retry["failures"] <= 7
+            and type(retry.get("failures")) is int and 0 < retry["failures"] <= len(GPU_OC_RETRY_DELAYS)
             and isinstance(retry.get("not_before"), str)
             and _parse_time(retry["not_before"]) is not None
         ):
@@ -1196,8 +1201,8 @@ def _record_gpu_oc_retry(
     # Give an isolated transient failure one immediate retry. Further heartbeats,
     # new mining launches and update recovery all honor the same durable deadline.
     uid = entry["gpu_uuid"]
-    failures = min(7, retries.get(uid, {}).get("failures", 0) + 1)
-    delay = (0, 30, 60, 120, 240, 480, 900)[failures - 1]
+    failures = retries.get(uid, {}).get("failures", 0) + 1
+    delay = GPU_OC_RETRY_DELAYS[failures - 1]
     retries[uid] = {
         "intent": _gpu_oc_intent_marker(entry),
         "failures": failures,
@@ -1440,6 +1445,19 @@ def _legacy_gpu_oc_reset_required(error: Any, index: int) -> bool:
     return observed_reset
 
 
+def _gpu_oc_retry_pause(
+    command_id: str, entry: dict[str, Any], reason: str, error: str | None,
+) -> dict[str, Any]:
+    """Pause only this generation. A refusal is not evidence of a hardware reset."""
+    marker = _gpu_oc_intent_marker(entry)
+    return {
+        "intent_id": marker["intent_id"], "desired_fingerprint": marker["desired_fingerprint"],
+        "command_id": command_id, "reason": reason, "error": error or "",
+        "recovery_status": "unknown", "recovered": False, "state_reconciled": False,
+        "hardware_reset_required": False, "confirmed_reset": [], "nvml_codes": [],
+    }
+
+
 def _gpu_oc_failure_replay_block(
     command: sqlite3.Row | dict[str, Any],
     payload: Any,
@@ -1459,6 +1477,13 @@ def _gpu_oc_failure_replay_block(
     recovery = result.get("gpu_oc_recovery") if isinstance(result, dict) else None
     marker = _gpu_oc_intent_marker(entry)
     if isinstance(result, dict) and "gpu_oc_recovery" not in result:
+        # Already deployed Agents report this preflight refusal as plain text.
+        # Bind it to the server-created reapply, never to arbitrary log output.
+        if (error == "automatic OC blocked by a previous GPU fault"
+                and payload.get("mode") == "replace_one"
+                and str(payload.get("gpu_profile_id", "")).startswith("device-oc-reapply-")
+                and payload.get("oc_manager") == oc.device_options(entry, manual=False)):
+            return _gpu_oc_retry_pause(command["id"], entry, "agent_protection", error)
         if not _legacy_gpu_oc_reset_required(error, index):
             return None
         return {
@@ -5011,7 +5036,7 @@ def _serialize_command(
     row: sqlite3.Row, *, role: str, detail: bool = False
 ) -> dict[str, Any]:
     operator = ROLE_LEVEL[role] >= ROLE_LEVEL["operator"]
-    hide_retired = row["action"] in _RETIRED_WORKSPACE_ACTIONS
+    hide_retired = row["action"] not in _AGENT_ACTIONS
     result = {} if hide_retired else _json(row["result_json"], {})
     if row["action"] == "apply_flight_sheet":
         result = _redact_command_secrets(result)
@@ -5029,7 +5054,7 @@ def _serialize_command(
         "id": row["id"],
         "agent_id": row["agent_id"],
         "agent_name": row["agent_name"],
-        "action": row["action"],
+        "action": "unsupported" if hide_retired else row["action"],
         "payload": {} if hide_retired else _command_payload_for_view(row["payload_json"]),
         "status": row["status"],
         "created_by": row["created_by_name"],
@@ -8445,10 +8470,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 entry["intent_id"] = _gpu_oc_intent_marker(entry)["intent_id"]
                 changed = True
         blocked = {entry["gpu_uuid"] for entry in desired if _gpu_oc_replay_is_blocked(entry)}
+        paused = oc.paused(agent)
+        blocked.update(paused)
         if desired:
             blocked.update(_flight_oc_owned_uuids(agent, automatic=True))
         pending_before = set(_desired_gpu_oc_pending_uuids(agent["desired_gpu_oc_pending_json"]))
         pending = pending_before - blocked
+        if paused:
+            retries = _json(agent["gpu_oc_retry_json"], {})
+            if isinstance(retries, dict) and paused.intersection(retries):
+                for uid in paused:
+                    retries.pop(uid, None)
+                db.execute("UPDATE agents SET gpu_oc_retry_json=? WHERE id=?",
+                           (json.dumps(retries, separators=(",", ":")), agent_id))
         if changed or pending != pending_before:
             db.execute(
                 "UPDATE agents SET desired_gpu_oc_json=?, desired_gpu_oc_pending_json=? WHERE id=?",
@@ -8532,30 +8566,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if existing:
             return []
         metrics = _json(agent["metrics_json"], {})
-        reported_gpus = metrics.get("gpus") if isinstance(metrics, dict) else None
-        reported_by_uuid: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        if isinstance(reported_gpus, list):
-            for candidate in reported_gpus[:32]:
-                if not isinstance(candidate, dict):
-                    continue
-                candidate_uuid = str(candidate.get("uuid") or "").strip()
-                candidate_index = candidate.get("index")
-                if isinstance(candidate_index, str) and candidate_index.isdigit():
-                    candidate_index = int(candidate_index)
-                if (
-                    not candidate_uuid
-                    or isinstance(candidate_index, bool)
-                    or not isinstance(candidate_index, int)
-                    or not 0 <= candidate_index <= 31
-                    or str(candidate.get("vendor") or "nvidia").lower() != "nvidia"
-                ):
-                    continue
-                reported_by_uuid[candidate_uuid].append(
-                    {**candidate, "index": candidate_index}
-                )
+        reported_by_uuid = oc.device_cards(metrics)
         remapped: list[tuple[dict[str, Any], int]] = []
         skipped: list[dict[str, Any]] = []
-        used_current_indices: set[int] = set()
         synchronized_desired: list[dict[str, Any]] = []
         retries = _gpu_oc_retries(agent, desired)
         now = datetime.now(timezone.utc)
@@ -8565,36 +8578,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if retry and _parse_time(retry["not_before"]) > now:
                 # Preserve the pending flag even when only some cards are due.
                 targeted = False
-            matches = reported_by_uuid.get(str(entry["gpu_uuid"]), [])
-            if len(matches) != 1:
+            current_gpu = reported_by_uuid.get(entry["gpu_uuid"])
+            if current_gpu is None:
                 if targeted:
-                    skipped.append(
-                        {
-                            "gpu_uuid": entry["gpu_uuid"],
-                            "old_index": entry["setting"]["index"],
-                            "reason": (
-                                "uuid_not_reported" if not matches else "uuid_ambiguous"
-                            ),
-                        }
-                    )
+                    skipped.append({
+                        "gpu_uuid": entry["gpu_uuid"], "old_index": entry["setting"]["index"],
+                        "reason": "uuid_not_reported_or_ambiguous",
+                    })
                 synchronized_desired.append(entry)
                 continue
-            current_gpu = matches[0]
-            current_index = int(current_gpu["index"])
-            if current_index in used_current_indices:
-                if targeted:
-                    skipped.append(
-                        {
-                            "gpu_uuid": entry["gpu_uuid"],
-                            "old_index": entry["setting"]["index"],
-                            "reason": "reported_index_collision",
-                        }
-                    )
-                synchronized_desired.append(entry)
-                continue
-            used_current_indices.add(current_index)
+            current_index = current_gpu["index"]
             if targeted:
-                remapped.append((entry, current_index))
+                # The stored name participates in the update-recovery
+                # fingerprint. Only relabel the outgoing command. An index
+                # change must not invalidate an already armed recovery.
+                command_entry = entry
+                if current_index != entry["setting"]["index"]:
+                    command_entry = {**entry, "name": _gpu_oc_profile_name(current_gpu, current_index)}
+                remapped.append((command_entry, current_index))
             synchronized_setting = {**entry["setting"], "index": current_index}
             synchronized_desired.append({**entry, "setting": synchronized_setting})
         synchronized_indices = [
@@ -12024,7 +12025,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             commands = db.execute(
                 f"""SELECT id, action, payload_json, created_at, expires_at FROM commands
                    WHERE agent_id=? AND status IN ('queued','dispatched','running')
-                     AND action NOT IN (?, ?) AND expires_at >= ?
+                     AND action IN ({','.join('?' for _ in _AGENT_ACTIONS)}) AND expires_at >= ?
                      AND (? OR action!='restart_mining' OR status!='queued')
                      AND (commands.action!=? OR commands.id=?)
                      AND NOT EXISTS (
@@ -12060,7 +12061,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                      END,
                      created_at, rowid
                    LIMIT ?""",
-                (agent["id"], *_RETIRED_WORKSPACE_ACTIONS, now, restart_ready, AGENT_UPDATE_CAPABILITY,
+                (agent["id"], *_AGENT_ACTIONS, now, restart_ready, AGENT_UPDATE_CAPABILITY,
                  update_id, now, settings.command_batch_size),
             ).fetchall()
             current_dispatch_agent = db.execute(
@@ -12766,6 +12767,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     block = _gpu_oc_failure_replay_block(
                         command, command_payload, body.result, body.error, current_entry,
                     ) if stored_status == "failed" else None
+                    # All seven backoff slots were consumed for this same UUID
+                    # and intent. Do not repeat the last interval indefinitely.
+                    if (block is None and not cancelled_update_event and stored_status == "failed"
+                            and command_payload["mode"] == "replace_one"
+                            and not _gpu_oc_replay_is_blocked(current_entry)
+                            and retries.get(applied_gpu_uuid, {}).get("failures", 0) >= len(GPU_OC_RETRY_DELAYS)):
+                        block = _gpu_oc_retry_pause(command_id, current_entry, "retry_exhausted", stored_error)
                     if block is not None:
                         current_entry["intent_id"] = block["intent_id"]
                         current_entry["replay_block"] = block
@@ -13334,24 +13342,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     def serialize_agent_update(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
-        activate_workspace = bool(
-            _optional_row_value(row, "activate_remote_workspace", 0)
-        )
-        workspace_status = "not_requested"
-        if activate_workspace:
-            post_status = _optional_row_value(row, "post_update_command_status")
-            if row["status"] == "failed":
-                workspace_status = "failed"
-            elif row["status"] == "succeeded":
-                workspace_status = "succeeded"
-            elif not _optional_row_value(row, "post_update_command_id"):
-                workspace_status = "waiting_for_agent_update"
-            elif post_status in {"queued", "dispatched", "running"}:
-                workspace_status = "activating"
-            elif post_status == "succeeded":
-                workspace_status = "waiting_for_capabilities"
-            elif post_status in {"failed", "cancelled", "expired"}:
-                workspace_status = "failed"
         return {
             "command_id": row["command_id"],
             "agent_id": row["agent_id"],
@@ -13380,14 +13370,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ),
             "completed_at": row["completed_at"],
             "error": row["last_error"],
-            "activate_remote_workspace": activate_workspace,
             "post_update_command_id": _optional_row_value(
                 row, "post_update_command_id"
             ),
             "post_update_command_status": _optional_row_value(
                 row, "post_update_command_status"
             ),
-            "workspace_activation_status": workspace_status,
         }
 
     @app.get("/api/agent-releases")
@@ -13736,8 +13724,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db.execute(
             """INSERT INTO agent_update_jobs
                (command_id,agent_id,release_id,source_version,target_version,
-                status,created_by,created_at,updated_at,activate_remote_workspace)
-               VALUES(?,?,?,?,?,'queued',?,?,?,0)""",
+                status,created_by,created_at,updated_at)
+               VALUES(?,?,?,?,?,'queued',?,?,?)""",
             (
                 command_id,
                 agent["id"],
@@ -16824,6 +16812,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 required_capabilities.append(import_contract.CAPABILITY)
                 if needs_v2:
                     required_capabilities.append(import_contract.CAPABILITY_V2)
+                if payload["primary"]["extra_config"]["adapter"].get("script_key") == "onezerominer":
+                    required_capabilities.append(import_contract.CAPABILITY_ONEZERO)
+                    if payload["primary"]["extra_config"].get("preset_options"):
+                        required_capabilities.append(import_contract.CAPABILITY_ONEZERO_OPTIONS)
                 if dual:
                     required_capabilities.append(import_contract.CAPABILITY_SRB_DUAL)
             options = oc.config(latest_agent)
@@ -17114,41 +17106,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "upgrade this device before changing OC",
             )
         metrics = _json(agent["metrics_json"], {})
-        raw_gpus = metrics.get("gpus") if isinstance(metrics, dict) else None
-        reported_gpus: list[dict[str, Any]] = []
-        by_uuid: dict[str, dict[str, Any]] = {}
-        duplicate_uuids: set[str] = set()
-        if isinstance(raw_gpus, list):
-            for raw_gpu in raw_gpus[:32]:
-                if not isinstance(raw_gpu, dict):
-                    continue
-                candidate_index = raw_gpu.get("index")
-                if (
-                    isinstance(candidate_index, str)
-                    and candidate_index.isdigit()
-                ):
-                    candidate_index = int(candidate_index)
-                if (
-                    not isinstance(candidate_index, int)
-                    or isinstance(candidate_index, bool)
-                    or not 0 <= candidate_index <= 31
-                ):
-                    continue
-                candidate = {**raw_gpu, "index": candidate_index}
-                reported_gpus.append(candidate)
-                candidate_uuid = str(candidate.get("uuid") or "").strip()
-                candidate_vendor = str(
-                    candidate.get("vendor") or "nvidia"
-                ).strip().casefold()
-                if not candidate_uuid or candidate_vendor != "nvidia":
-                    continue
-                if candidate_uuid in by_uuid:
-                    duplicate_uuids.add(candidate_uuid)
-                else:
-                    by_uuid[candidate_uuid] = candidate
-        for duplicate_uuid in duplicate_uuids:
-            by_uuid.pop(duplicate_uuid, None)
-        return agent, reported_gpus, by_uuid
+        by_uuid = oc.device_cards(metrics)
+        return agent, list(by_uuid.values()), by_uuid
 
     def _require_current_nvidia_gpu(
         by_uuid: dict[str, dict[str, Any]],

@@ -4,7 +4,7 @@
 
 Each leg of a flight sheet pairs a miner release with a pool, a wallet and one algorithm. A flight script describes how the Agent launches the executable and reads its statistics. Separate script and miner versions let you use a single script with several compatible releases.
 
-Use Controller **0.8.99** and Agent **0.9.12** for the **1.1.0** examples below. After updating an Agent, wait for its heartbeat and verify that the controller shows the required script capability before applying a sheet.
+Use Controller **0.9.5** and Agent **0.9.15** for the **1.1.0** examples below. After updating an Agent, wait for its heartbeat and verify that the controller shows the required script capability before applying a sheet.
 
 ## Build a script ZIP
 
@@ -14,6 +14,7 @@ Run these commands from the repository root in the controller's Python environme
 python3 -m scripts.pack_miner_script scripts/miner-scripts/srbminer --output srbminer-scripts-1.1.0.zip
 python3 -m scripts.pack_miner_script scripts/miner-scripts/pearlminer --output pearlminer-scripts-1.1.0.zip
 python3 -m scripts.pack_miner_script scripts/miner-scripts/xmrig --output xmrig-scripts-1.1.0.zip
+python3 -m scripts.pack_miner_script scripts/miner-scripts/onezerominer --output onezerominer-scripts-1.0.0.zip
 ```
 
 Only the four adapter files go in the ZIP. The miner executable stays in the original upstream archive. To check a mapping offline, provide your own sanitized input using `--sample` together with `--platform`, `--release` and `--algorithm`. Check the reported algorithm, unit and shares before trying a different miner release.
@@ -33,9 +34,10 @@ For a custom build, use **登记软件包** (Register package) to upload a Windo
 
 | Script | Options and limits |
 | --- | --- |
-| [SRBMiner-MULTI](miner-scripts/srbminer/) | Available CPU and GPU algorithms depend on the release. Pearl K1 applies only to compatible PearlHash builds. Enable the switch or enter `--pearl-k1` once. Keepalive depends on pool support. |
+| [SRBMiner-MULTI](miner-scripts/srbminer/) | Available CPU and GPU algorithms depend on the release. Pearl K1 applies only to compatible PearlHash builds. Enter `--pearl-k1` once in the arguments box. Keepalive depends on pool support. |
 | [Pearl Miner](miner-scripts/pearlminer/) | The 2.4.10 example includes PearlHash, Quantus, Proxima and Tenrai. Check the protocol. Proxima uses native Pearl addressing, Tenrai requires TLS and the Linux example selects `miner-cuda12`. |
 | [XMRig](miner-scripts/xmrig/) | Select `rx/0`, `rx/wow` or `rx/arq`. Leave CPU threads blank for automatic selection. Huge pages must already be available on the host. |
+| [OneZeroMiner](miner-scripts/onezerominer/) | Use the 1.0.0 adapter with locally bound 1.8.9 archives. Choose one of six algorithms. See [examples](../docs/flight-sheets.md). |
 
 For SRBMiner script dual mining, use Agent 0.9.8 or later with the dual capability. Follow the [process and GPU rules](../docs/flight-sheets.md). Use a compatible built-in mode for WSL or miner-managed overclocking. Extra arguments undergo validation. Configure the pool, wallet, API, device selection and OC through their managed fields. Accepted syntax alone does not guarantee that a specific miner build implements an option.
 
