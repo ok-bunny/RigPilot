@@ -14,7 +14,7 @@ from typing import Any, Mapping
 
 from server.miner_adapters.imported import (
     PKG_ID, POOL_SCHEMES, normalize_preset_options, validate_binary_header, validate_binding, validate_executable,
-    requires_v2, validate_preset_pool, validate_values, validate_srb_script_pair,
+    onezero_options, requires_v2, validate_preset_pool, validate_values, validate_srb_script_pair,
     validate_srb_script_independent,
 )
 from server.miner_adapters.validation import parse_extra_args, parse_pool_endpoint
@@ -462,6 +462,13 @@ def prepare(context: MinerRuntimePrepareContext) -> MinerRuntimePreparation:
     port = context.api_port
     _require(type(port) is int and 1024 <= port <= 65535)
     argv = [str(context.executable)]
+    if spec["script_key"] == "onezerominer":
+        # OneZeroMiner uses bare host:port for TCP. Preserve TLS explicitly,
+        # even for the stratum+tls alias. Bind its API to loopback only.
+        host = f"[{endpoint.host}]" if ":" in endpoint.host else endpoint.host
+        scheme = "stratum+ssl://" if endpoint.tls or endpoint.scheme == "ssl" else ""
+        values["pool"] = f"{scheme}{host}:{endpoint.port}"
+        argv.extend(["--api-host", "127.0.0.1", "--disable-telemetry"])
     config = {}
     path = None
     for key in ("pool", "user", "password", "algorithm", "worker", "api"):
@@ -480,6 +487,9 @@ def prepare(context: MinerRuntimePrepareContext) -> MinerRuntimePreparation:
             config[flag] = value
         else:
             argv.extend([flag, str(value)])
+    if spec["script_key"] == "onezerominer":
+        _, tail = onezero_options(leg["extra_config"].get("preset_options", {}), spec["algorithm"])
+        argv.extend(tail)
     if config:
         encoded = json.dumps(config, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf8")
         path = context.runtime / ("imported-config-" + hashlib.sha256(encoded).hexdigest() + ".json")

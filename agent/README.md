@@ -1,4 +1,4 @@
-# RigPilot Agent 0.9.12
+# RigPilot Agent 0.9.15
 
 [Quick start](../docs/getting-started.md) · [中文入门](../docs/getting-started.zh-CN.md) · [Build guide](../deploy/BUILD-AND-TEST-GATES.md)
 

@@ -5154,6 +5154,14 @@ class ManagedMinerManager:
                 )
             if process is None:
                 raise ManagedMinerError("native managed miner process handle is unavailable")
+            family = None
+            if record.get("version") == 8 and record.get("miner_type") == "imported":
+                from .onezero_process import Invocation, is_onezero
+                if is_onezero(record):
+                    try:
+                        family = Invocation(process, record)
+                    except (psutil.Error, OSError, ValueError, KeyError, TypeError) as exc:
+                        raise ManagedMinerError("OneZeroMiner worker identity is not confirmed") from exc
             try:
                 process.terminate()
                 stopped = True
@@ -5176,6 +5184,14 @@ class ManagedMinerManager:
                 raise ManagedMinerError(
                     "previous managed miner could not be stopped"
                 ) from exc
+            if family is not None:
+                try:
+                    family.finish_worker()
+                except (psutil.Error, OSError, ValueError, KeyError, TypeError) as exc:
+                    raise ManagedMinerTransitionError(
+                        "OneZeroMiner worker exit not confirmed", state_changed=True,
+                        old_stopped=True, previous_stop_failed=True,
+                    ) from exc
             if (record.get("miner_type") == "srbminer"
                     and re.search(r"[\\/]generation-[0-9a-f]{32}[\\/]bundle[\\/]",
                                   str(record.get("executable", "")))):
@@ -6020,7 +6036,10 @@ class ManagedMinerManager:
                         or current.get("program_sha256") != record.get("program_sha256")
                         or (imported_spec and spec_sha256(imported_spec) != current.get("adapter_sha256"))):
                     raise ManagedMinerError("imported miner changed before API readiness")
-                if imported_spec and uses_srb_listener(imported_spec):
+                if imported_spec and imported_spec.get("script_key") == "onezerominer":
+                    from .imported_telemetry import onezero_ready
+                    ready = onezero_ready(_process, current)
+                elif imported_spec and uses_srb_listener(imported_spec):
                     ready = srb_listener_owned(_process, current)
                 else:
                     ready = listener_owned(int(current["pid"]), api_port)

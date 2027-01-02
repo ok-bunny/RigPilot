@@ -113,6 +113,8 @@ class Card:
     driver: str = ""
     cancelled: bool = False
     inaccessible: bool = False
+    needs_binding: bool = False
+    remapped: bool = False
     last_rate: float = 0
 
     @property
@@ -165,6 +167,8 @@ class OcManager:
     def _publish(self):
         rows = []
         for c in self.cards.values():
+            if c.needs_binding:
+                continue
             r = self.records.get(c.uid, {})
             rows.append(dict(gpu_uuid=c.uid, index=c.index,
                              intent_id=c.options["intent_id"], source=c.source,
@@ -268,6 +272,7 @@ class OcManager:
             records.get(uid, {}).get("active") for uid in devices
         ) else ("", "")
         now, wall = self.clock(), self.wall()
+        release_fans = []
         for uid, setting in devices.items():
             rec = self.records.setdefault(uid, {})
             opts = {"source": "device", "policy": {}, "intent_id": "legacy", "manual": False}
@@ -281,24 +286,60 @@ class OcManager:
                     raise RuntimeError("OC monitor does not match applied device state")
                 if saved.get("session") != session or not session:
                     opts = {**opts, "policy": {}}
-            c = Card(uid, desired, opts, setting, session, now, wall)
+            # The v2 journal stores an index hint, not a hardware identity.
+            # In particular two entries may share a hint after a partial swap.
+            c = Card(uid, desired, opts, setting, session, now, wall, needs_binding=True)
             if rec.get("blocked") or c.pending:
                 c.status, c.cancelled = "blocked", True
-                c.event("delay_cancelled" if c.pending else str(rec["blocked"])[:48], wall)
-                if c.pending:
+                if not rec.get("blocked"):
                     rec["blocked"] = "delay_cancelled"
                     self.dirty = True
+                c.event(str(rec["blocked"])[:48], wall)
             # A crash can leave the last manual fan target behind. Restore
             # only an explicitly journalled automatic fan on its own GPU.
             if (rec.get("fan_owned") and "fan_percent" not in setting and
                     isinstance(saved, dict) and saved.get("applied") == setting
                     and rec.get("blocked") not in ("gpu_lost", "reset_required", "xid_79")):
-                c.fan = -1
-                self._release(c)
+                release_fans.append(uid)
             self.cards[uid] = c
+        if release_fans:
+            self._bind_restored()
+            for uid in release_fans:
+                if uid in self.cards:
+                    self.cards[uid].fan = -1
+                    self._release(self.cards[uid])
         self.loaded = True
         self._save()
         self._publish()
+
+    def _bind_restored(self):
+        """Resolve journal entries before sampling or releasing an owned fan.
+
+        Keep the journal untouched until a UUID-bound command succeeds. A
+        move may resume observation, never a timer or a stale write policy.
+        """
+        pending = [c for c in self.cards.values() if c.needs_binding]
+        if not pending:
+            return
+        from .commands import _enumerate_gpu_oc_device_indices
+        backend = self.backend()
+        current = _enumerate_gpu_oc_device_indices(backend)
+        if (len({uid.casefold() for uid in current}) != len(current)
+                or _enumerate_gpu_oc_device_indices(backend) != current):
+            raise RuntimeError("GPU identity changed during OC monitor startup")
+        for c in pending:
+            index = current.get(c.uid)
+            if index is None:
+                # Retain its journal and any fault, never poll the new occupant.
+                self.cards.pop(c.uid)
+                continue
+            if index != c.index:
+                c.desired = {**c.desired, "index": index}
+                c.applied = {**c.applied, "index": index}
+                c.options = {**c.options, "policy": {}}
+                c.remapped = True
+                c.event("index_remapped", self.wall())
+            c.needs_binding = False
 
     def _validate(self, uid, desired, options):
         validate_gpu_profile({
@@ -335,6 +376,7 @@ class OcManager:
         prior = self.records.get(uid, {})
         if prior.get("blocked") and not options["manual"]:
             raise RuntimeError("automatic OC blocked by a previous GPU fault")
+        self._bind_restored()
         if (options["policy"].get("fan") or options["policy"].get("delay_seconds")
                 or options["policy"].get("wait_for_load") or options["policy"].get("recover_power")):
             if not self.config.managed_mining_enabled:
@@ -445,7 +487,7 @@ class OcManager:
         want = c.desired.get("power_limit_w")
         current = observed.get("power_limit_w")
         enforced = observed.get("enforced_power_limit_w")
-        return bool(want and current and enforced and current > want + 0.01
+        return bool(not c.remapped and want and current and enforced and current > want + 0.01
                     and enforced == current == observed.get("default_power_limit_w")
                     and not c.pending)
 
@@ -573,7 +615,8 @@ class OcManager:
             return
         c.status = "verified"
         rec = self.records[c.uid]
-        if rec.get("stable", {}).get("intent_id") != c.options["intent_id"]:
+        if (rec.get("stable", {}).get("intent_id") != c.options["intent_id"]
+                or rec.get("stable", {}).get("setting") != c.desired):
             stable = {"at": utc(wall), "setting": c.desired, "seconds": seconds,
                       "intent_id": c.options["intent_id"], "algorithm": c.algorithm,
                       "driver_version": c.observed.get("driver_version", "")}
@@ -675,6 +718,7 @@ class OcManager:
             if self.stop.is_set() or not self.enabled:
                 return
             self._load()
+            self._bind_restored()
             now, wall = self.clock(), self.wall()
             due = [c for c in self.cards.values() if not c.inaccessible and c.next_due <= now]
             if not due:
