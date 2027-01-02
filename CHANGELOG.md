@@ -4,6 +4,13 @@
 
 ## 中文
 
+### 控制端 0.9.5、Agent 0.9.15 和 RigPilotOS 0.2.20
+
+- 飞行表把 Worker 模板放在首位。主挖与副挖各有命令行输入框，常用参数可点击插入或定位。修复更换钱包后已保存矿池列表未同步的问题。
+- 新增 OneZeroMiner 1.8.9 双平台脚本，可选六种单挖算法。参阅[绑定与参数示例](docs/flight-sheets.zh-CN.md)。
+- 换槽后按硬件 UUID 核对显卡，保留身份不明和驱动故障保护。参阅[显卡检查方法](docs/getting-started.zh-CN.md)。
+- 更新 Windows 注册程序和 Ubuntu 有线镜像的构建说明。使用自己验收的同版本全量包。
+
 ### 控制端 0.8.99、Agent 0.9.12 和 RigPilotOS 0.2.19
 
 - **设备与收益**。设备列表区分进程状态、算力和过期读数。切换 PPLNS 与 PPS 后，收益估算卡按所选周期更新，缺少样本时显示缺失状态。
@@ -39,6 +46,13 @@
 - 更新 Windows 注册应用、Linux 安装脚本和有线启动的 Ubuntu 镜像配方。发布内容仅含源码和构建说明，已有设备需单独升级。
 
 ## English
+
+### Controller 0.9.5, Agent 0.9.15 and RigPilotOS 0.2.20
+
+- The Worker template comes first. Each leg has its own arguments box with clickable options. Saved pool choices refresh after a wallet change.
+- The OneZeroMiner 1.8.9 adapter supports six single-mining algorithms on Windows and Linux. See [package binding and option examples](docs/flight-sheets.md).
+- GPU settings track the hardware UUID across slot changes and retain protection for ambiguous cards and driver faults. Follow the [GPU checks](docs/getting-started.md).
+- The Windows registration and wired Ubuntu image build guides use the matching full Agent archive.
 
 ### Controller 0.8.99, Agent 0.9.12 and RigPilotOS 0.2.19
 

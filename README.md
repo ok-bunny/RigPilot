@@ -10,7 +10,7 @@
   <a href="CHANGELOG.md#english">What's new</a>
 </p>
 
-RigPilot puts hashrate history, GPU telemetry and miner configuration in one dashboard. Start with the fleet chart, locate a drop in hashrate, then open a rig to compare power, temperature and reported shares. Each machine runs an Agent that connects out to the controller you host.
+RigPilot brings Windows and Ubuntu rigs into one self-hosted dashboard. You can save a flight sheet, check which machines can run it and verify the result on one GPU at a time. Start with the fleet chart, locate a drop in hashrate, then open a rig to compare power, temperature and reported shares. Each machine runs an Agent that connects out to the controller you host.
 
 ![Dashboard showing fleet hashrate, a market quote and estimated returns from synthetic data](docs/overview.png)
 
@@ -40,6 +40,7 @@ A **flight sheet** is a saved configuration for a miner, algorithm, payout addre
 | [SRBMiner-MULTI](scripts/miner-scripts/srbminer/) | PearlHash, KawPow, RandomX | CPU and GPU options depend on the algorithm. |
 | [Pearl Miner](scripts/miner-scripts/pearlminer/) | PearlHash, Quantus, Proxima, Tenrai | Each release supports a different subset of algorithms and pool protocols. |
 | [XMRig](scripts/miner-scripts/xmrig/) | `rx/0`, `rx/wow`, `rx/arq` | Choose the matching coin and CPU settings. |
+| [OneZeroMiner](scripts/miner-scripts/onezerominer/) | PearlHash, QHash, Quantus and three more | Bind a local 1.8.9 package for single mining. Use Stratum for PEARL. |
 
 **官方** marks a stable GitHub release. **测试** covers GitHub prereleases and locally supplied builds. With SRBMiner as the primary miner, you can pair two algorithms in one process or start an independent second miner. The same adapter can serve multiple compatible versions on both platforms.
 
@@ -58,18 +59,18 @@ A **flight sheet** is a saved configuration for a miner, algorithm, payout addre
 
 ## In this update
 
-- [Set up dual mining](docs/flight-sheets.md) with SRBMiner, compare the two process modes and check GPU assignments before saving.
-- Build OC templates for multiple GPU models and set overrides by brand. Empty override fields leave those settings unapplied.
-- Follow the [upgrade guide](docs/getting-started.md) to choose the correct archive for each platform and verify recovery after a timeout.
+- **Flight sheets.** [Set the Worker and edit options](docs/flight-sheets.md). Click a common flag to insert an editable value. Switching wallets refreshes the saved pools for that coin.
+- **OneZeroMiner.** [Package the adapter](scripts/MINER-ADAPTERS.en.md), bind a 1.8.9 archive for the target platform and select one of six algorithms.
+- **After moving a GPU.** [Check OC status](docs/getting-started.md). Match the card by its hardware UUID and check sustained readings against the enforced power limit.
 
 ## Components and upgrades
 
 | Component | What this repository provides |
 | --- | --- |
-| [Controller 0.8.99](server/__init__.py) | FastAPI, SQLite and the web UI. [Compose](docker-compose.yml) binds to loopback by default and keeps state in a named volume. |
-| [Agent 0.9.12](agent/README.md) | Outbound enrollment, telemetry and managed operations. See [Windows packaging](deploy/windows/README-Windows.md) and [Linux packaging](deploy/linux/README.md). |
+| [Controller 0.9.5](server/__init__.py) | FastAPI, SQLite and the web UI. [Compose](docker-compose.yml) binds to loopback by default and keeps state in a named volume. |
+| [Agent 0.9.15](agent/README.md) | Outbound enrollment, telemetry and managed operations. See [Windows packaging](deploy/windows/README-Windows.md) and [Linux packaging](deploy/linux/README.md). |
 | [Bootstrap v2](deploy/BOOTSTRAP-V2.md) | Launcher, updater and local maintenance tools. An update is confirmed after two authenticated heartbeats from the same replacement process. |
-| [Adapter scripts 1.1.0](scripts/MINER-ADAPTERS.en.md) | Separate script bundles for launch options and statistics. These scripts require Agent 0.9.7 with the matching capabilities. |
-| [RigPilotOS 0.2.19](deploy/appliance/README.md) | An optional wired Ubuntu 24.04 amd64 image recipe. Supply the required inputs before building. |
+| [Adapter scripts](scripts/MINER-ADAPTERS.en.md) | SRBMiner, Pearl Miner and XMRig use 1.1.0. OneZeroMiner uses 1.0.0 and needs Agent 0.9.14 or later for custom options. |
+| [RigPilotOS 0.2.20](deploy/appliance/README.md) | An optional wired Ubuntu 24.04 amd64 image recipe. Supply the required inputs before building. |
 
 Start with the [upgrade checklist](docs/getting-started.md#upgrade-an-existing-installation) if your devices are already enrolled. This is a source distribution. Supply your own deployment settings and miner binaries. Keep private configuration, credentials, device identities and wallet recovery material outside the repository.
