@@ -377,8 +377,6 @@ class _AgentBatchRequest(BaseModel):
 class AgentReleaseBatchDeployRequest(_AgentBatchRequest):
     """An explicit, bounded set of devices selected for one Agent release."""
 
-    activate_remote_workspace: bool = False
-
 
 class FlightSheetBatchApplyRequest(_AgentBatchRequest):
     """An explicit, bounded set of devices selected for one flight sheet."""

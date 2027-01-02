@@ -334,6 +334,28 @@ def receipt_matches(payload: dict, result: dict) -> bool:
                for row, state in zip(plan, receipt["states"]))
 
 
+def device_cards(metrics: dict) -> dict[str, dict]:
+    """Use the same ambiguity checks on manual and automatic per-card requests.
+
+    Legacy reports can omit the vendor or encode the NVML index as text.
+    Reject a truncated inventory instead of choosing the first matching card.
+    """
+    raw = metrics.get("gpus") if isinstance(metrics, dict) else None
+    if not isinstance(raw, list) or len(raw) > 32:
+        return {}
+    normalized = []
+    for candidate in raw:
+        if not isinstance(candidate, dict):
+            continue
+        index = candidate.get("index")
+        if isinstance(index, str) and re.fullmatch(r"[0-9]{1,2}", index):
+            index = int(index)
+        uid = candidate.get("uuid")
+        normalized.append({**candidate, "vendor": candidate.get("vendor") or "nvidia",
+                           "index": index, "uuid": uid.strip() if isinstance(uid, str) else None})
+    return cards({"gpus": normalized})
+
+
 def cards(metrics: dict, *, strict: bool = False) -> dict[str, dict]:
     raw = metrics.get("gpus")
     if not isinstance(raw, list) or len(raw) > 32:
