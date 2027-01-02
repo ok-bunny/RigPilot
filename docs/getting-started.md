@@ -64,7 +64,7 @@ $cfg = Join-Path $agentDir "agent.json"
 notepad $cfg
 ```
 
-For this source revision the version command should print `RigPilot Agent 0.9.12`. Paste the configuration below into the new `agent.json` and save it as UTF-8. Keep this terminal open for enrollment.
+For this source revision the version command should print `RigPilot Agent 0.9.15`. Paste the configuration below into the new `agent.json` and save it as UTF-8. Keep this terminal open for enrollment.
 
 ```json
 {
@@ -156,6 +156,12 @@ The `dry_run` configuration retains the device identity and keeps sending heartb
 Open **设备 → 显卡** (Devices → GPUs). Compare the 24-hour chart with individual readings. **OC 设置 → 运行记录** (GPU settings → History) shows the target, driver and enforced power limits alongside measured draw. Wait for a fresh sample if a reading has expired. A single power measurement cannot confirm an enforced limit.
 
 On supported devices, use **OC 模板** (OC templates) to preview which GPUs match. Per-card settings take priority, followed by the flight sheet's explicit template, matching algorithm and GPU templates, and the default. A preview sends no device commands. Optional policies start disabled. Keep a copy of working settings and an independent way to manage the host before making changes.
+
+### Check OC after moving a card
+
+1. Wait for a fresh heartbeat and match each GPU by UUID. Slot changes can reorder cards, even two of the same model.
+2. If a card shows **保护中** (Protected), review its history, driver events and cooling. Resolve device loss, required resets and identity conflicts before applying settings. Keep the local protection records intact.
+3. After confirming the card and driver state, apply the reviewed settings to that card. Look for **持续生效** (Verified) after at least 60 seconds of matching samples under load. If **待确认** (Unconfirmed) persists, compare measured clocks with the enforced power limit and temperature.
 
 ## Upgrade an existing installation
 
