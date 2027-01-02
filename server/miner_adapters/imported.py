@@ -17,6 +17,9 @@ from .validation import (
 CAPABILITY = "managed_mining.flight_scripts.v1"
 CAPABILITY_V2 = "managed_mining.flight_scripts.v2"
 CAPABILITY_SRB_DUAL = "managed_mining.flight_scripts.srb_dual.v1"
+CAPABILITY_ONEZERO = "managed_mining.flight_scripts.onezerominer.v1"
+CAPABILITY_ONEZERO_OPTIONS = "managed_mining.flight_scripts.onezerominer.options.v1"
+ONEZERO_SCHEMES = ("stratum+tcp", "stratum+ssl", "stratum+tls", "tcp", "ssl")
 # Native trust boundaries; releases and algorithms come from the script and selected archive.
 _STATISTICS = {"srbminer": "http_json", "xmrig": "http_json", "pearlminer": "pearl_log"}
 _SRB_CPU_FIELDS = frozenset({"keepalive", "extended_log", "cpu_threads", "cpu_threads_reduce",
@@ -103,7 +106,8 @@ def validate_executable(name: Any, platform: str) -> str:
                               ".pl", ".so", ".js", ".vbs", ".msi", ".lnk", ".com"))
            and stem.split(".")[0] not in _RESERVED
            and not re.fullmatch(r"(?:lpt|com)\d(?:\..*)?", stem)
-           and not is_retired_miner(stem) and not stem.startswith("onezero"),
+           and not is_retired_miner(stem)
+           and (not stem.startswith("onezero") or name == ("onezerominer.exe" if win else "onezerominer")),
            "程序入口已停用或类型不受支持")
     return name
 
@@ -303,6 +307,93 @@ def _check_extra_args(text: str, preset: str | None, pearl_k1: bool) -> None:
                "extra_args 不能指定路径或外部文件")
 
 
+# Job controls belong to the flight. The v1.0.0 script identity and its
+# archive bindings stay identical for old and new Agents.
+_OZ_VECTORS = {"kernel": 3, "power_save": 3, "intensity": 12}
+_OZ_NUMBERS = {"max_memory": (1, 100), "stats_interval": (5, 86400),
+               "hashrate_avg": (1, 86400), "max_no_acc": (1, 1440)}
+_OZ_SWITCHES = ("cpu_check", "disable_pearlhash_telemetry", "xelis_solo")
+_OZ_FIELDS = (*_OZ_VECTORS, *_OZ_NUMBERS, *_OZ_SWITCHES)
+_OZ_FLAGS = {"--" + key.replace("_", "-"): key for key in _OZ_FIELDS}
+_OZ_FLAGS["-i"] = "intensity"
+_OZ_ALGORITHMS = {
+    "kernel": {"pearlhash", "qhash"},
+    "intensity": {"quantus", "poseidon2b"},
+    "disable_pearlhash_telemetry": {"pearlhash"},
+    "xelis_solo": {"xelishashv3"},
+}
+
+
+def _onezero_value(key: str, value: Any, algo: str | None):
+    flag = "--" + key.replace("_", "-")
+    if algo is not None and key in _OZ_ALGORITHMS:
+        _check(algo in _OZ_ALGORITHMS[key], f"当前算法不支持 {flag}")
+    if key in _OZ_SWITCHES:
+        _check(type(value) is bool, f"{flag} 必须是开关")
+        return value
+    if key in _OZ_NUMBERS:
+        low, high = _OZ_NUMBERS[key]
+        _check(type(value) is int and low <= value <= high, f"{flag} 请输入 {low}–{high} 的整数")
+        return value
+    high = 2 if key == "kernel" and algo == "qhash" else _OZ_VECTORS[key]
+    if type(value) is int:
+        value = str(value)
+    _check(type(value) is str and 0 < len(value) <= 256, f"{flag} 需要整数或逐卡列表")
+    parts = [s.strip(" ") for s in value.split(",")]
+    _check(len(parts) <= 64 and all(s == "*" or (
+        re.fullmatch(r"[1-9][0-9]?", s) and int(s) <= high) for s in parts),
+        f"{flag} 仅支持 1–{high} 或 *，多卡用英文逗号分隔")
+    return ",".join(parts)
+
+
+def onezero_options(options: dict, algorithm: str | None) -> tuple[dict, list[str]]:
+    """Compile both input paths into the same closed, literal argument vector."""
+    _check(isinstance(options, dict) and options.keys() <= {*_OZ_FIELDS, "extra_args"},
+           "OneZeroMiner 参数未知")
+    result, argv = {}, []
+    seen = set()
+
+    def add(key, value, *, from_text=False):
+        flag = "--" + key.replace("_", "-")
+        _check(key not in seen, f"{flag} 只能填写一次，请检查表单与额外参数")
+        checked = _onezero_value(key, value, algorithm)
+        if checked is False:
+            return
+        seen.add(key)
+        if not from_text:
+            result[key] = checked
+        argv.append(flag)
+        if checked is not True:
+            argv.append(str(checked))
+
+    for name in _OZ_FIELDS:
+        if name in options:
+            add(name, options[name])
+    raw = options.get("extra_args", "")
+    _check(type(raw) is str, "额外参数必须是文字")
+    text = normalize_extra_args(raw)
+    if text:
+        _check(re.fullmatch(r"[A-Za-z0-9=,* \t\n-]+", text), "额外参数只支持已列出的开关和数值")
+        words = iter(text.split())
+        for token in words:
+            flag, equal, value = token.partition("=")
+            key = _OZ_FLAGS.get(flag)
+            _check(key is not None, "该参数不在 OneZeroMiner 允许列表中")
+            if key in _OZ_SWITCHES:
+                _check(not equal, f"{flag} 是开关，无需填写值")
+                add(key, True, from_text=True)
+                continue
+            if not equal:
+                value = next(words, "")
+            _check(value and not value.startswith("-"), f"{flag} 缺少有效参数值")
+            if key in _OZ_NUMBERS:
+                _check(re.fullmatch(r"[0-9]{1,5}", value), f"{flag} 需要正整数")
+                value = int(value)
+            add(key, value, from_text=True)
+        result["extra_args"] = text
+    return result, argv
+
+
 def normalize_preset_options(options: Any, spec: dict | None = None) -> dict:
     """Validate explicit flight controls. Never materialize adapter defaults."""
     _check(isinstance(options, dict), "脚本参数必须是对象")
@@ -312,8 +403,12 @@ def normalize_preset_options(options: Any, spec: dict | None = None) -> dict:
     key = None
     if spec is not None:
         validate_spec(spec)
+        if spec["script_key"] == "onezerominer":
+            return onezero_options(options, spec["algorithm"])[0]
         _check(spec["launch"]["format"] == "preset", "此脚本不支持预设参数")
         key = spec["launch"]["preset"]
+    elif options.keys() & set(_OZ_FIELDS):
+        return onezero_options(options, None)[0]
     fields = dict(_PRESET_FIELDS)
     if spec is None:
         fields["srbminer"] |= _SRB_CPU_FIELDS
@@ -328,7 +423,16 @@ def normalize_preset_options(options: Any, spec: dict | None = None) -> dict:
             _check(isinstance(value, str), "extra_args 必须是字符串")
             text = normalize_extra_args(value)
             if text:
-                _check_extra_args(text, key, options.get("pearl_k1") is True)
+                try:
+                    _check_extra_args(text, key, options.get("pearl_k1") is True)
+                except ValueError:
+                    # Some explicitly allowed OneZeroMiner flags contain words
+                    # reserved for the other presets. Only the initial schema
+                    # pass lacks an identity. Revalidate against the actual
+                    # script before either saving or launching any flight.
+                    if spec is None and set(options) == {"extra_args"}:
+                        return onezero_options(options, None)[0]
+                    raise
                 result[name] = text
         elif name == "pearl_k1":
             _check(type(value) is bool, "pearl_k1 必须是布尔值")
@@ -388,6 +492,10 @@ def validate_preset_pool(spec: dict, pool_url: str, coin: str) -> None:
     """The generic imported protocol list is wider than a single launcher."""
     launch = spec["launch"]
     _check(isinstance(coin, str) and coin.upper() in spec["coins"], "币种与脚本算法不匹配")
+    if spec.get("script_key") == "onezerominer":
+        endpoint = parse_pool_endpoint(pool_url, ONEZERO_SCHEMES)
+        _check(not endpoint.host.startswith(("-", "@")), "矿池主机无效")
+        return
     if launch.get("format") != "preset":
         parse_pool_endpoint(pool_url, POOL_SCHEMES)
         return

@@ -128,7 +128,10 @@ def validate_profile(p: dict) -> dict:
     if "devices" in p:
         devices = p["devices"]
         _require(type(devices) is dict)
-        _require((devices.get("kind") == "gpu_keys" and set(devices) == {"kind", "path"}) or
+        _require((devices.get("kind") == "bus_rates" and
+                  set(devices) == {"kind", "path", "bus", "rates"} and
+                  "rows" in p and "algorithm_path" in p) or
+                 (devices.get("kind") == "gpu_keys" and set(devices) == {"kind", "path"}) or
                  (devices.get("kind") == "array" and
                   {"kind", "path", "id", "rate"} <= set(devices) <=
                   {"kind", "path", "id", "rate", "uuid", "pci"}))
@@ -199,6 +202,23 @@ def _devices(row, p):
     return out
 
 
+def _bus_rates(data, row, p, inventory):
+    """Pair one rate vector with its own device list, never with host order."""
+    spec = p["devices"]
+    cards = _get(data, spec["path"])
+    values = _get(row, spec["rates"])
+    if values is None:
+        return {}, {}
+    _require(type(values) is list and len(values) <= 64, "invalid GPU rates")
+    rates = {i: _hps(value, p["unit"]) for i, value in enumerate(values)}
+    if (type(cards) is not list or len(cards) != len(values)
+            or not all(type(card) is dict for card in cards)):
+        return rates, {}
+    buses = [_get(card, spec["bus"]) for card in cards]
+    mapped = _map_buses(buses, inventory)
+    return rates, dict(enumerate(mapped)) if mapped is not None else {}
+
+
 def _json_rows(p, text, inventory, *, check_xmrig_variant=False):
     data = _json(text)
     _require(type(data) is dict, "expected JSON object")
@@ -206,6 +226,10 @@ def _json_rows(p, text, inventory, *, check_xmrig_variant=False):
     if items is None:
         return
     _require(type(items) is list and len(items) <= 2, "expected at most two algorithm rows")
+    bus_rates = p.get("devices", {}).get("kind") == "bus_rates"
+    if bus_rates:
+        _require(len(items) == 1 and _counter(data.get("num_algos", 1)) == 1,
+                 "expected one active algorithm")
     for item in items:
         _require(type(item) is dict, "invalid algorithm row")
         name = p["algorithm"] if "algorithm" in p else _get(item, p["algorithm_path"])
@@ -220,8 +244,11 @@ def _json_rows(p, text, inventory, *, check_xmrig_variant=False):
             continue
         # Never replace a measured zero with a historical moving average.
         rate = next((v for path in p["rates"] if (v := _get(item, path)) is not None), None)
-        devices = _devices(item, p)
-        mapping = _identity_map(item, p.get("devices", {}), inventory) if devices else None
+        if bus_rates:
+            devices, mapping = _bus_rates(data, item, p, inventory)
+        else:
+            devices = _devices(item, p)
+            mapping = _identity_map(item, p.get("devices", {}), inventory) if devices else None
         yield (_algorithm(name), _hps(rate, p["unit"]), _shares(item, p.get("shares")),
                devices, None, mapping)
 
