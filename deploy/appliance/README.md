@@ -1,6 +1,6 @@
 # RigPilotOS image recipe
 
-This directory contains the Linux disk builder, its Ubuntu 24.04 amd64 filesystem overlay, first-boot enrollment, the NVIDIA runtime checks, and the console and memory verification tools. The current recipe is **RigPilotOS 0.2.19**. Supply your own Linux Agent full archive and the build inputs below. This repository contains the recipe only.
+This directory contains the Linux disk builder, its Ubuntu 24.04 amd64 filesystem overlay, first-boot enrollment, the NVIDIA runtime checks, and the console and memory verification tools. The current recipe is **RigPilotOS 0.2.20**. Supply your own Linux Agent full archive and the build inputs below. This repository contains the recipe only.
 
 ## Inputs and build
 
@@ -17,7 +17,7 @@ From the repository root, run `sh scripts/prepare-unix-modes.sh` before building
 
 ## Refreshing an existing image
 
-For a new build, use the Linux **full** archive for Agent 0.9.12. The online update archive contains only the executable and release manifest.
+For a new build, use the Linux **full** archive for Agent 0.9.15. The online update archive contains only the executable and release manifest.
 
 The [seed refresh module](refresh_agent.py) checks an existing build record, the original and replacement archive manifests, and the system recipe. Use a disposable writable copy of a clean factory disk. A change to the kernel, driver, bootloader, first boot, services or fixed updater requires a full build. The [gzip writer](indexed_gzip.py) can reuse verified 4 MiB ranges from the preceding image. The resulting gzip file is self-contained.
 
@@ -37,7 +37,7 @@ Generate a one-time enrollment token on your controller. On the separate provisi
 
 ## 中文说明
 
-这里提供 RigPilotOS 0.2.19（Ubuntu 24.04 amd64）镜像的 Linux 构建配方、首次接入服务、NVIDIA 守护配置和验收工具。镜像、NVIDIA 安装程序、Ubuntu 安装包和部署身份需由构建者自行准备。
+这里提供 RigPilotOS 0.2.20（Ubuntu 24.04 amd64）镜像的 Linux 构建配方、首次接入服务、NVIDIA 守护配置和验收工具。镜像、NVIDIA 安装程序、Ubuntu 安装包和部署身份需由构建者自行准备。
 
 构建前在仓库根目录运行 `sh scripts/prepare-unix-modes.sh`，恢复构建器和镜像启动脚本的执行权限。
 
@@ -48,7 +48,7 @@ Generate a one-time enrollment token on your controller. On the separate provisi
 
 ### 如何选择更新方式
 
-首次制盘使用 Agent 0.9.12 的 Linux **全量安装包**。在线更新包只有程序和清单，无法提供首次安装需要的文件。
+首次制盘使用 Agent 0.9.15 的 Linux **全量安装包**。在线更新包只有程序和清单，无法提供首次安装需要的文件。
 
 [预装包刷新模块](refresh_agent.py)适用于已有干净母盘、完整构建记录和新旧归档清单的场景。应在母盘的独立可写副本中更新。内核、驱动、引导、首次注册、服务或固定更新组件有变化时，请完整构建。[分块压缩模块](indexed_gzip.py)可复用上一版校验通过的 4 MiB 分块，产物是可独立解压的 gzip 文件。
 
