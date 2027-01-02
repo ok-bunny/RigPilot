@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 if ($Apply -and $Rollback) { throw "Choose either -Apply or -Rollback." }
 $ExpectedZip = "__FULL_SHA256__"
 $Kit = $PSScriptRoot
-$TargetVersion = "0.9.12"
+$TargetVersion = "0.9.15"
 $Utf8 = New-Object Text.UTF8Encoding($false)
 $PowerShell = Join-Path ([Environment]::SystemDirectory) "WindowsPowerShell\v1.0\powershell.exe"
 
@@ -117,7 +117,7 @@ function Assert-Manifest($Manifest) {
 }
 
 function Read-Kit([string]$Destination="") {
-    $Archive = Join-Path $Kit "RigPilotAgent-0.9.12-Windows-x64-Portable.zip"
+    $Archive = Join-Path $Kit "RigPilotAgent-0.9.15-Windows-x64-Portable.zip"
     Assert-Plain $Archive
     if ($ExpectedZip -cnotmatch '^[0-9a-f]{64}$') { throw "Unsealed maintenance script." }
     Add-Type -AssemblyName System.IO.Compression
@@ -754,7 +754,7 @@ function Invoke-Maintenance([bool]$Install,[bool]$RecoverOnly) {
         throw $Problem
     }
     Complete-Transaction $Txn
-    Write-Host "Bootstrap v2 and Agent 0.9.12 verified. Original running state retained."
+    Write-Host "Bootstrap v2 and Agent 0.9.15 verified. Original running state retained."
 }
 
 function Initialize-Paths([string]$Directory) {
